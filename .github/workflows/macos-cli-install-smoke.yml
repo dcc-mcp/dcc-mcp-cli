@@ -9,23 +9,24 @@ permissions:
 
 jobs:
   install:
-    name: ${{ matrix.runner }} / ${{ matrix.method }}
+    name: ${{ matrix.runner }} / all three installs
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
         runner: [macos-15, macos-15-intel]
-        method: [script, homebrew, pypi]
     env:
       RELEASE_VERSION: '0.23.2'
-      INSTALL_METHOD: ${{ matrix.method }}
       DCC_MCP_CLI_NO_UPDATE_MAINTENANCE: 'true'
       HOMEBREW_NO_AUTO_UPDATE: '1'
     steps:
-      - name: Install the published CLI and query its catalog
+      - name: Install via script, PyPI and Homebrew
         shell: bash
         run: |
+          set -euo pipefail
+          smoke_script="$(mktemp "${RUNNER_TEMP}/dccmcp-check.XXXXXX")"
+          cat > "$smoke_script" <<'INSTALL_CHECK'
           set -euo pipefail
           test "$(uname -s)" = Darwin
           sw_vers
@@ -75,3 +76,12 @@ jobs:
           jq -e '.dcc_type == "maya" and .released_catalog == "present"' "$root/catalog.json"
           printf 'Result: macOS %s | %s | %s | %s | catalog=maya:present\n' \
             "$arch" "$INSTALL_METHOD" "$executable" "$version" | tee -a "$GITHUB_STEP_SUMMARY"
+          INSTALL_CHECK
+          failure=0
+          for method in script pypi homebrew; do
+            if ! INSTALL_METHOD="$method" bash "$smoke_script"; then
+              printf 'Failed install method: %s\n' "$method" >&2
+              failure=1
+            fi
+          done
+          exit "$failure"
