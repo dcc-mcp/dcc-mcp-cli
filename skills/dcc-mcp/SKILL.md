@@ -92,7 +92,11 @@ For these requests:
 2. If host support is unclear, run `dccmcp discover` and
    `dccmcp dcc-types`; use the exact catalog `dcc_type` value instead of
    guessing aliases.
-3. Keep the gateway, project, instance ID and document in the task checkpoint.
+3. Select the instance by the requested project and open document. Ask the user
+   to choose if these identify multiple live candidates. Record the gateway,
+   project, full instance ID and document in the local task checkpoint. For UI
+   work also record the process ID, process creation identity and native window
+   handle. Revalidate those identifiers when renewing the UI task.
    On a follow-up, verify that binding against the live inventory and the open
    document before editing. Use the returned instance ID for scoped discovery
    and calls. If the target disappears, reconcile its registration and document
@@ -408,10 +412,11 @@ Interpret the result:
 
 ## Step 1 — Select a Live Instance
 
-Run `dccmcp list` whenever a DCC starts or stops. Report `total`, counts by
-`dcc_type`, stale rows, and the chosen `instance_id` or `instance_short`. If
-`total == 0`, stop and ask whether the user wants setup guidance. Continue only
-after explicit approval.
+Run `dccmcp list` when a DCC starts or stops. Match the task's project and open
+document before recording the instance. If several candidates remain, ask which
+one to use. Report the inventory counts and the verified instance ID. With zero
+rows, first reconcile any existing task binding. Request setup guidance approval
+when adapter setup is needed.
 
 ---
 
