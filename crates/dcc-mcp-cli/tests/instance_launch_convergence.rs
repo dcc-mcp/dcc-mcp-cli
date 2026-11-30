@@ -16,6 +16,7 @@ const HOST_FIXTURE_TEST: &str = "launched_host_fixture";
 const WORKER_ENV: &str = "DCC_CLI_CONVERGENCE_WORKER";
 const ROOT_ENV: &str = "DCC_CLI_CONVERGENCE_ROOT";
 const HOST_MARKER_ENV: &str = "DCC_CLI_CONVERGENCE_HOST_MARKER";
+const HOST_LIFETIME_ENV: &str = "DCC_CLI_CONVERGENCE_HOST_LIFETIME";
 const RESULT_PREFIX: &str = "DCC_CLI_CONVERGENCE_RESULT=";
 
 /// Benign test-owned process used as the launch-plan executable. It records
@@ -31,12 +32,16 @@ fn launched_host_fixture() {
     let mut marker_file = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(marker)
+        .open(&marker)
         .expect("open host launch marker");
     marker_file.write_all(b"launch\n").expect("record launch");
     marker_file.sync_all().expect("sync launch marker");
 
-    thread::sleep(Duration::from_secs(3));
+    drop(marker_file);
+    let lifetime = PathBuf::from(std::env::var_os(HOST_LIFETIME_ENV).expect("host lifetime env"));
+    wait_until(Duration::from_secs(45), || !lifetime.exists());
+    std::env::set_current_dir(std::env::temp_dir()).expect("release fixture project directory");
+    fs::write(marker.with_extension("released"), b"done").expect("acknowledge release");
 }
 
 /// The parent synchronizes two independent test processes at a barrier, then
@@ -86,13 +91,18 @@ fn run_parent() {
     .expect("write launch plan");
 
     let host_marker = root.join("host-launches.log");
-    let workers = vec![
+    let host_lifetime = tempfile::NamedTempFile::new_in(root)
+        .unwrap()
+        .into_temp_path();
+    let mut workers = [
         worker_command(root, "worker-a")
             .env(HOST_MARKER_ENV, &host_marker)
+            .env(HOST_LIFETIME_ENV, host_lifetime.as_os_str())
             .spawn()
             .expect("spawn worker A"),
         worker_command(root, "worker-b")
             .env(HOST_MARKER_ENV, &host_marker)
+            .env(HOST_LIFETIME_ENV, host_lifetime.as_os_str())
             .spawn()
             .expect("spawn worker B"),
     ];
@@ -102,10 +112,23 @@ fn run_parent() {
     });
     fs::write(root.join("workers.go"), b"go").expect("release workers");
 
-    let outputs = wait_for_workers(workers);
-    let results = outputs.iter().map(parse_worker_result).collect::<Vec<_>>();
-
-    let launches = fs::read_to_string(&host_marker).unwrap_or_default();
+    wait_for_workers(&mut workers);
+    wait_until(Duration::from_secs(10), || {
+        fs::metadata(&host_marker).is_ok_and(|m| m.len() >= b"launch\n".len() as u64)
+    });
+    drop(host_lifetime);
+    wait_until(Duration::from_secs(10), || {
+        host_marker.with_extension("released").is_file()
+    });
+    // A descendant can retain a worker's pipe handles on Windows. Both
+    // workers have exited, so release the fixture before reading to EOF.
+    let results: Vec<_> = workers
+        .into_iter()
+        .map(|worker| {
+            parse_worker_result(&worker.wait_with_output().expect("collect worker output"))
+        })
+        .collect();
+    let launches = fs::read_to_string(&host_marker).expect("read native launch count");
     assert_eq!(
         launches.lines().filter(|line| *line == "launch").count(),
         1,
@@ -183,7 +206,7 @@ fn worker_command(root: &Path, worker_id: &str) -> Command {
     command
 }
 
-fn wait_for_workers(mut workers: Vec<Child>) -> Vec<Output> {
+fn wait_for_workers(workers: &mut [Child]) {
     let deadline = Instant::now() + Duration::from_secs(15);
     while workers.iter_mut().any(|worker| match worker.try_wait() {
         Ok(status) => status.is_none(),
@@ -199,11 +222,6 @@ fn wait_for_workers(mut workers: Vec<Child>) -> Vec<Output> {
         }
         panic!("convergence workers exceeded the 15 second deadline");
     }
-
-    workers
-        .into_iter()
-        .map(|worker| worker.wait_with_output().expect("collect worker output"))
-        .collect()
 }
 
 fn parse_worker_result(output: &Output) -> Value {
