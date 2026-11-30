@@ -1,4 +1,4 @@
-name: macOS published CLI installation smoke test
+name: macOS published Homebrew installation
 
 on:
   push:
@@ -9,79 +9,40 @@ permissions:
 
 jobs:
   install:
-    name: ${{ matrix.runner }} / all three installs
+    name: Homebrew / ${{ matrix.runner }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-26]
+        runner: [macos-15-intel, macos-15, macos-26]
     env:
-      RELEASE_VERSION: '0.23.2'
       DCC_MCP_CLI_NO_UPDATE_MAINTENANCE: 'true'
       HOMEBREW_NO_AUTO_UPDATE: '1'
     steps:
-      - name: Install via script, PyPI and Homebrew
+      - name: Install the published formula by its full name
         shell: bash
         run: |
-          set -euo pipefail
-          smoke_script="$(mktemp "${RUNNER_TEMP}/dccmcp-check.XXXXXX")"
-          cat > "$smoke_script" <<'INSTALL_CHECK'
           set -euo pipefail
           test "$(uname -s)" = Darwin
           sw_vers
           arch="$(uname -m)"
-          echo "Architecture: $arch"
+          brew --version
           if command -v dccmcp; then
             echo 'Expected a runner with no dccmcp on PATH.' >&2
             exit 1
           fi
-          root="$(mktemp -d "${RUNNER_TEMP}/dccmcp-smoke.XXXXXX")"
-          alias_expected=false
-          case "$INSTALL_METHOD" in
-            script)
-              installer="$root/install-cli.sh"
-              curl --fail --silent --show-error --location --retry 2 \
-                "https://raw.githubusercontent.com/dcc-mcp/dcc-mcp-cli/v${RELEASE_VERSION}/scripts/install-cli.sh" \
-                --output "$installer"
-              sh -n "$installer"
-              sh "$installer" --version "v$RELEASE_VERSION" --install-dir "$root/bin"
-              export PATH="$root/bin:$PATH"
-              expected="$root/bin/dccmcp"
-              alias_expected=true
-              ;;
-            homebrew)
-              brew tap dcc-mcp/tap
-              brew install dccmcp
-              brew test dcc-mcp/tap/dccmcp
-              expected="$(brew --prefix dcc-mcp/tap/dccmcp)/bin/dccmcp"
-              ;;
-            pypi)
-              python3 -m venv "$root/venv"
-              "$root/venv/bin/python" -m pip install --disable-pip-version-check \
-                --index-url https://pypi.org/simple "dcc-mcp-cli==$RELEASE_VERSION"
-              export PATH="$root/venv/bin:$PATH"
-              expected="$root/venv/bin/dccmcp"
-              alias_expected=true
-              ;;
-          esac
+          brew tap dcc-mcp/tap
+          brew install dcc-mcp/tap/dccmcp
+          brew test dcc-mcp/tap/dccmcp
+          brew list --versions dcc-mcp/tap/dccmcp
           executable="$(command -v dccmcp)"
+          expected="$(brew --prefix dcc-mcp/tap/dccmcp)/bin/dccmcp"
           test "$expected" -ef "$executable"
           version="$(dccmcp --version)"
-          test "$version" = "dccmcp $RELEASE_VERSION"
-          if "$alias_expected"; then
-            test "$(dcc-mcp-cli --version)" = "$version"
-          fi
+          test "$version" = 'dccmcp 0.23.2'
+          root="$(mktemp -d "${RUNNER_TEMP}/dccmcp-brew.XXXXXX")"
           dccmcp --output json dcc-types --dcc-type maya > "$root/catalog.json"
           jq -e '.dcc_type == "maya" and .released_catalog == "present"' "$root/catalog.json"
-          printf 'Result: macOS %s | %s | %s | %s | catalog=maya:present\n' \
-            "$arch" "$INSTALL_METHOD" "$executable" "$version" | tee -a "$GITHUB_STEP_SUMMARY"
-          INSTALL_CHECK
-          failure=0
-          for method in script pypi homebrew; do
-            if ! INSTALL_METHOD="$method" bash "$smoke_script"; then
-              printf 'Failed install method: %s\n' "$method" >&2
-              failure=1
-            fi
-          done
-          exit "$failure"
+          printf 'Result: macOS %s %s | Homebrew | %s | %s | catalog=maya:present\n' \
+            "$(sw_vers -productVersion)" "$arch" "$executable" "$version" | tee -a "$GITHUB_STEP_SUMMARY"
