@@ -758,7 +758,10 @@ elif os.path.exists("/proc/self/stat"):
 else:
     import calendar
     import email.utils
-    output = subprocess.check_output(["ps", "-o", "lstart=", "-p", str(writer.pid)], text=True)
+    output = subprocess.check_output(
+        ["ps", "-o", "lstart=", "-p", str(writer.pid)], text=True,
+        env=dict(os.environ, LC_ALL="C", TZ="UTC0"),
+    )
     parsed = email.utils.parsedate_tz(output.strip())
     if parsed is None:
         raise RuntimeError("cannot parse writer start time")
@@ -903,6 +906,8 @@ fn unix_process_start_time(pid: u32) -> Result<Option<u64>, String> {
 
     let output = std::process::Command::new("ps")
         .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC0")
         .output()
         .map_err(|error| format!("cannot run ps: {error}"))?;
     if !output.status.success() {
@@ -942,21 +947,20 @@ fn unix_process_is_present(pid: u32) -> Result<bool, String> {
     Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
 }
 
-#[cfg(unix)]
 fn parse_ps_lstart(text: &str) -> Option<u64> {
     let fields: Vec<&str> = text.split_whitespace().collect();
-    if fields.len() != 5 {
+    let [_, month, day, clock, year] = fields.as_slice() else {
         return None;
-    }
-    let year = fields[4].parse::<u64>().ok()?;
+    };
+    let year = year.parse::<u64>().ok()?;
     let month = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ]
     .iter()
-    .position(|name| name.eq_ignore_ascii_case(fields[0]))? as u64
+    .position(|name| name.eq_ignore_ascii_case(month))? as u64
         + 1;
-    let day = fields[1].parse::<u64>().ok()?;
-    let time: Vec<u64> = fields[2]
+    let day = day.parse::<u64>().ok()?;
+    let time: Vec<u64> = clock
         .split(':')
         .map(str::parse)
         .collect::<Result<_, _>>()
@@ -983,6 +987,16 @@ fn parse_ps_lstart(text: &str) -> Option<u64> {
             + time[1] * 60
             + time[2],
     )
+}
+
+#[test]
+fn parses_bsd_ps_writer_start_time() {
+    assert_eq!(parse_ps_lstart("Fri Jan  2 00:00:01 1970\n"), Some(86401));
+    assert_eq!(
+        parse_ps_lstart("Thu Feb 29 12:34:56 2024"),
+        Some(1709210096)
+    );
+    assert_eq!(parse_ps_lstart("-"), None);
 }
 
 #[cfg(not(any(unix, windows)))]
