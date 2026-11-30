@@ -18,7 +18,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dcc-mcp-cli"
-version = "0.23.2"
+dynamic = ["version"]
 description = "Standalone dcc-mcp-cli binary — DCC-MCP install, gateway and component control (Rust)"
 readme = "README.md"
 license = {text = "MIT"}
@@ -66,6 +66,9 @@ Repository = "https://github.com/dcc-mcp/dcc-mcp-cli"
 Issues = "https://github.com/dcc-mcp/dcc-mcp-cli/issues"
 
 # ── hatchling ───────────────────────────────────────────────────────────────
+[tool.hatch.version]
+path = "python/dcc_mcp_cli/__init__.py"
+
 [tool.hatch.build]
 # `_payload/` holds the platform archive staged by
 # scripts/release/build_cli_wrapper_wheel.py. It is git-ignored (never commit a
