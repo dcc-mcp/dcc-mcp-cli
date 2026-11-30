@@ -520,9 +520,6 @@ fn find_reusable(
 ) -> anyhow::Result<Reuse> {
     let entries = local_instance::select_entries(registry_dir, Some(dcc_type), instance_hint)?;
     let owning_operation = store.find_owned(dcc_type, project)?;
-    let owned_id = owning_operation
-        .as_ref()
-        .map(|operation| operation.operation_id.as_str());
     let owned_pid = owning_operation
         .as_ref()
         .and_then(|operation| operation.pid);
@@ -530,10 +527,12 @@ fn find_reusable(
     let matched: Vec<ServiceEntry> = entries
         .into_iter()
         .filter(|entry| {
-            entry_metadata(entry, OPERATION_METADATA_KEYS).is_some_and(|id| Some(id) == owned_id)
-                || owned_pid
-                    .is_some_and(|pid| entry.pid == Some(pid) || entry.host_pid == Some(pid))
-                || entry_project(entry).is_some_and(|bound| same_path(&bound, project))
+            if let Some(bound) = entry_project(entry) {
+                return same_path(&bound, project);
+            }
+            owning_operation
+                .as_ref()
+                .is_some_and(|owner| entry_matches_operation(entry, owner))
         })
         .collect();
     if matched.is_empty() {
@@ -581,10 +580,15 @@ fn find_reusable(
 }
 
 fn entry_matches_operation(entry: &ServiceEntry, operation: &LifecycleOperation) -> bool {
-    entry_metadata(entry, OPERATION_METADATA_KEYS).is_some_and(|id| id == operation.operation_id)
-        || operation
-            .pid
-            .is_some_and(|pid| entry.pid == Some(pid) || entry.host_pid == Some(pid))
+    if let Some(id) = entry_metadata(entry, OPERATION_METADATA_KEYS) {
+        return id == operation.operation_id;
+    }
+    if let Some(id) = &operation.instance_id {
+        return entry.instance_id.to_string().eq_ignore_ascii_case(id);
+    }
+    operation
+        .pid
+        .is_some_and(|pid| entry.pid == Some(pid) || entry.host_pid == Some(pid))
 }
 
 // ── Registration wait ──────────────────────────────────────────────────────
@@ -634,22 +638,25 @@ fn select_registration(
     operation_id: &str,
     pid: Option<u32>,
 ) -> Option<ServiceEntry> {
-    if let Some(entry) = entries
-        .iter()
+    let candidates = entries.iter().filter(|entry| {
+        entry_project(entry).is_none_or(|bound| same_path(&bound, project))
+            && entry_metadata(entry, OPERATION_METADATA_KEYS).is_none_or(|id| id == operation_id)
+    });
+    if let Some(entry) = candidates
+        .clone()
         .find(|entry| entry_metadata(entry, OPERATION_METADATA_KEYS) == Some(operation_id))
     {
         return Some(entry.clone());
     }
     if let Some(entry) = pid.and_then(|pid| {
-        entries
-            .iter()
+        candidates
+            .clone()
             .find(|entry| entry.pid == Some(pid) || entry.host_pid == Some(pid))
     }) {
         return Some(entry.clone());
     }
-    let bound: Vec<&ServiceEntry> = entries
-        .iter()
-        .filter(|entry| entry_project(entry).is_some_and(|bound| same_path(&bound, project)))
+    let bound: Vec<&ServiceEntry> = candidates
+        .filter(|entry| entry_project(entry).is_some())
         .collect();
     match bound.as_slice() {
         [] => None,
@@ -962,16 +969,7 @@ fn readable_path(path: &Path) -> PathBuf {
 }
 
 pub fn same_path(left: &Path, right: &Path) -> bool {
-    if left == right {
-        return true;
-    }
-    let left = std::fs::canonicalize(left).unwrap_or_else(|_| left.to_path_buf());
-    let right = std::fs::canonicalize(right).unwrap_or_else(|_| right.to_path_buf());
-    left == right
-        || left
-            .display()
-            .to_string()
-            .eq_ignore_ascii_case(&right.display().to_string())
+    left == right || same_file::is_same_file(left, right).unwrap_or(false)
 }
 
 pub fn entry_metadata<'a>(entry: &'a ServiceEntry, keys: &[&str]) -> Option<&'a str> {

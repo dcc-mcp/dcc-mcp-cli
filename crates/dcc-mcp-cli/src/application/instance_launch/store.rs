@@ -70,7 +70,9 @@ impl LifecycleStore {
         interval: Duration,
     ) -> anyhow::Result<Option<LifecycleLock>> {
         self.create_dir()?;
-        let binding = binding_key(dcc_type, project);
+        // Case aliases on a case-insensitive volume must contend on one lock.
+        // Distinct case-sensitive directories still have separate owner records.
+        let binding = binding_key(dcc_type, project).to_ascii_lowercase();
         let digest = Sha256::digest(binding.as_bytes());
         let suffix = digest
             .iter()
@@ -109,10 +111,23 @@ impl LifecycleStore {
         // erase the other's binding.
         let _index_lock = self.lock_index()?;
         let mut index = self.read_index()?;
-        index.operations.insert(
-            binding_key(&operation.dcc_type, &operation.project),
-            operation.operation_id.clone(),
-        );
+        let key = binding_key(&operation.dcc_type, &operation.project);
+        // Older indices folded the project path on every filesystem. Preserve
+        // a distinct project's legacy owner before replacing a colliding key.
+        if let Some(previous_id) = index.operations.get(&key)
+            && previous_id != &operation.operation_id
+            && let Some(previous) = self.load(previous_id)?
+            && !crate::application::instance_launch::same_path(
+                &previous.project,
+                &operation.project,
+            )
+        {
+            index
+                .operations
+                .entry(binding_key(&previous.dcc_type, &previous.project))
+                .or_insert(previous.operation_id);
+        }
+        index.operations.insert(key, operation.operation_id.clone());
         self.write_index(&index)?;
         Ok(())
     }
@@ -159,8 +174,11 @@ impl LifecycleStore {
         project: &Path,
     ) -> anyhow::Result<Option<LifecycleOperation>> {
         let index = self.read_index()?;
-        if let Some(operation_id) = index.operations.get(&binding_key(dcc_type, project)) {
-            return self.load(operation_id);
+        if let Some(operation_id) = index.operations.get(&binding_key(dcc_type, project))
+            && let Some(operation) = self.load(operation_id)?
+            && crate::application::instance_launch::same_path(&operation.project, project)
+        {
+            return Ok(Some(operation));
         }
         // Records store the canonical project path, so a caller that passes a
         // non-canonical (or differently-prefixed) path still has to find its
@@ -254,7 +272,7 @@ pub fn binding_key(dcc_type: &str, project: &Path) -> String {
     format!(
         "{}|{}",
         dcc_type.trim().to_ascii_lowercase(),
-        project.display().to_string().to_ascii_lowercase()
+        project.display()
     )
 }
 
@@ -295,6 +313,57 @@ mod tests {
         store.save(&operation("op-1", "Unity", &project)).unwrap();
 
         assert!(store.find_owned("unity", &project).unwrap().is_some());
+    }
+
+    #[test]
+    fn legacy_folded_key_does_not_select_or_overwrite_a_distinct_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let upper = dir.path().join("Pack");
+        let lower = dir.path().join("pack");
+        fs::create_dir(&upper).unwrap();
+        if lower.exists() {
+            assert!(crate::application::instance_launch::same_path(
+                &upper, &lower
+            ));
+            return;
+        }
+        fs::create_dir(&lower).unwrap();
+        let store = LifecycleStore::new(dir.path());
+        let original = operation("upper-op", "maya", &upper);
+        store.save_unbound(&original).unwrap();
+        let mut legacy = OperationIndex::default();
+        legacy.operations.insert(
+            binding_key("maya", &upper).to_ascii_lowercase(),
+            original.operation_id,
+        );
+        store.write_index(&legacy).unwrap();
+        assert!(store.find_owned("maya", &lower).unwrap().is_none());
+        assert_eq!(
+            store
+                .find_owned("maya", &upper)
+                .unwrap()
+                .unwrap()
+                .operation_id,
+            "upper-op"
+        );
+
+        store.save(&operation("lower-op", "maya", &lower)).unwrap();
+        assert_eq!(
+            store
+                .find_owned("maya", &upper)
+                .unwrap()
+                .unwrap()
+                .operation_id,
+            "upper-op"
+        );
+        assert_eq!(
+            store
+                .find_owned("maya", &lower)
+                .unwrap()
+                .unwrap()
+                .operation_id,
+            "lower-op"
+        );
     }
 
     #[test]

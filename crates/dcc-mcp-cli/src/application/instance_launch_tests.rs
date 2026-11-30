@@ -781,6 +781,42 @@ async fn advertised_blocking_state_drives_the_next_action() {
 }
 
 #[test]
+fn a_pid_match_cannot_override_a_conflicting_project_or_operation() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("Pack");
+    let other = root.path().join("Other");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let mut entry = ServiceEntry::new("maya", "127.0.0.1", 18080);
+    entry.host_pid = Some(std::process::id());
+    entry
+        .metadata
+        .insert("dcc_mcp_project".into(), other.display().to_string());
+    assert!(
+        select_registration(
+            std::slice::from_ref(&entry),
+            &project,
+            "owner",
+            entry.host_pid
+        )
+        .is_none()
+    );
+    entry.metadata.clear();
+    entry
+        .metadata
+        .insert("dcc_mcp_operation_id".into(), "another-owner".into());
+    assert!(
+        select_registration(
+            std::slice::from_ref(&entry),
+            &project,
+            "owner",
+            entry.host_pid
+        )
+        .is_none()
+    );
+}
+
+#[test]
 fn registration_prefers_operation_id_over_pid() {
     let dir = tempfile::tempdir().unwrap();
     let registry = dir.path().join("registry");
