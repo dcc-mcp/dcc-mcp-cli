@@ -82,7 +82,15 @@ pub async fn start_instance(request: StartInstanceRequest) -> anyhow::Result<Val
         started,
         dry_run: request.dry_run,
         authorized: request.authorized,
+        instance_hint: request.instance_id.as_deref(),
     };
+    if request
+        .instance_id
+        .as_deref()
+        .is_some_and(|id| id.trim().is_empty())
+    {
+        anyhow::bail!("instance-id must identify a registered instance");
+    }
 
     // ── Stage: project binding ──────────────────────────────────────────────
     let Some(project) = canonical_dir(&request.project) else {
@@ -153,23 +161,6 @@ pub async fn start_instance(request: StartInstanceRequest) -> anyhow::Result<Val
         return Ok(report.dry_run(&plan));
     }
 
-    // ── Stage: authorization ────────────────────────────────────────────────
-    if !request.authorized {
-        return Ok(report.failure(
-            LaunchStage::Authorization,
-            BlockingState::AuthorizationRequired,
-            format!(
-                "launching {}{} requires explicit operator authorization; re-run with --yes",
-                plan.executable.display(),
-                plan.version
-                    .as_deref()
-                    .map(|version| format!(" ({version})"))
-                    .unwrap_or_default()
-            ),
-            json!({ "launch_plan": plan.summary() }),
-        ));
-    }
-
     // ── Stage: reuse / convergence ──────────────────────────────────────────
     match find_reusable(
         &request.registry_dir,
@@ -194,7 +185,7 @@ pub async fn start_instance(request: StartInstanceRequest) -> anyhow::Result<Val
                 LaunchStage::Reuse,
                 BlockingState::AdapterBootstrap,
                 format!(
-                    "{dcc_type} launch by operation {} is still running but has not registered; refusing to spawn a second host",
+                    "{dcc_type} process owned by operation {} is alive without a matching live registration",
                     owning_operation.operation_id
                 ),
                 json!({
@@ -254,7 +245,33 @@ pub async fn start_instance(request: StartInstanceRequest) -> anyhow::Result<Val
                 converged.map(Value::String).unwrap_or(Value::Null);
             return Ok(value);
         }
-        Reuse::None => {}
+        Reuse::None => {
+            if let Some(instance_id) = &request.instance_id {
+                return Ok(report.failure(
+                    LaunchStage::Reuse,
+                    BlockingState::InstanceUnavailable,
+                    format!("requested {dcc_type} instance '{instance_id}' has no live binding to this project"),
+                    json!({ "requested_instance_id": instance_id, "launch_plan": plan.summary() }),
+                ));
+            }
+        }
+    }
+
+    // ── Stage: authorization ────────────────────────────────────────────────
+    if !request.authorized {
+        return Ok(report.failure(
+            LaunchStage::Authorization,
+            BlockingState::AuthorizationRequired,
+            format!(
+                "launching {}{} requires explicit operator authorization; re-run with --yes",
+                plan.executable.display(),
+                plan.version
+                    .as_deref()
+                    .map(|version| format!(" ({version})"))
+                    .unwrap_or_default()
+            ),
+            json!({ "launch_plan": plan.summary() }),
+        ));
     }
 
     // ── Stage: launch ───────────────────────────────────────────────────────
@@ -499,13 +516,11 @@ fn find_reusable(
         })
         .collect();
     if matched.is_empty() {
-        // A launch can time out before the host registers. Its operation still
-        // owns a live process in the same registry, so an immediate retry must
-        // converge instead of spawning a second host. Check this only after
-        // matching registry rows so a late registration can be claimed.
+        // A live owner may be awaiting its first registration or recovering a lost one.
+        // An explicit selector must be reconciled against a matching live row.
         if let Some(operation) = owning_operation.as_ref()
             && operation.owned
-            && operation.instance_id.is_none()
+            && instance_hint.is_none()
             && owned_pid.is_some_and(crate::application::gateway_ensure::is_process_alive)
         {
             return Ok(Reuse::PendingOwner {
@@ -697,6 +712,7 @@ struct ReportContext<'a> {
     started: Instant,
     dry_run: bool,
     authorized: bool,
+    instance_hint: Option<&'a str>,
 }
 
 impl<'a> ReportContext<'a> {
@@ -752,9 +768,22 @@ impl<'a> ReportContext<'a> {
         value["dispatch_state"] = Value::Null;
         value["converged_on_operation_id"] = Value::Null;
         value["diagnostics"] = diagnostics;
-        value["next_action"] =
-            blocking.next_action(self.dcc_type, Some(self.project()), Some(self.operation_id));
+        value["next_action"] = self.next_action(blocking, self.instance_hint);
         value
+    }
+
+    fn next_action(&self, blocking: BlockingState, instance_hint: Option<&str>) -> Value {
+        let mut action =
+            blocking.next_action(self.dcc_type, Some(self.project()), Some(self.operation_id));
+        if let Some(id) = instance_hint
+            && let Some(command) = action["command"].as_array_mut()
+            && command
+                .iter()
+                .any(|arg| arg == "start-instance" || arg == "search")
+        {
+            command.extend([json!("--instance-id"), json!(id)]);
+        }
+        action
     }
 
     fn dry_run(&self, plan: &LaunchPlan) -> Value {
@@ -766,8 +795,17 @@ impl<'a> ReportContext<'a> {
         value["stage"] = Value::String(LaunchStage::ResolvePlan.as_str().to_string());
         value["timeout_stage"] = Value::Null;
         value["blocking_state"] = Value::String(BlockingState::None.as_str().to_string());
-        value["would_launch"] = Value::Bool(true);
+        value["would_launch"] = Value::Bool(self.instance_hint.is_none());
         value["launch_plan"] = plan.summary();
+        if let Some(id) = self.instance_hint {
+            value["requested_instance_id"] = json!(id);
+            value["message"] = json!(
+                "Resolved launch plan. The selected instance must already be registered for this project."
+            );
+            value["next_action"] =
+                self.next_action(BlockingState::InstanceUnavailable, self.instance_hint);
+            return value;
+        }
         value["message"] = Value::String(format!(
             "dry run resolved a launch plan for '{}'; re-run with --yes to launch",
             self.dcc_type
@@ -877,8 +915,7 @@ impl<'a> ReportContext<'a> {
         }
         value["blocking_state"] = Value::String(blocking.as_str().to_string());
         value["retryable"] = Value::Bool(blocking.retryable());
-        value["next_action"] =
-            blocking.next_action(self.dcc_type, Some(self.project()), Some(self.operation_id));
+        value["next_action"] = self.next_action(blocking, Some(&entry.instance_id.to_string()));
         value
     }
 }

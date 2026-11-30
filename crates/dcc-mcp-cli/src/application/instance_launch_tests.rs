@@ -342,6 +342,64 @@ async fn launched_host_registers_and_is_selected_by_its_project_binding() {
 // ── Stage: reuse / convergence ─────────────────────────────────────────────
 
 #[tokio::test]
+async fn a_missing_pinned_instance_cannot_launch_a_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "ProjectA", &argv_for(&executable, flag));
+    let registry = dir.path().join("registry");
+    let mut req = request(&project, &registry, 300);
+    let missing = uuid::Uuid::new_v4().to_string();
+    req.instance_id = Some(missing.clone());
+
+    req.dry_run = true;
+    let preview = start_instance(req.clone()).await.unwrap();
+    assert_eq!(preview["would_launch"], false);
+    assert_eq!(preview["requested_instance_id"], missing);
+    assert_eq!(preview["next_action"]["id"], "reconcile_instance_binding");
+    req.dry_run = false;
+    let value = start_instance(req).await.unwrap();
+    assert_eq!(value["blocking_state"], "instance_unavailable", "{value}");
+    assert_eq!(value["diagnostics"]["requested_instance_id"], missing);
+    assert_eq!(value["launched"], false);
+    assert!(
+        LifecycleStore::new(&registry)
+            .find_owned("unity", &project)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_registered_owner_survives_a_missing_registry_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "ProjectA", &argv_for(&executable, flag));
+    let registry = dir.path().join("registry");
+    let store = LifecycleStore::new(&registry);
+    let mut owner = LifecycleOperation::new("existing-op", "unity", &project, &executable, None);
+    owner.launched = true;
+    owner.owned = true;
+    owner.pid = Some(std::process::id());
+    owner.instance_id = Some(uuid::Uuid::new_v4().to_string());
+    store.save(&owner).unwrap();
+
+    let value = start_instance(request(&project, &registry, 300))
+        .await
+        .unwrap();
+    assert_eq!(value["blocking_state"], "adapter_bootstrap", "{value}");
+    assert_eq!(value["converged_on_operation_id"], owner.operation_id);
+    assert_eq!(value["launched"], false);
+    assert_eq!(
+        store
+            .find_owned("unity", &project)
+            .unwrap()
+            .unwrap()
+            .instance_id,
+        owner.instance_id
+    );
+}
+
+#[tokio::test]
 async fn existing_project_bound_instance_is_reused_without_launching() {
     let dir = tempfile::tempdir().unwrap();
     let (executable, flag) = noop_executable();
@@ -354,9 +412,9 @@ async fn existing_project_bound_instance_is_reused_without_launching() {
         &[("dcc_mcp_project", &project.display().to_string())],
     );
 
-    let value = start_instance(request(&project, &registry, 300))
-        .await
-        .unwrap();
+    let mut req = request(&project, &registry, 300);
+    req.authorized = false;
+    let value = start_instance(req).await.unwrap();
 
     assert_eq!(value["ok"], true);
     assert_eq!(value["ready"], true);
@@ -648,6 +706,8 @@ async fn instance_id_disambiguates_an_ambiguous_project_binding() {
     assert_eq!(value["ok"], true);
     assert_eq!(value["reused"], true);
     assert_eq!(value["instance_id"], first.instance_id.to_string());
+    let next = value["next_action"]["command"].as_array().unwrap();
+    assert!(next.ends_with(&[json!("--instance-id"), json!(first.instance_id.to_string())]));
 }
 
 #[tokio::test]

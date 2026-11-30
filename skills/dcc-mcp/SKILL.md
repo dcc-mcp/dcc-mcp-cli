@@ -92,9 +92,11 @@ For these requests:
 2. If host support is unclear, run `dccmcp discover` and
    `dccmcp dcc-types`; use the exact catalog `dcc_type` value instead of
    guessing aliases.
-3. Inventory live instances before choosing a host. If more than one matching
-   instance exists, use task context or ask the user which scene/session owns
-   the change.
+3. Keep the gateway, project, instance ID and document in the task checkpoint.
+   On a follow-up, verify that binding against the live inventory and the open
+   document before editing. Use the returned instance ID for scoped discovery
+   and calls. If the target disappears, reconcile its registration and document
+   before dispatch. An empty registry can coexist with open, unsaved scenes.
 4. Search by the user's intent and target DCC, copy the returned tool slug,
    inspect its schema and annotations, then call it.
 5. Use raw scripting only when no typed tool covers the operation and the
