@@ -6,11 +6,18 @@
 //! stop it).
 
 use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use fs4::{FileExt, TryLockError};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tempfile::NamedTempFile;
 
+use crate::application::atomic_file;
 use crate::domain::start_instance::{
     LIFECYCLE_DIR_NAME, LIFECYCLE_INDEX_FILE, LIFECYCLE_OPERATION_SCHEMA_VERSION,
     LifecycleOperation,
@@ -29,6 +36,18 @@ pub struct LifecycleStore {
     dir: PathBuf,
 }
 
+/// Held for the short launch transaction that checks for an existing owner,
+/// spawns at most one process, and commits that owner's record.
+pub struct LifecycleLock {
+    file: File,
+}
+
+impl Drop for LifecycleLock {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.file);
+    }
+}
+
 impl LifecycleStore {
     pub fn new(registry_dir: &Path) -> Self {
         Self {
@@ -40,15 +59,75 @@ impl LifecycleStore {
         &self.dir
     }
 
+    /// Acquire the per-DCC/project launch transaction lock without blocking a
+    /// Tokio worker. This lock is released as soon as the winning process is
+    /// persisted, before registration or readiness waits begin.
+    pub async fn acquire_launch_lock(
+        &self,
+        dcc_type: &str,
+        project: &Path,
+        timeout: Duration,
+        interval: Duration,
+    ) -> anyhow::Result<Option<LifecycleLock>> {
+        self.create_dir()?;
+        // Case aliases on a case-insensitive volume must contend on one lock.
+        // Distinct case-sensitive directories still have separate owner records.
+        let binding = binding_key(dcc_type, project).to_ascii_lowercase();
+        let digest = Sha256::digest(binding.as_bytes());
+        let suffix = digest
+            .iter()
+            .take(16)
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let path = self.dir.join(format!("launch-{suffix}.lock"));
+        let file = open_lock_file(&path)?;
+        let started = Instant::now();
+        loop {
+            match FileExt::try_lock(&file) {
+                Ok(()) => return Ok(Some(LifecycleLock { file })),
+                Err(TryLockError::WouldBlock) => {
+                    let elapsed = started.elapsed();
+                    if elapsed >= timeout {
+                        return Ok(None);
+                    }
+                    let remaining = timeout - elapsed;
+                    tokio::time::sleep(interval.max(Duration::from_millis(10)).min(remaining))
+                        .await;
+                }
+                Err(TryLockError::Error(error)) => {
+                    return Err(anyhow::Error::new(error)
+                        .context(format!("locking lifecycle launch file {}", path.display())));
+                }
+            }
+        }
+    }
+
     /// Persist `operation` and bind it to its `dcc_type|project` key.
     pub fn save(&self, operation: &LifecycleOperation) -> anyhow::Result<()> {
         self.save_record(operation)?;
 
+        // Different projects use different launch locks. A registry-wide lock
+        // bounds only the short index read-modify-write so neither process can
+        // erase the other's binding.
+        let _index_lock = self.lock_index()?;
         let mut index = self.read_index()?;
-        index.operations.insert(
-            binding_key(&operation.dcc_type, &operation.project),
-            operation.operation_id.clone(),
-        );
+        let key = binding_key(&operation.dcc_type, &operation.project);
+        // Older indices folded the project path on every filesystem. Preserve
+        // a distinct project's legacy owner before replacing a colliding key.
+        if let Some(previous_id) = index.operations.get(&key)
+            && previous_id != &operation.operation_id
+            && let Some(previous) = self.load(previous_id)?
+            && !crate::application::instance_launch::same_path(
+                &previous.project,
+                &operation.project,
+            )
+        {
+            index
+                .operations
+                .entry(binding_key(&previous.dcc_type, &previous.project))
+                .or_insert(previous.operation_id);
+        }
+        index.operations.insert(key, operation.operation_id.clone());
         self.write_index(&index)?;
         Ok(())
     }
@@ -62,14 +141,9 @@ impl LifecycleStore {
     }
 
     fn save_record(&self, operation: &LifecycleOperation) -> anyhow::Result<()> {
-        std::fs::create_dir_all(&self.dir)
-            .with_context(|| format!("creating lifecycle dir {}", self.dir.display()))?;
+        self.create_dir()?;
         let path = self.operation_path(&operation.operation_id);
-        let encoded =
-            serde_json::to_string_pretty(operation).context("encoding lifecycle operation")?;
-        std::fs::write(&path, encoded)
-            .with_context(|| format!("writing lifecycle operation {}", path.display()))?;
-        Ok(())
+        write_json_atomic(&path, operation)
     }
 
     pub fn load(&self, operation_id: &str) -> anyhow::Result<Option<LifecycleOperation>> {
@@ -100,8 +174,11 @@ impl LifecycleStore {
         project: &Path,
     ) -> anyhow::Result<Option<LifecycleOperation>> {
         let index = self.read_index()?;
-        if let Some(operation_id) = index.operations.get(&binding_key(dcc_type, project)) {
-            return self.load(operation_id);
+        if let Some(operation_id) = index.operations.get(&binding_key(dcc_type, project))
+            && let Some(operation) = self.load(operation_id)?
+            && crate::application::instance_launch::same_path(&operation.project, project)
+        {
+            return Ok(Some(operation));
         }
         // Records store the canonical project path, so a caller that passes a
         // non-canonical (or differently-prefixed) path still has to find its
@@ -139,13 +216,55 @@ impl LifecycleStore {
     }
 
     fn write_index(&self, index: &OperationIndex) -> anyhow::Result<()> {
-        std::fs::create_dir_all(&self.dir)
-            .with_context(|| format!("creating lifecycle dir {}", self.dir.display()))?;
-        let encoded = serde_json::to_string_pretty(index).context("encoding lifecycle index")?;
-        std::fs::write(self.index_path(), encoded)
-            .with_context(|| format!("writing lifecycle index {}", self.index_path().display()))?;
-        Ok(())
+        self.create_dir()?;
+        write_json_atomic(&self.index_path(), index)
     }
+
+    fn create_dir(&self) -> anyhow::Result<()> {
+        fs::create_dir_all(&self.dir)
+            .with_context(|| format!("creating lifecycle dir {}", self.dir.display()))
+    }
+
+    fn lock_index(&self) -> anyhow::Result<LifecycleLock> {
+        self.create_dir()?;
+        let path = self.dir.join("index.lock");
+        let file = open_lock_file(&path)?;
+        FileExt::lock(&file)
+            .with_context(|| format!("locking lifecycle index file {}", path.display()))?;
+        Ok(LifecycleLock { file })
+    }
+}
+
+fn open_lock_file(path: &Path) -> anyhow::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("opening lifecycle lock file {}", path.display()))
+}
+
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("lifecycle file has no parent: {}", path.display()))?;
+    let mut temporary = NamedTempFile::new_in(parent)
+        .with_context(|| format!("creating temporary lifecycle file in {}", parent.display()))?;
+    let encoded = serde_json::to_vec_pretty(value)
+        .with_context(|| format!("encoding lifecycle file {}", path.display()))?;
+    temporary
+        .write_all(&encoded)
+        .with_context(|| format!("writing temporary lifecycle file for {}", path.display()))?;
+    temporary
+        .write_all(b"\n")
+        .with_context(|| format!("finishing temporary lifecycle file for {}", path.display()))?;
+    temporary
+        .as_file()
+        .sync_all()
+        .with_context(|| format!("syncing temporary lifecycle file for {}", path.display()))?;
+    atomic_file::replace(temporary, path)
+        .with_context(|| format!("committing lifecycle file {}", path.display()))
 }
 
 /// Stable key binding one DCC type + project to one owning operation.
@@ -153,13 +272,15 @@ pub fn binding_key(dcc_type: &str, project: &Path) -> String {
     format!(
         "{}|{}",
         dcc_type.trim().to_ascii_lowercase(),
-        project.display().to_string().to_ascii_lowercase()
+        project.display()
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
 
     fn operation(id: &str, dcc_type: &str, project: &Path) -> LifecycleOperation {
         LifecycleOperation::new(
@@ -195,6 +316,57 @@ mod tests {
     }
 
     #[test]
+    fn legacy_folded_key_does_not_select_or_overwrite_a_distinct_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let upper = dir.path().join("Pack");
+        let lower = dir.path().join("pack");
+        fs::create_dir(&upper).unwrap();
+        if lower.exists() {
+            assert!(crate::application::instance_launch::same_path(
+                &upper, &lower
+            ));
+            return;
+        }
+        fs::create_dir(&lower).unwrap();
+        let store = LifecycleStore::new(dir.path());
+        let original = operation("upper-op", "maya", &upper);
+        store.save_unbound(&original).unwrap();
+        let mut legacy = OperationIndex::default();
+        legacy.operations.insert(
+            binding_key("maya", &upper).to_ascii_lowercase(),
+            original.operation_id,
+        );
+        store.write_index(&legacy).unwrap();
+        assert!(store.find_owned("maya", &lower).unwrap().is_none());
+        assert_eq!(
+            store
+                .find_owned("maya", &upper)
+                .unwrap()
+                .unwrap()
+                .operation_id,
+            "upper-op"
+        );
+
+        store.save(&operation("lower-op", "maya", &lower)).unwrap();
+        assert_eq!(
+            store
+                .find_owned("maya", &upper)
+                .unwrap()
+                .unwrap()
+                .operation_id,
+            "upper-op"
+        );
+        assert_eq!(
+            store
+                .find_owned("maya", &lower)
+                .unwrap()
+                .unwrap()
+                .operation_id,
+            "lower-op"
+        );
+    }
+
+    #[test]
     fn different_projects_get_different_owners() {
         let dir = tempfile::tempdir().unwrap();
         let store = LifecycleStore::new(dir.path());
@@ -227,5 +399,76 @@ mod tests {
         let store = LifecycleStore::new(dir.path());
 
         assert!(store.load("missing").unwrap().is_none());
+    }
+
+    #[test]
+    fn concurrent_project_saves_preserve_every_index_binding() {
+        const WRITERS: usize = 24;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = LifecycleStore::new(dir.path());
+        let barrier = Arc::new(Barrier::new(WRITERS));
+        let mut threads = Vec::new();
+        for index in 0..WRITERS {
+            let store = store.clone();
+            let barrier = Arc::clone(&barrier);
+            let root = dir.path().to_path_buf();
+            threads.push(thread::spawn(move || {
+                let project = root.join(format!("Project-{index}"));
+                let operation = operation(&format!("op-{index}"), "unity", &project);
+                barrier.wait();
+                store.save(&operation).unwrap();
+                project
+            }));
+        }
+
+        let projects = threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect::<Vec<_>>();
+        for (index, project) in projects.into_iter().enumerate() {
+            assert_eq!(
+                store
+                    .find_owned("unity", &project)
+                    .unwrap()
+                    .unwrap()
+                    .operation_id,
+                format!("op-{index}")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn launch_lock_wait_is_capped_by_the_remaining_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LifecycleStore::new(dir.path());
+        let project = dir.path().join("Project");
+        let _held = store
+            .acquire_launch_lock(
+                "unity",
+                &project,
+                Duration::from_secs(1),
+                Duration::from_millis(10),
+            )
+            .await
+            .unwrap()
+            .expect("initial launch lock");
+
+        let started = Instant::now();
+        let contended = store
+            .acquire_launch_lock(
+                "unity",
+                &project,
+                Duration::from_millis(75),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+
+        assert!(contended.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "a long retry interval must not extend the caller's timeout"
+        );
     }
 }

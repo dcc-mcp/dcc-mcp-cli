@@ -880,6 +880,7 @@ dependencies = [
  "libc",
  "reqwest 0.13.5",
  "semver",
+ "same-file",
  "serde",
  "serde_json",
  "serde_yaml_ng",

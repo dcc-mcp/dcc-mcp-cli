@@ -37,6 +37,7 @@ dcc-mcp-skills.workspace = true
 dirs.workspace = true
 flate2 = "1"
 fs4 = "1.1.0"
+same-file = "1"
 jsonschema = "0.28"
 reqwest.workspace = true
 semver.workspace = true

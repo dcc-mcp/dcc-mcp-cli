@@ -119,6 +119,8 @@ pub enum BlockingState {
     VersionMismatch,
     /// Several live instances claim the same project; Core refuses to choose.
     AmbiguousReuse,
+    /// The selected instance has no live binding to the requested project.
+    InstanceUnavailable,
     /// No launch plan could be resolved for the DCC type + project.
     LaunchPlanMissing,
     /// The launch needs explicit operator authorization.
@@ -150,6 +152,7 @@ impl BlockingState {
             Self::MissingExecutable => "missing_executable",
             Self::VersionMismatch => "version_mismatch",
             Self::AmbiguousReuse => "ambiguous_reuse",
+            Self::InstanceUnavailable => "instance_unavailable",
             Self::LaunchPlanMissing => "launch_plan_missing",
             Self::AuthorizationRequired => "authorization_required",
             Self::Timeout => "timeout",
@@ -263,7 +266,7 @@ impl BlockingState {
             }),
             Self::AdapterBootstrap => json!({
                 "id": "inspect_adapter_bootstrap",
-                "summary": "The host is running but the adapter/sidecar never registered. Inspect the instance diagnostics, then retry.",
+                "summary": "The host is running without a usable adapter registration. Inspect the instance diagnostics, then retry.",
                 "requires_consent": false,
                 "command": vec![
                     "dcc-mcp-cli".to_string(),
@@ -291,6 +294,12 @@ impl BlockingState {
                 "summary": "The recorded version does not match the requested version. Start without --version, or install the requested version.",
                 "requires_consent": true,
                 "command": project_args(&[]),
+            }),
+            Self::InstanceUnavailable => json!({
+                "id": "reconcile_instance_binding",
+                "summary": "Check the selected instance, its project and its adapter registration before continuing the task.",
+                "requires_consent": false,
+                "command": ["dcc-mcp-cli", "--output", "json", "list"],
             }),
             Self::AmbiguousReuse => json!({
                 "id": "select_exact_instance",
