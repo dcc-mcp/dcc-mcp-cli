@@ -1,4 +1,5 @@
 pub mod adapter_import;
+pub(crate) mod atomic_file;
 pub mod call_attribution;
 pub mod capabilities_result;
 pub mod client;

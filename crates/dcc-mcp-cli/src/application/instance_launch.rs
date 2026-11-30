@@ -162,6 +162,23 @@ pub async fn start_instance(request: StartInstanceRequest) -> anyhow::Result<Val
     }
 
     // ── Stage: reuse / convergence ──────────────────────────────────────────
+    let launch_lock = match store
+        .acquire_launch_lock(&dcc_type, &project, request.timeout, request.interval)
+        .await?
+    {
+        Some(lock) => lock,
+        None => {
+            return Ok(report.failure(
+                LaunchStage::Reuse,
+                BlockingState::Timeout,
+                format!(
+                    "timed out waiting for another {dcc_type} launch bound to {} to persist its owner",
+                    project.display()
+                ),
+                json!({ "lock_wait_ms": request.timeout.as_millis() as u64 }),
+            ));
+        }
+    };
     match find_reusable(
         &request.registry_dir,
         &dcc_type,
@@ -297,6 +314,10 @@ pub async fn start_instance(request: StartInstanceRequest) -> anyhow::Result<Val
     operation.pid = Some(pid);
     operation.touch();
     store.save(&operation)?;
+    // The owner is now durable, so a concurrent identical request can observe
+    // it. Registration and readiness may take seconds and must not serialize
+    // unrelated progress behind this project lock.
+    drop(launch_lock);
 
     // ── Stage: registration ─────────────────────────────────────────────────
     let registration = wait_for_registration(

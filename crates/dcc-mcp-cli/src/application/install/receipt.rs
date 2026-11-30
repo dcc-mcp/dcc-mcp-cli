@@ -7,6 +7,7 @@ use fs4::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::application::atomic_file;
 use crate::domain::install::{InstallPlan, InstallStepAction};
 
 use super::pip::{pip_show_args, pip_show_version};
@@ -18,7 +19,7 @@ mod receipt_matching;
 pub(super) use identity::*;
 #[cfg(test)]
 pub(super) use ownership::path_digest;
-use ownership::{path_digest_for_receipt, path_digest_with_policy, replace_receipt_file};
+use ownership::{path_digest_for_receipt, path_digest_with_policy};
 pub(super) use receipt_matching::receipt_match_details;
 
 #[cfg(test)]
@@ -718,7 +719,9 @@ pub(super) fn commit_install_receipt_with_lock(
         .as_file()
         .sync_all()
         .map_err(|error| format!("failed to sync install receipt: {error}"))?;
-    replace_receipt_file(temporary, &path).map(|()| true)
+    atomic_file::replace(temporary, &path)
+        .map(|()| true)
+        .map_err(|error| format!("failed to commit install receipt: {error}"))
 }
 
 fn pip_receipt_is_healthy(expected: &InstallReceipt) -> Result<bool, String> {
