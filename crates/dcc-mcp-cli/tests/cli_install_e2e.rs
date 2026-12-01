@@ -615,7 +615,7 @@ fn install_bundled_catalog_pins_office_adapter_wheels() {
 fn bundled_catalog_reports_current_core_adapter_versions() {
     for (dcc_type, expected_version) in [
         ("maya", "0.9.42"),
-        ("houdini", "0.31.5"),
+        ("houdini", "0.45.0"),
         ("blender", "0.1.43"),
         ("3dsmax", "0.1.40"),
         ("photoshop", "0.1.44"),
@@ -631,6 +631,36 @@ fn bundled_catalog_reports_current_core_adapter_versions() {
 
         assert_eq!(plan["adapter"]["version"], expected_version, "{dcc_type}");
     }
+}
+
+#[test]
+fn bundled_houdini_plan_pins_verified_wheel_and_core_bound() {
+    let plan = run_json_with_env_removed(
+        &[
+            "install",
+            "--dcc-type",
+            "houdini",
+            "--python",
+            "test-python",
+        ],
+        &[],
+        &["DCC_MCP_CATALOG_PATH", "DCC_MCP_INSTALL_PYTHON"],
+    );
+
+    assert_eq!(plan["adapter"]["version"], "0.45.0");
+    assert_eq!(plan["adapter"]["min_core_version"], "0.20.14");
+    assert_eq!(plan["adapter"]["core_requirement"], ">=0.20.14,<0.21.0");
+
+    let action = &plan["steps"][0]["action"];
+    assert_eq!(action["version"], "0.45.0");
+    assert_eq!(
+        action["artifact_url"],
+        "https://files.pythonhosted.org/packages/12/da/98d957c396581180ff3df552ad00d1c5611f015851f368cf0ed4402b0cc8/dcc_mcp_houdini-0.45.0-py3-none-any.whl"
+    );
+    assert_eq!(
+        action["sha256"],
+        "ba7255f6958e292ff0d7c0275eca62a0aa2e80f54329b6b47705fcabaced8e33"
+    );
 }
 
 #[test]
