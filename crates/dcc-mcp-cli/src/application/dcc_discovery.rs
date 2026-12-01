@@ -295,7 +295,13 @@ fn installation_from_path(spec: &DccSpec, path: &Path, source: &str) -> Option<D
     let executable = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let install_root = infer_install_root(&executable, spec);
     let python = find_python(spec, &executable);
-    let version = extract_version(&install_root).or_else(|| extract_version(&executable));
+    let version = if spec.dcc_type == "houdini" {
+        houdini_path_version(&executable)
+            .or_else(|| extract_version(&install_root))
+            .or_else(|| extract_version(&executable))
+    } else {
+        extract_version(&install_root).or_else(|| extract_version(&executable))
+    };
 
     Some(DccInstallation {
         dcc_type: spec.dcc_type.to_string(),
@@ -353,6 +359,31 @@ fn is_known_executable(spec: &DccSpec, name: &str) -> bool {
         .any(|candidate| candidate.eq_ignore_ascii_case(name))
 }
 
+fn houdini_path_version(path: &Path) -> Option<String> {
+    let components: Vec<_> = path.components().collect();
+    for (index, component) in components.iter().enumerate().rev() {
+        let name = component.as_os_str().to_string_lossy();
+        let lower = name.to_ascii_lowercase();
+        let Some(suffix) = lower.strip_prefix("houdini") else {
+            continue;
+        };
+        let candidate = if suffix.is_empty() {
+            components.get(index + 1)?.as_os_str().to_string_lossy()
+        } else {
+            suffix.trim_start_matches([' ', '-', '_']).into()
+        };
+        let version: String = candidate
+            .chars()
+            .take_while(|character| character.is_ascii_digit() || *character == '.')
+            .collect();
+        let version = version.trim_end_matches('.');
+        if !version.is_empty() {
+            return Some(version.to_string());
+        }
+    }
+    None
+}
+
 fn extract_version(path: &Path) -> Option<String> {
     let text = path.to_string_lossy();
     let mut current = String::new();
@@ -406,6 +437,61 @@ fn dedupe_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn houdini_version_ignores_python_and_thm_variant_numbers() {
+        let path = Path::new("cache")
+            .join("houdini")
+            .join("22.0.368-thm.1")
+            .join("platform-windows")
+            .join("vc_redist_2015-14.0")
+            .join("python-3.13")
+            .join("bin")
+            .join("houdini.exe");
+        assert_eq!(houdini_path_version(&path).as_deref(), Some("22.0.368"));
+        let standard = Path::new("Side Effects Software")
+            .join("Houdini 20.5.445")
+            .join("bin")
+            .join("houdini.exe");
+        assert_eq!(houdini_path_version(&standard).as_deref(), Some("20.5.445"));
+        assert_eq!(houdini_path_version(Path::new("houdini.exe")), None);
+    }
+
+    #[test]
+    fn houdini_installation_uses_product_version_from_nested_package_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp
+            .path()
+            .join("houdini")
+            .join("22.0.368-thm.1")
+            .join("platform-windows")
+            .join("vc_redist_2015-14.0")
+            .join("python-3.13")
+            .join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let executable = bin.join(if cfg!(windows) {
+            "houdini.exe"
+        } else {
+            "houdini"
+        });
+        let interpreter = bin.join(if cfg!(windows) {
+            "hython.exe"
+        } else {
+            "hython"
+        });
+        fs::write(&executable, b"").unwrap();
+        fs::write(&interpreter, b"").unwrap();
+        let spec = SPECS
+            .iter()
+            .find(|spec| spec.dcc_type == "houdini")
+            .unwrap();
+        let found = installation_from_path(spec, &executable, "test").unwrap();
+        assert_eq!(found.version.as_deref(), Some("22.0.368"));
+        assert_eq!(
+            found.python.as_deref(),
+            Some(fs::canonicalize(interpreter).unwrap().as_path())
+        );
+    }
 
     #[test]
     fn detects_known_executable_and_host_python() {
