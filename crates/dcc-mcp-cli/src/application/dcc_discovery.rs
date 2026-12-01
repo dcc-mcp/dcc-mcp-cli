@@ -368,7 +368,10 @@ fn houdini_path_version(path: &Path) -> Option<String> {
             continue;
         };
         let candidate = if suffix.is_empty() {
-            components.get(index + 1)?.as_os_str().to_string_lossy()
+            let Some(next) = components.get(index + 1) else {
+                continue;
+            };
+            next.as_os_str().to_string_lossy()
         } else {
             suffix.trim_start_matches([' ', '-', '_']).into()
         };
@@ -454,6 +457,11 @@ mod tests {
             .join("bin")
             .join("houdini.exe");
         assert_eq!(houdini_path_version(&standard).as_deref(), Some("20.5.445"));
+        let unix = Path::new("houdini")
+            .join("22.0.368")
+            .join("bin")
+            .join("houdini");
+        assert_eq!(houdini_path_version(&unix).as_deref(), Some("22.0.368"));
         assert_eq!(houdini_path_version(Path::new("houdini.exe")), None);
     }
 
