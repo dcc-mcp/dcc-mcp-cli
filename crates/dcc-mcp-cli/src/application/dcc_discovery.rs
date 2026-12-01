@@ -379,7 +379,7 @@ fn houdini_path_version(path: &Path) -> Option<String> {
             .chars()
             .take_while(|character| character.is_ascii_digit() || *character == '.')
             .collect();
-        let version = version.trim_end_matches('.');
+        let version = version.trim_matches('.');
         if !version.is_empty() {
             return Some(version.to_string());
         }
@@ -457,6 +457,8 @@ mod tests {
             .join("bin")
             .join("houdini.exe");
         assert_eq!(houdini_path_version(&standard).as_deref(), Some("20.5.445"));
+        let dotted = Path::new("Houdini.20.5.445").join("bin").join("houdini");
+        assert_eq!(houdini_path_version(&dotted).as_deref(), Some("20.5.445"));
         let unix = Path::new("houdini")
             .join("22.0.368")
             .join("bin")
