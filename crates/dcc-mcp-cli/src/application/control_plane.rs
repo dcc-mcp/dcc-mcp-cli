@@ -167,6 +167,12 @@ impl DccControlPlane {
                 Err(ClientError::Http(HttpError::Request(error))) if error.is_connect() => {
                     local_control::load_skill_local(self.registry_dir()?, fallback_body).await
                 }
+                Err(error)
+                    if request_targets_instance(&fallback_body)
+                        && gateway_reported_instance_offline(&error) =>
+                {
+                    local_control::load_skill_local(self.registry_dir()?, fallback_body).await
+                }
                 Err(error) => Err(error.into()),
             }
         } else if self.uses_direct_local() {
@@ -637,6 +643,26 @@ impl DccControlPlane {
     fn gateway_client(&self) -> DccMcpClient {
         DccMcpClient::new(self.endpoint.clone())
     }
+}
+
+fn request_targets_instance(body: &Value) -> bool {
+    body.get("instance_id")
+        .and_then(Value::as_str)
+        .is_some_and(|instance_id| !instance_id.trim().is_empty())
+}
+
+fn gateway_reported_instance_offline(error: &ClientError) -> bool {
+    let ClientError::Http(HttpError::Status { status, body }) = error else {
+        return false;
+    };
+    if *status != reqwest::StatusCode::BAD_GATEWAY {
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    value.get("kind").and_then(Value::as_str) == Some("instance-offline")
+        || value.pointer("/error/kind").and_then(Value::as_str) == Some("instance-offline")
 }
 
 fn attach_call_route(mut value: Value, direct_local: bool) -> Value {

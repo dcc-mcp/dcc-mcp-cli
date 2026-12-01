@@ -1,14 +1,19 @@
 use super::*;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use axum::extract::{Query, Request, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use dcc_mcp_transport::discovery::file_registry::FileRegistry;
+use dcc_mcp_transport::discovery::types::ServiceEntry;
 use tempfile::tempdir;
 
 async fn echo_request_id(request: Request, next: Next) -> Response {
@@ -58,6 +63,172 @@ async fn local_load_skill_routes_through_gateway_to_keep_index_coherent() {
     assert_eq!(result["source"], "gateway");
     assert_eq!(result["registered_tools"][0], "blender_scene__list_objects");
     server.abort();
+}
+
+#[tokio::test]
+async fn targeted_load_skill_falls_back_to_local_mcp_when_gateway_reports_instance_offline() {
+    async fn gateway_load_skill(
+        State(calls): State<Arc<AtomicUsize>>,
+    ) -> (StatusCode, Json<Value>) {
+        calls.fetch_add(1, Ordering::SeqCst);
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "error": {
+                    "kind": "instance-offline",
+                    "previous_status": "unreachable",
+                    "retryable": true
+                }
+            })),
+        )
+    }
+
+    async fn local_mcp(
+        State(calls): State<Arc<AtomicUsize>>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Response {
+        let accept = headers
+            .get(header::ACCEPT)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        if !(accept.contains("application/json") && accept.contains("text/event-stream")) {
+            return StatusCode::NOT_ACCEPTABLE.into_response();
+        }
+
+        match body
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+        {
+            "initialize" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": body.get("id").cloned().unwrap_or(Value::Null),
+                "result": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {"tools": {"listChanged": true}},
+                    "serverInfo": {"name": "fixture-local-mcp", "version": "test"}
+                }
+            }))
+            .into_response(),
+            "notifications/initialized" => (StatusCode::ACCEPTED, Json(json!({}))).into_response(),
+            "tools/call" => {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let arguments = body
+                    .pointer("/params/arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": body.get("id").cloned().unwrap_or(Value::Null),
+                    "result": {
+                        "isError": false,
+                        "content": [],
+                        "structuredContent": {
+                            "loaded": true,
+                            "skill_name": arguments.get("skill_name").cloned().unwrap_or(Value::Null),
+                            "registered_tools": ["workflow__run"]
+                        }
+                    }
+                }))
+                .into_response()
+            }
+            _ => (
+                StatusCode::OK,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": body.get("id").cloned().unwrap_or(Value::Null),
+                    "error": {"code": -32601, "message": "method not found"}
+                })),
+            )
+                .into_response(),
+        }
+    }
+
+    let gateway_calls = Arc::new(AtomicUsize::new(0));
+    let gateway_app = Router::new()
+        .route("/v1/load_skill", post(gateway_load_skill))
+        .with_state(gateway_calls.clone());
+    let gateway_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gateway_addr = gateway_listener.local_addr().unwrap();
+    let gateway_server = tokio::spawn(async move {
+        axum::serve(gateway_listener, gateway_app).await.unwrap();
+    });
+
+    let local_calls = Arc::new(AtomicUsize::new(0));
+    let local_app = Router::new()
+        .route("/mcp", post(local_mcp))
+        .with_state(local_calls.clone());
+    let local_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_addr = local_listener.local_addr().unwrap();
+    let local_server = tokio::spawn(async move {
+        axum::serve(local_listener, local_app).await.unwrap();
+    });
+
+    let registry = tempdir().unwrap();
+    let file_registry = FileRegistry::new(registry.path()).unwrap();
+    let mut entry = ServiceEntry::new("houdini", "127.0.0.1", 0);
+    entry
+        .metadata
+        .insert("mcp_url".to_string(), format!("http://{local_addr}/mcp"));
+    let instance_id = entry.instance_id.to_string();
+    let instance_short = entry.instance_id.simple().to_string()[..8].to_string();
+    file_registry.register(entry).unwrap();
+
+    let control = DccControlPlane::new(
+        GatewayTarget::Local,
+        Endpoint::new(format!("http://{gateway_addr}")),
+        Some(registry.path().to_path_buf()),
+        false,
+    );
+    let loaded = control
+        .load_skill(LoadSkillRequest {
+            body: json!({
+                "skill_name": "houdini-geometry",
+                "dcc_type": "houdini",
+                "instance_id": instance_short
+            }),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(gateway_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(loaded["source"], "local_mcp");
+    assert_eq!(loaded["loaded"], true);
+    assert_eq!(loaded["dcc_type"], "houdini");
+    assert_eq!(loaded["instance_id"], instance_id);
+    assert_eq!(loaded["registered_tools"][0], "workflow__run");
+
+    gateway_server.abort();
+    local_server.abort();
+}
+
+#[test]
+fn load_skill_fallback_requires_an_explicit_target_and_instance_offline_502() {
+    assert!(request_targets_instance(
+        &json!({"instance_id": "855b258c"})
+    ));
+    assert!(!request_targets_instance(&json!({"instance_id": "  "})));
+    assert!(!request_targets_instance(&json!({})));
+
+    let offline = ClientError::Http(HttpError::Status {
+        status: reqwest::StatusCode::BAD_GATEWAY,
+        body: json!({"error": {"kind": "instance-offline"}}).to_string(),
+    });
+    assert!(gateway_reported_instance_offline(&offline));
+
+    let wrong_status = ClientError::Http(HttpError::Status {
+        status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        body: json!({"error": {"kind": "instance-offline"}}).to_string(),
+    });
+    assert!(!gateway_reported_instance_offline(&wrong_status));
+
+    let unrelated_502 = ClientError::Http(HttpError::Status {
+        status: reqwest::StatusCode::BAD_GATEWAY,
+        body: json!({"error": {"kind": "upstream-timeout"}}).to_string(),
+    });
+    assert!(!gateway_reported_instance_offline(&unrelated_502));
 }
 
 #[tokio::test]
