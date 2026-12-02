@@ -1,6 +1,7 @@
 param(
     [string] $Version = $env:DCC_MCP_VERSION,
-    [string] $InstallDir = $env:DCC_MCP_INSTALL_DIR
+    [string] $InstallDir = $env:DCC_MCP_INSTALL_DIR,
+    [switch] $NoPathUpdate
 )
 
 $ErrorActionPreference = "Stop"
@@ -12,6 +13,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     $InstallDir = Join-Path $env:LOCALAPPDATA "dcc-mcp\bin"
 }
+$InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
 
 $officialReleases = "https://github.com/dcc-mcp/dcc-mcp-cli/releases"
 $platform = "windows-x86_64"
@@ -74,10 +76,20 @@ try {
 Write-Host "Installed dccmcp to $target"
 Write-Host "Installed compatibility alias to $compatibilityTarget"
 
-$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-$pathParts = if ($userPath) { $userPath -split ";" } else { @() }
-if ($pathParts -notcontains $InstallDir) {
-    $newPath = if ($userPath) { "$userPath;$InstallDir" } else { $InstallDir }
-    [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
-    Write-Host "Added $InstallDir to the user PATH. Open a new terminal before running dccmcp."
+if (-not $NoPathUpdate) {
+    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    $pathParts = if ($userPath) { $userPath -split ";" } else { @() }
+    if ($pathParts -notcontains $InstallDir) {
+        $newPath = if ($userPath) { "$userPath;$InstallDir" } else { $InstallDir }
+        [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
+        Write-Host "Added $InstallDir to the user PATH. Open a new terminal before running dccmcp."
+    }
+}
+
+foreach ($installed in @($target, $compatibilityTarget)) {
+    $name = [IO.Path]::GetFileNameWithoutExtension($installed)
+    $resolved = Get-Command -Name $name -ErrorAction SilentlyContinue
+    if ($null -ne $resolved -and ($resolved.CommandType -ne "Application" -or $resolved.Path -ine $installed)) {
+        Write-Warning "$name currently resolves to $($resolved.Source) [$($resolved.CommandType)]. Run '$installed' directly or check precedence with 'Get-Command $name -All'."
+    }
 }

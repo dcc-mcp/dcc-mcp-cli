@@ -10,7 +10,7 @@ usage() {
 Install DCCMCP from the official GitHub release manifest.
 
 Usage:
-  install-cli.sh [--version v0.21.3] [--install-dir ~/.local/bin]
+  install-cli.sh [--version VERSION] [--install-dir DIRECTORY]
 
 Environment:
   DCC_MCP_VERSION      Release version, default latest
@@ -153,6 +153,7 @@ NORMALIZED_SHA256="$(printf '%s' "$EXPECTED_SHA256" | tr '[:upper:]' '[:lower:]'
 [ "$ACTUAL_SHA256" = "$NORMALIZED_SHA256" ] || fail "SHA-256 mismatch for the DCCMCP release"
 
 mkdir -p "$INSTALL_DIR"
+INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd -P)"
 chmod 0755 "$DOWNLOAD_FILE"
 mv -f "$DOWNLOAD_FILE" "$INSTALL_DIR/dccmcp"
 cp -f "$INSTALL_DIR/dccmcp" "$INSTALL_DIR/dcc-mcp-cli"
@@ -163,3 +164,11 @@ case ":$PATH:" in
     *":$INSTALL_DIR:"*) ;;
     *) echo "Add $INSTALL_DIR to PATH to run dccmcp from any shell." ;;
 esac
+
+for name in dccmcp dcc-mcp-cli; do
+    resolved="$(command -v "$name" || :)"
+    if [ -n "$resolved" ] && [ "$resolved" != "$INSTALL_DIR/$name" ]; then
+        printf 'Warning: %s currently resolves to %s. Run %s directly or inspect your PATH order.\n' \
+            "$name" "$resolved" "$INSTALL_DIR/$name" >&2
+    fi
+done
