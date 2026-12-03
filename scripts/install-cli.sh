@@ -152,22 +152,34 @@ ACTUAL_SHA256="$(calculate_sha256 "$DOWNLOAD_FILE")"
 NORMALIZED_SHA256="$(printf '%s' "$EXPECTED_SHA256" | tr '[:upper:]' '[:lower:]')"
 [ "$ACTUAL_SHA256" = "$NORMALIZED_SHA256" ] || fail "SHA-256 mismatch for the DCCMCP release"
 
+physical_directory() (
+    unset CDPATH
+    cd -- "$1" && pwd -P
+)
+
 mkdir -p "$INSTALL_DIR"
-INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd -P)"
+INSTALL_DIR="$(physical_directory "$INSTALL_DIR")"
 chmod 0755 "$DOWNLOAD_FILE"
 mv -f "$DOWNLOAD_FILE" "$INSTALL_DIR/dccmcp"
 cp -f "$INSTALL_DIR/dccmcp" "$INSTALL_DIR/dcc-mcp-cli"
 
 echo "Installed dccmcp to $INSTALL_DIR/dccmcp"
 echo "Installed compatibility alias to $INSTALL_DIR/dcc-mcp-cli"
-case ":$PATH:" in
-    *":$INSTALL_DIR:"*) ;;
-    *) echo "Add $INSTALL_DIR to PATH to run dccmcp from any shell." ;;
-esac
+remaining_path="$PATH:"
+while [ -n "$remaining_path" ]; do
+    directory=${remaining_path%%:*}
+    remaining_path=${remaining_path#*:}
+    if [ "$(physical_directory "${directory:-.}" 2>/dev/null || :)" = "$INSTALL_DIR" ]; then
+        break
+    fi
+    if [ -z "$remaining_path" ]; then
+        echo "Add $INSTALL_DIR to PATH to run dccmcp from any shell."
+    fi
+done
 
 for name in dccmcp dcc-mcp-cli; do
     resolved="$(command -v "$name" || :)"
-    if [ -n "$resolved" ] && [ "$resolved" != "$INSTALL_DIR/$name" ]; then
+    if [ -n "$resolved" ] && ! [ "$resolved" -ef "$INSTALL_DIR/$name" ]; then
         printf 'Warning: %s currently resolves to %s. Run %s directly or inspect your PATH order.\n' \
             "$name" "$resolved" "$INSTALL_DIR/$name" >&2
     fi
