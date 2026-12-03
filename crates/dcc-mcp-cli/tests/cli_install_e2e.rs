@@ -96,7 +96,7 @@ elif len(sys.argv) > 1 and sys.argv[1] == 'install':
     .unwrap();
     std::fs::write(
         temp.path().join("dcc_mcp_core.py"),
-        "__version__ = '0.20.53'\n",
+        "__version__ = '0.22.2'\n",
     )
     .unwrap();
     temp.path().to_path_buf()
@@ -335,7 +335,7 @@ fn install_uses_bundled_adapter_metadata_and_python_override() {
             "--dcc-type",
             "maya",
             "--version",
-            "0.9.45",
+            "0.9.46",
             "--python",
             "C:/Autodesk/Maya2026/bin/mayapy.exe",
         ],
@@ -345,19 +345,19 @@ fn install_uses_bundled_adapter_metadata_and_python_override() {
 
     assert_eq!(plan["dcc_type"], "maya");
     assert_eq!(plan["adapter"]["name"], "dcc-mcp-maya");
-    assert_eq!(plan["adapter"]["min_core_version"], "0.20.0");
-    assert_eq!(plan["adapter"]["core_requirement"], ">=0.20.0,<0.21.0");
+    assert_eq!(plan["adapter"]["min_core_version"], "0.22.2");
+    assert_eq!(plan["adapter"]["core_requirement"], ">=0.22.2,<0.23.0");
     assert_eq!(plan["steps"][0]["name"], "install-pip");
     assert_eq!(plan["steps"][0]["action"]["type"], "PipInstall");
     assert_eq!(plan["steps"][0]["action"]["package"], "dcc-mcp-maya");
-    assert_eq!(plan["steps"][0]["action"]["version"], "0.9.45");
+    assert_eq!(plan["steps"][0]["action"]["version"], "0.9.46");
     assert_eq!(
         plan["steps"][0]["action"]["sha256"],
-        "52c693ee059ac10a77477d814a35b9c1fb5e42ecd5d48e59d5b66262fa123e14"
+        "588a14f195567791db8e5a770d1d71394c72ed78e148dc384a97a5655d64ea14"
     );
     assert_eq!(
         plan["steps"][0]["action"]["artifact_url"],
-        "https://files.pythonhosted.org/packages/31/9b/8a6762d7f5c5831122c503d26b1263eb2252b8df393b67b0f5c0f4532872/dcc_mcp_maya-0.9.45-py3-none-any.whl"
+        "https://files.pythonhosted.org/packages/09/75/1654d7d6ace81a47800e586184e948cb5f6032cced11b08419521c4dcd38/dcc_mcp_maya-0.9.46-py3-none-any.whl"
     );
     assert_eq!(
         plan["steps"][0]["action"]["python"],
@@ -367,7 +367,7 @@ fn install_uses_bundled_adapter_metadata_and_python_override() {
     assert_eq!(plan["next_steps"][0]["name"], "read-install-instructions");
     assert_eq!(
         plan["next_steps"][0]["url"],
-        "https://raw.githubusercontent.com/dcc-mcp/dcc-mcp-maya/50d22c8fdc491c91f17be7e716cd9460995a4ec7/install.md"
+        "https://raw.githubusercontent.com/dcc-mcp/dcc-mcp-maya/9ace85097517d4442893c12264f767bcaca18388/install.md"
     );
     assert!(plan["next_steps"][0]["command"].is_null());
     assert_eq!(
@@ -503,7 +503,7 @@ fn install_rejects_pip_version_without_a_catalog_pinned_artifact() {
 
     assert!(!output.status.success());
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("differs from catalog version '0.9.45'")
+        String::from_utf8_lossy(&output.stderr).contains("differs from catalog version '0.9.46'")
     );
 }
 
@@ -613,7 +613,7 @@ fn install_bundled_catalog_pins_office_adapter_wheels() {
 #[test]
 fn bundled_catalog_reports_current_core_adapter_versions() {
     for (dcc_type, expected_version) in [
-        ("maya", "0.9.45"),
+        ("maya", "0.9.46"),
         ("houdini", "0.45.0"),
         ("blender", "0.1.43"),
         ("3dsmax", "0.1.40"),
