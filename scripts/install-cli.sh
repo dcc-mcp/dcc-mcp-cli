@@ -154,7 +154,7 @@ NORMALIZED_SHA256="$(printf '%s' "$EXPECTED_SHA256" | tr '[:upper:]' '[:lower:]'
 
 physical_directory() (
     unset CDPATH
-    cd -- "$1" && pwd -P
+    cd -P -- "$1" && pwd -P
 )
 
 mkdir -p "$INSTALL_DIR"
