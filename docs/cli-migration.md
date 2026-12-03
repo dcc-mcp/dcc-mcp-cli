@@ -79,10 +79,20 @@ as `DCC_MCP_BASE_URL`.
 
 [Maya issue #618](https://github.com/dcc-mcp/dcc-mcp-maya/issues/618) tracks a
 studio using Maya 2025 with the 0.9.45 adapter and bundled Core 0.20.52.
-The current adapter dependency range remains below Core 0.21. A successful
-`dccmcp --version` or offline catalog query proves the standalone CLI works
-locally. It does not validate the Maya adapter or cross-version protocol.
-Keep the studio's known-working Maya module and Skill pins until the adapter
-publishes a tested upgrade path. In a test environment, verify live inventory,
-targeted search and a read-only tool against Maya GUI and mayapy separately
-before updating studio deployments.
+For that installed release, preserve the studio's known-working module and
+Skill pins. Maya
+[0.9.46](https://github.com/dcc-mcp/dcc-mcp-maya/releases/tag/v0.9.46) moves to
+Core and Server `>=0.22.2,<0.23.0`. Use the adapter's official package and
+review its install instructions for that release.
+
+Verify the proposed install with a plan-only command before executing it.
+
+```sh
+dccmcp install --dcc-type maya --version 0.9.46 --output json
+```
+
+If the catalog rejects the version, use the owning adapter's official release
+checklist while the catalog promotion is pending. A successful CLI startup or
+offline catalog query only verifies the CLI. In a test environment, verify live
+inventory, targeted search and a read-only tool against Maya GUI and mayapy
+separately before updating studio deployments.
