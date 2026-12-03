@@ -15,6 +15,7 @@ use dcc_mcp_transport::discovery::types::{
 use serde_json::{Value, json};
 
 const DISPATCH_STATUS_METADATA_KEY: &str = "dispatch_status";
+const DISCOVERY_MCP_URL_METADATA_KEY: &str = "discovery_mcp_url";
 const ROLE_METADATA_KEY: &str = "dcc_mcp_role";
 const ROLE_PER_DCC_SIDECAR: &str = "per-dcc-sidecar";
 const FAILURE_STAGE_METADATA_KEY: &str = "failure_stage";
@@ -224,6 +225,42 @@ pub(crate) fn mcp_url(entry: &ServiceEntry) -> String {
         .unwrap_or_else(|| format!("http://{}:{}/mcp", entry.host, entry.port))
 }
 
+pub(crate) fn is_sidecar(entry: &ServiceEntry) -> bool {
+    entry
+        .metadata
+        .get(ROLE_METADATA_KEY)
+        .map(String::as_str)
+        .map(str::trim)
+        == Some(ROLE_PER_DCC_SIDECAR)
+}
+
+pub(crate) fn discovery_mcp_url(entry: &ServiceEntry) -> Option<String> {
+    let explicit = entry
+        .metadata
+        .get(DISCOVERY_MCP_URL_METADATA_KEY)
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            entry
+                .extras
+                .get(DISCOVERY_MCP_URL_METADATA_KEY)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        });
+    if explicit.is_some() {
+        return explicit;
+    }
+    if is_sidecar(entry) {
+        None
+    } else {
+        Some(mcp_url(entry))
+    }
+}
+
 pub(crate) fn readyz_url(entry: &ServiceEntry) -> String {
     let mcp = mcp_url(entry);
     let trimmed = mcp.trim_end_matches('/');
@@ -232,10 +269,7 @@ pub(crate) fn readyz_url(entry: &ServiceEntry) -> String {
 }
 
 pub(crate) fn direct_control_ready(entry: &ServiceEntry) -> bool {
-    let is_sidecar = entry
-        .metadata
-        .get(ROLE_METADATA_KEY)
-        .is_some_and(|role| role == ROLE_PER_DCC_SIDECAR);
+    let is_sidecar = is_sidecar(entry);
     let instance_status = instance_status_from_entry(entry, false);
     let status_ok = matches!(
         instance_status.status,
@@ -508,5 +542,35 @@ mod tests {
             json!(["ps-actions"])
         );
         assert_eq!(value["capabilities"]["tool_count"], 4);
+    }
+
+    #[test]
+    fn discovery_mcp_url_distinguishes_direct_and_sidecar_instances() {
+        let direct = ServiceEntry::new("maya", "127.0.0.1", 18080);
+        assert_eq!(
+            discovery_mcp_url(&direct).as_deref(),
+            Some("http://127.0.0.1:18080/mcp")
+        );
+
+        let mut dispatch_only_sidecar = ServiceEntry::new("maya", "127.0.0.1", 18081);
+        dispatch_only_sidecar.metadata.insert(
+            ROLE_METADATA_KEY.to_string(),
+            ROLE_PER_DCC_SIDECAR.to_string(),
+        );
+        assert_eq!(discovery_mcp_url(&dispatch_only_sidecar), None);
+
+        let mut sidecar_with_discovery = dispatch_only_sidecar;
+        sidecar_with_discovery.metadata.insert(
+            DISCOVERY_MCP_URL_METADATA_KEY.to_string(),
+            "http://127.0.0.1:18082/mcp".to_string(),
+        );
+        assert_eq!(
+            discovery_mcp_url(&sidecar_with_discovery).as_deref(),
+            Some("http://127.0.0.1:18082/mcp")
+        );
+        assert_eq!(
+            mcp_url(&sidecar_with_discovery),
+            "http://127.0.0.1:18081/mcp"
+        );
     }
 }
