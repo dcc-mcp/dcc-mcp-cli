@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
 use dcc_mcp_client::McpHttpClient;
+use dcc_mcp_jsonrpc::{CallToolResult, ToolContent};
 use dcc_mcp_transport::discovery::types::ServiceEntry;
 use serde_json::{Value, json};
 
@@ -38,8 +39,10 @@ pub async fn search_local(registry_dir: PathBuf, request: SearchRequest) -> anyh
 
     for entry in &entries {
         let payload = if let Some(query) = query.as_deref() {
+            let target_url = local_instance::discovery_mcp_url(entry)
+                .unwrap_or_else(|| local_instance::mcp_url(entry));
             let search_result = mcp_call_tool(
-                &local_instance::mcp_url(entry),
+                &target_url,
                 "search_tools",
                 json!({
                     "query": query,
@@ -58,15 +61,14 @@ pub async fn search_local(registry_dir: PathBuf, request: SearchRequest) -> anyh
             })?;
             call_result_payload(&search_result).unwrap_or(search_result)
         } else {
-            let tools = list_mcp_tools(&local_instance::mcp_url(entry))
-                .await
-                .with_context(|| {
-                    format!(
-                        "listing local {} instance {} tools",
-                        entry.dcc_type,
-                        local_instance::instance_short(entry)
-                    )
-                })?;
+            let discovery_url = require_discovery_mcp_url(entry, "listing tools")?;
+            let tools = list_mcp_tools(&discovery_url).await.with_context(|| {
+                format!(
+                    "listing local {} instance {} tools",
+                    entry.dcc_type,
+                    local_instance::instance_short(entry)
+                )
+            })?;
             json!({ "tools": tools })
         };
         extend_tool_hits(&mut hits, entry, &payload);
@@ -88,7 +90,7 @@ pub async fn search_local(registry_dir: PathBuf, request: SearchRequest) -> anyh
 
 pub async fn describe_local(registry_dir: PathBuf, tool_slug: String) -> anyhow::Result<Value> {
     let route = resolve_tool_route(&registry_dir, &tool_slug, None, None)?;
-    let mcp_url = local_instance::mcp_url(&route.entry);
+    let mcp_url = require_discovery_mcp_url(&route.entry, "describing tools")?;
     let tools = list_mcp_tools(&mcp_url).await?;
     let gateway = HttpGateway::default();
     let tool = if let Some(tool) = tools.into_iter().find(|tool| {
@@ -135,20 +137,17 @@ pub async fn load_skill_local(registry_dir: PathBuf, body: Value) -> anyhow::Res
         dcc_type.as_deref(),
         instance_id.as_deref(),
     )?;
-    let result = mcp_call_tool(
-        &local_instance::mcp_url(&entry),
-        "load_skill",
-        backend_body,
-        None,
-    )
-    .await
-    .with_context(|| {
-        format!(
-            "loading skill on local {} instance {}",
-            entry.dcc_type,
-            local_instance::instance_short(&entry)
-        )
-    })?;
+    let target_url = local_instance::discovery_mcp_url(&entry)
+        .unwrap_or_else(|| local_instance::mcp_url(&entry));
+    let result = mcp_call_tool(&target_url, "load_skill", backend_body, None)
+        .await
+        .with_context(|| {
+            format!(
+                "loading skill on local {} instance {}",
+                entry.dcc_type,
+                local_instance::instance_short(&entry)
+            )
+        })?;
     let mut payload = call_result_payload(&result).unwrap_or(result);
     attach_local_context(&mut payload, &entry, None, "local_mcp");
     Ok(payload)
@@ -547,6 +546,18 @@ fn parse_local_tool_slug(tool_slug: &str) -> ParsedToolSlug {
     }
 }
 
+fn require_discovery_mcp_url(entry: &ServiceEntry, operation: &str) -> anyhow::Result<String> {
+    local_instance::discovery_mcp_url(entry).ok_or_else(|| {
+        anyhow::anyhow!(
+            "local {} instance {} is a dispatch-only sidecar without discovery_mcp_url; \
+             {} requires the gateway (pass --require-gateway or set DCC_MCP_CLI_REQUIRE_GATEWAY=true)",
+            entry.dcc_type,
+            local_instance::instance_short(entry),
+            operation,
+        )
+    })
+}
+
 async fn list_mcp_tools(mcp_url: &str) -> anyhow::Result<Vec<Value>> {
     let mut client = McpHttpClient::new(mcp_url)?;
     Ok(client
@@ -574,8 +585,58 @@ async fn mcp_call_tool_with_timeout(
     timeout: Duration,
 ) -> anyhow::Result<Value> {
     let mut client = McpHttpClient::with_timeout(mcp_url, timeout)?;
-    let result = client.tools_call(name, arguments, meta).await?;
+    let mut params = json!({
+        "name": name,
+        "arguments": arguments,
+    });
+    if let Some(meta) = meta {
+        params["_meta"] = meta;
+    }
+    let raw = client.request("tools/call", Some(params)).await?;
+    let result = decode_call_tool_result(raw)?;
     Ok(serde_json::to_value(result)?)
+}
+
+fn decode_call_tool_result(result: Value) -> anyhow::Result<CallToolResult> {
+    match serde_json::from_value::<CallToolResult>(result.clone()) {
+        Ok(parsed) => Ok(parsed),
+        Err(err) => {
+            if is_legacy_bare_tool_envelope(&result) {
+                let is_error = result.get("success").and_then(Value::as_bool) == Some(false)
+                    || result.get("ok").and_then(Value::as_bool) == Some(false);
+                let text = serde_json::to_string(&result).unwrap_or_else(|_| result.to_string());
+                Ok(CallToolResult {
+                    content: vec![ToolContent::Text { text }],
+                    structured_content: Some(result),
+                    is_error,
+                    meta: None,
+                })
+            } else {
+                Err(anyhow::anyhow!("MCP response could not be decoded: {err}"))
+            }
+        }
+    }
+}
+
+fn is_legacy_bare_tool_envelope(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    if obj.contains_key("content") {
+        return false;
+    }
+    const ENVELOPE_KEYS: &[&str] = &[
+        "success",
+        "ok",
+        "error",
+        "message",
+        "action",
+        "request_id",
+        "context",
+        "tools",
+        "skill_candidates",
+    ];
+    ENVELOPE_KEYS.iter().any(|key| obj.contains_key(*key))
 }
 
 pub(crate) fn call_result_payload(result: &Value) -> Option<Value> {
@@ -825,5 +886,53 @@ mod tests {
             "success": true,
             "output": {"success": true}
         })));
+    }
+
+    #[test]
+    fn decode_call_tool_result_accepts_legacy_bare_sidecar_envelope() {
+        let bare = json!({
+            "success": true,
+            "message": "ok",
+            "context": {"stdout": "maya-2025"},
+            "action": "maya_scripting__execute_python",
+            "request_id": "1"
+        });
+        let decoded = decode_call_tool_result(bare.clone()).unwrap();
+        assert!(!decoded.is_error);
+        assert_eq!(decoded.structured_content, Some(bare));
+        assert_eq!(decoded.content.len(), 1);
+
+        let bare_err = json!({
+            "success": false,
+            "error": "layer_missing",
+            "message": "Layer missing"
+        });
+        let decoded_err = decode_call_tool_result(bare_err.clone()).unwrap();
+        assert!(decoded_err.is_error);
+        assert_eq!(decoded_err.structured_content, Some(bare_err));
+
+        assert!(decode_call_tool_result(json!({"content": "bad", "success": true})).is_err());
+        assert!(decode_call_tool_result(json!({"unrelated": 42})).is_err());
+    }
+
+    #[test]
+    fn require_discovery_mcp_url_guides_gateway_for_dispatch_only_sidecar() {
+        let mut entry = ServiceEntry::new("maya", "127.0.0.1", 18080);
+        entry
+            .metadata
+            .insert("dcc_mcp_role".to_string(), "per-dcc-sidecar".to_string());
+        let err = require_discovery_mcp_url(&entry, "listing tools").unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("dispatch-only sidecar"));
+        assert!(message.contains("--require-gateway"));
+
+        entry.metadata.insert(
+            "discovery_mcp_url".to_string(),
+            "http://127.0.0.1:18081/mcp".to_string(),
+        );
+        assert_eq!(
+            require_discovery_mcp_url(&entry, "listing tools").unwrap(),
+            "http://127.0.0.1:18081/mcp"
+        );
     }
 }
