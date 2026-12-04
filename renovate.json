@@ -1,0 +1,60 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Renovate configuration for dcc-mcp-cli (compatible with github>dcc-mcp/.github)",
+  "extends": [
+    "config:recommended"
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Track git tag pins for dcc-mcp-core and ecosystem repositories in Cargo.toml",
+      "managerFilePatterns": [
+        "Cargo.toml",
+        "**/Cargo.toml"
+      ],
+      "matchStrings": [
+        "git\\s*=\\s*\"https://github\\.com/(?<depName>dcc-mcp/[^.\"]+|loonghao/[^.\"]+)(?:\\.git)?\",\\s*tag\\s*=\\s*\"(?<currentValue>v?[^\"]+)\""
+      ],
+      "datasourceTemplate": "github-tags"
+    }
+  ],
+  "packageRules": [
+    {
+      "matchManagers": ["cargo"],
+      "groupName": "rust dependencies",
+      "matchUpdateTypes": ["minor", "patch"],
+      "automerge": true,
+      "automergeType": "pr"
+    },
+    {
+      "matchManagers": ["pep621", "pip_requirements"],
+      "groupName": "python dependencies",
+      "matchUpdateTypes": ["minor", "patch"],
+      "automerge": true,
+      "automergeType": "pr"
+    },
+    {
+      "matchManagers": ["github-actions"],
+      "groupName": "github actions",
+      "matchUpdateTypes": ["minor", "patch"],
+      "automerge": true,
+      "automergeType": "pr"
+    },
+    {
+      "description": "Prioritize dcc-mcp-core, dcc-buddy, dcc-cua, and ipckit updates in dedicated immediate PRs",
+      "matchPackageNames": [
+        "dcc-mcp-core",
+        "dcc-mcp-*",
+        "dcc-buddy*",
+        "dcc-cua*",
+        "ipckit",
+        "dcc-mcp/*",
+        "loonghao/ipckit"
+      ],
+      "groupName": "dcc-mcp ecosystem",
+      "schedule": ["at any time"],
+      "prPriority": 10,
+      "automerge": false
+    }
+  ]
+}
