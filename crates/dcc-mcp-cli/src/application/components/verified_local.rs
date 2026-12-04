@@ -46,7 +46,11 @@ pub fn install(request: VerifiedInstallRequest) -> anyhow::Result<Value> {
             bail!("pinned foreground does not match its qualified install manifest");
         }
     }
-    validate_sha256(spec, &request.expected_core_cli_sha256, "installation anchor")?;
+    validate_sha256(
+        spec,
+        &request.expected_core_cli_sha256,
+        "installation anchor",
+    )?;
     let anchor = canonical_regular_path(&request.target_core_cli, false)?;
     let expected_anchor_name = if cfg!(windows) {
         "dcc-mcp-cli.exe"

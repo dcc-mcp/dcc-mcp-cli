@@ -314,7 +314,11 @@ mod tests {
             gateway_bin: Some(reg.path().join("missing-gateway-bin")),
             ..args
         };
-        assert!(ensure_gateway_running_with_buddy(&fail_args, &buddy2).await.is_err());
+        assert!(
+            ensure_gateway_running_with_buddy(&fail_args, &buddy2)
+                .await
+                .is_err()
+        );
         let fail_events = buddy::test_support::decode_events(&frames2, 2);
         assert!(matches!(
             &fail_events[0],

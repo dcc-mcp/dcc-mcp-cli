@@ -288,8 +288,7 @@ impl ComponentService {
         verify_extracted_install_plan(self.spec, &extracted, &manifest.install)?;
         prepare_package_executables(self.spec, &extracted, &manifest.install)?;
         let candidate = extracted.join(self.spec.component_file_name());
-        let candidate_version =
-            validate_candidate(self.spec, &candidate, Some(&manifest.version))?;
+        let candidate_version = validate_candidate(self.spec, &candidate, Some(&manifest.version))?;
         self.install_package(&extracted, &manifest, legacy_digest.as_deref())?;
         let installed = self.component_path()?;
 
@@ -397,7 +396,10 @@ pub fn validate_install_manifest(
     if manifest.asset.name != expected_name {
         bail!("official {name} install manifest asset name is invalid");
     }
-    let expected_url = format!("{}/download/v{version}/{expected_name}", spec.official_releases);
+    let expected_url = format!(
+        "{}/download/v{version}/{expected_name}",
+        spec.official_releases
+    );
     if manifest.asset.url != expected_url {
         bail!("official {name} install manifest contains a non-official asset URL");
     }
@@ -443,8 +445,9 @@ fn validate_install_path(spec: ComponentSpec, path: &str) -> anyhow::Result<()> 
     if path.contains('\\') || path.split('/').any(|part| part.is_empty()) {
         bail!("official {name} install manifest contains an unsafe install path");
     }
-    validate_relative_path(spec, Path::new(path))
-        .with_context(|| format!("official {name} install manifest contains an unsafe install path"))
+    validate_relative_path(spec, Path::new(path)).with_context(|| {
+        format!("official {name} install manifest contains an unsafe install path")
+    })
 }
 
 fn validate_sha256(spec: ComponentSpec, value: &str, subject: &str) -> anyhow::Result<()> {
@@ -591,8 +594,8 @@ fn package_executables_ready(
 fn parse_stable_version(spec: ComponentSpec, raw: &str) -> anyhow::Result<Version> {
     let name = spec.name;
     let value = raw.strip_prefix('v').unwrap_or(raw);
-    let version =
-        Version::parse(value).with_context(|| format!("{name} version is not valid semantic versioning"))?;
+    let version = Version::parse(value)
+        .with_context(|| format!("{name} version is not valid semantic versioning"))?;
     if !version.pre.is_empty() {
         bail!("{name} install manifests must reference a stable release");
     }
@@ -600,8 +603,12 @@ fn parse_stable_version(spec: ComponentSpec, raw: &str) -> anyhow::Result<Versio
 }
 
 fn current_target(spec: ComponentSpec) -> anyhow::Result<&'static str> {
-    current_target_impl()
-        .with_context(|| format!("{} companion installation is unsupported on this target", spec.name))
+    current_target_impl().with_context(|| {
+        format!(
+            "{} companion installation is unsupported on this target",
+            spec.name
+        )
+    })
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -1073,8 +1080,10 @@ mod tests {
         let valid_buddy = manifest_for(buddy, target, "0.2.0");
         validate_install_manifest(buddy, &valid_buddy, target, None).unwrap();
         let mut wrong_origin = valid_buddy;
-        wrong_origin.asset.url =
-            format!("https://github.com/dcc-mcp/dcc-cua/releases/download/v0.2.0/{}", wrong_origin.asset.name);
+        wrong_origin.asset.url = format!(
+            "https://github.com/dcc-mcp/dcc-cua/releases/download/v0.2.0/{}",
+            wrong_origin.asset.name
+        );
         assert!(validate_install_manifest(buddy, &wrong_origin, target, None).is_err());
     }
 
@@ -1179,10 +1188,7 @@ mod tests {
     fn only_manifest_declared_runtime_entry_points_receive_executable_mode() {
         use std::os::unix::fs::PermissionsExt;
         for (spec, execs) in [
-            (
-                ComponentSpec::dcc_cua(),
-                ["dcc-cua", "dcc-cua-background"],
-            ),
+            (ComponentSpec::dcc_cua(), ["dcc-cua", "dcc-cua-background"]),
             (
                 ComponentSpec::dcc_buddy(),
                 ["dcc-buddy-daemon", "dcc-buddy"],
@@ -1273,7 +1279,8 @@ mod tests {
         prepare_package_executables(spec, &source, &manifest.install).unwrap();
         std::fs::copy(source.join("dcc-cua"), installed.join("dcc-cua")).unwrap();
         assert!(verify_extracted_install_plan(spec, &installed, &manifest.install).is_err());
-        let service = ComponentService::new("dcc-cua", current, "x86_64-unknown-linux-gnu").unwrap();
+        let service =
+            ComponentService::new("dcc-cua", current, "x86_64-unknown-linux-gnu").unwrap();
         service.install_package(&source, &manifest, None).unwrap();
         verify_extracted_install_plan(spec, &installed, &manifest.install).unwrap();
         assert!(package_executables_ready(spec, &installed, &manifest.install).unwrap());

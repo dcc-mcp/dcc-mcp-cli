@@ -15,11 +15,7 @@ pub(crate) fn global_client() -> &'static BuddyClient {
 }
 
 #[inline(always)]
-pub(crate) fn emit_search_begin(
-    client: &BuddyClient,
-    dcc_type: Option<&str>,
-    query: Option<&str>,
-) {
+pub(crate) fn emit_search_begin(client: &BuddyClient, dcc_type: Option<&str>, query: Option<&str>) {
     if !client.is_connected() {
         return;
     }
@@ -233,12 +229,7 @@ fn emit_gateway_connecting_inner(client: &BuddyClient, host: &str, port: u16) {
 
 #[cold]
 #[inline(never)]
-fn emit_gateway_healthy_inner(
-    client: &BuddyClient,
-    host: &str,
-    port: u16,
-    already_running: bool,
-) {
+fn emit_gateway_healthy_inner(client: &BuddyClient, host: &str, port: u16, already_running: bool) {
     client.emit(BuddyEvent::Status {
         session: resolve_session_id(None),
         status: if already_running {
@@ -356,10 +347,12 @@ pub(crate) mod test_support {
             .lock()
             .unwrap()
             .iter()
-            .map(|line| match BuddyCommand::from_jsonl(line).expect("valid buddy jsonl") {
-                BuddyCommand::Emit { event, .. } => event,
-                other => panic!("unexpected buddy command: {other:?}"),
-            })
+            .map(
+                |line| match BuddyCommand::from_jsonl(line).expect("valid buddy jsonl") {
+                    BuddyCommand::Emit { event, .. } => event,
+                    other => panic!("unexpected buddy command: {other:?}"),
+                },
+            )
             .collect()
     }
 }

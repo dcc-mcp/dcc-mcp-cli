@@ -80,11 +80,9 @@ fn run_verified(args: VerifiedInstallArgs) -> anyhow::Result<Value> {
 pub(crate) async fn run(action: ComponentsAction) -> anyhow::Result<Value> {
     match action {
         ComponentsAction::InstallVerified(args) => run_verified(*args),
-        ComponentsAction::Status { component } => {
-            ComponentService::for_current_process(&component)
-                .context("failed to initialize component installer")?
-                .status()
-        }
+        ComponentsAction::Status { component } => ComponentService::for_current_process(&component)
+            .context("failed to initialize component installer")?
+            .status(),
         ComponentsAction::Ensure {
             component,
             version,

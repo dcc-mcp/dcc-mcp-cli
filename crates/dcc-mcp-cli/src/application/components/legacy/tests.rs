@@ -15,7 +15,10 @@ fn manifest(version: &str, target: &str, bytes: &[u8]) -> InstallManifest {
         version: version.into(),
         target: target.into(),
         asset: InstallAsset {
-            url: format!("{}/download/v{version}/{asset_name}", spec.official_releases),
+            url: format!(
+                "{}/download/v{version}/{asset_name}",
+                spec.official_releases
+            ),
             name: asset_name,
             sha256: "a".repeat(64),
         },
