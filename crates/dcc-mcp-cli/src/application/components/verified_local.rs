@@ -5,6 +5,7 @@ use sha2::Digest;
 
 #[derive(Debug)]
 pub struct VerifiedInstallRequest {
+    pub component: String,
     pub target_core_cli: PathBuf,
     pub expected_core_cli_sha256: String,
     pub manifest: PathBuf,
@@ -21,28 +22,31 @@ pub struct VerifiedInstallRequest {
 /// starts a host, or recovers another transaction. Manifest digests must come
 /// from an independently verified official publication, not from this command.
 pub fn install(request: VerifiedInstallRequest) -> anyhow::Result<Value> {
-    let target = current_target()?;
-    let manifest = read_manifest(&request.manifest, &request.manifest_sha256)?;
-    validate_install_manifest(&manifest, target, Some(&request.version))?;
+    let spec = ComponentSpec::from_name(&request.component)?;
+    let component_file = spec.component_file_name();
+    let target = current_target(spec)?;
+    let manifest = read_manifest(spec, &request.manifest, &request.manifest_sha256)?;
+    validate_install_manifest(spec, &manifest, target, Some(&request.version))?;
     let previous = read_manifest(
+        spec,
         &request.previous_manifest,
         &request.previous_manifest_sha256,
     )?;
-    validate_install_manifest(&previous, target, None)?;
+    validate_install_manifest(spec, &previous, target, None)?;
     for (plan, expected) in [
         (&manifest.install, request.expected_new_sha256.as_str()),
         (&previous.install, request.expected_current_sha256.as_str()),
     ] {
-        validate_sha256(expected, "pinned foreground")?;
+        validate_sha256(spec, expected, "pinned foreground")?;
         if !plan
             .files
             .iter()
-            .any(|file| file.path == component_file_name() && file.sha256 == expected)
+            .any(|file| file.path == component_file && file.sha256 == expected)
         {
             bail!("pinned foreground does not match its qualified install manifest");
         }
     }
-    validate_sha256(&request.expected_core_cli_sha256, "installation anchor")?;
+    validate_sha256(spec, &request.expected_core_cli_sha256, "installation anchor")?;
     let anchor = canonical_regular_path(&request.target_core_cli, false)?;
     let expected_anchor_name = if cfg!(windows) {
         "dcc-mcp-cli.exe"
@@ -60,17 +64,17 @@ pub fn install(request: VerifiedInstallRequest) -> anyhow::Result<Value> {
         bail!("qualified source and installation directories must not overlap");
     }
     // Verify every declared file before executing even a metadata command.
-    verify_extracted_install_plan(&source, &manifest.install)?;
-    let staged = stage_local_package(&source, &manifest.install)?;
+    verify_extracted_install_plan(spec, &source, &manifest.install)?;
+    let staged = stage_local_package(spec, &source, &manifest.install)?;
     require_digest(&anchor, &request.expected_core_cli_sha256)?;
     require_digest(
-        &install_root.join(component_file_name()),
+        &install_root.join(component_file),
         &request.expected_current_sha256,
     )?;
     let mut files = package_files(&manifest.install);
-    files.sort_by_key(|file| file.path == component_file_name());
+    files.sort_by_key(|file| file.path == component_file);
     let old = dcc_mcp_updater::PackageFile {
-        path: component_file_name(),
+        path: component_file,
         sha256: &request.expected_current_sha256,
     };
     dcc_mcp_updater::install_verified_package_checked(
@@ -78,7 +82,7 @@ pub fn install(request: VerifiedInstallRequest) -> anyhow::Result<Value> {
         &anchor,
         dcc_mcp_updater::CheckedPackage {
             identity: dcc_mcp_updater::PackageIdentity {
-                name: COMPONENT_NAME,
+                name: spec.name,
                 version: &manifest.version,
                 verified_legacy_foreground: Some(old),
             },
@@ -91,15 +95,15 @@ pub fn install(request: VerifiedInstallRequest) -> anyhow::Result<Value> {
         &manifest.install.directories,
         &files,
         |root| {
-            validate_candidate(&root.join(component_file_name()), Some(&manifest.version))
+            validate_candidate(spec, &root.join(component_file), Some(&manifest.version))
                 .map(|_| ())
                 .map_err(|error| dcc_mcp_updater::UpdateError::Stage(error.to_string()))
         },
     )?;
     Ok(json!({
-        "schema_version": 1, "component": COMPONENT_NAME,
+        "schema_version": 1, "component": spec.name,
         "status": "installed", "version": manifest.version, "target": target,
-        "path": install_root.join(component_file_name()),
+        "path": install_root.join(component_file),
         "manifest_sha256": request.manifest_sha256,
         "foreground_sha256": request.expected_new_sha256,
         "installation_anchor_sha256": request.expected_core_cli_sha256,
@@ -107,7 +111,11 @@ pub fn install(request: VerifiedInstallRequest) -> anyhow::Result<Value> {
     }))
 }
 
-fn stage_local_package(source: &Path, plan: &InstallPlan) -> anyhow::Result<TempDir> {
+fn stage_local_package(
+    spec: ComponentSpec,
+    source: &Path,
+    plan: &InstallPlan,
+) -> anyhow::Result<TempDir> {
     // Execute metadata only from a private, fully verified tree. Unlisted
     // siblings in the caller's source cannot become DLLs or runtime resources.
     let staged = TempDir::new().context("cannot stage qualified local package")?;
@@ -133,13 +141,17 @@ fn stage_local_package(source: &Path, plan: &InstallPlan) -> anyhow::Result<Temp
             bail!("qualified local package exceeds the size limit");
         }
     }
-    verify_extracted_install_plan(staged.path(), plan)?;
-    prepare_package_executables(staged.path(), plan)?;
+    verify_extracted_install_plan(spec, staged.path(), plan)?;
+    prepare_package_executables(spec, staged.path(), plan)?;
     Ok(staged)
 }
 
-fn read_manifest(path: &Path, expected: &str) -> anyhow::Result<InstallManifest> {
-    validate_sha256(expected, "manifest")?;
+fn read_manifest(
+    spec: ComponentSpec,
+    path: &Path,
+    expected: &str,
+) -> anyhow::Result<InstallManifest> {
+    validate_sha256(spec, expected, "manifest")?;
     let path = canonical_regular_path(path, false)?;
     let mut bytes = Vec::new();
     use std::io::Read;

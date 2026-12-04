@@ -6,57 +6,61 @@ fn digest(bytes: &[u8]) -> String {
 
 #[test]
 fn manifest_requires_exact_bytes_and_bounded_regular_file() {
+    let spec = ComponentSpec::dcc_cua();
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("manifest.json");
     std::fs::write(&path, b"{}").unwrap();
     assert!(
-        read_manifest(&path, &digest(b"different"))
+        read_manifest(spec, &path, &digest(b"different"))
             .unwrap_err()
             .to_string()
             .contains("SHA-256")
     );
     std::fs::write(&path, vec![b' '; MAX_MANIFEST_BYTES + 1]).unwrap();
     assert!(
-        read_manifest(&path, &digest(b"{}"))
+        read_manifest(spec, &path, &digest(b"{}"))
             .unwrap_err()
             .to_string()
             .contains("size limit")
     );
-    assert!(read_manifest(root.path(), &digest(b"{}")).is_err());
+    assert!(read_manifest(spec, root.path(), &digest(b"{}")).is_err());
 }
 
 #[test]
 fn local_staging_includes_only_declared_hash_verified_resources() {
-    let source = tempfile::tempdir().unwrap();
-    std::fs::write(source.path().join(component_file_name()), b"runtime").unwrap();
-    std::fs::write(source.path().join("unlisted.dll"), b"untrusted sibling").unwrap();
-    std::fs::create_dir(source.path().join("assets")).unwrap();
-    std::fs::write(source.path().join("assets/theme.json"), b"theme").unwrap();
-    let plan = InstallPlan {
-        directories: vec!["assets".into()],
-        files: vec![
-            InstallFile {
-                path: component_file_name().into(),
-                sha256: digest(b"runtime"),
-            },
-            InstallFile {
-                path: "assets/theme.json".into(),
-                sha256: digest(b"theme"),
-            },
-        ],
-    };
-    let staged = stage_local_package(source.path(), &plan).unwrap();
-    assert!(!staged.path().join("unlisted.dll").exists());
-    assert_eq!(
-        std::fs::read(staged.path().join("assets/theme.json")).unwrap(),
-        b"theme"
-    );
-    std::fs::write(source.path().join("assets/theme.json"), b"changed").unwrap();
-    assert!(stage_local_package(source.path(), &plan).is_err());
-    assert_eq!(
-        std::fs::read(staged.path().join("assets/theme.json")).unwrap(),
-        b"theme"
-    );
+    for spec in [ComponentSpec::dcc_cua(), ComponentSpec::dcc_buddy()] {
+        let component_file = spec.component_file_name();
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join(component_file), b"runtime").unwrap();
+        std::fs::write(source.path().join("unlisted.dll"), b"untrusted sibling").unwrap();
+        std::fs::create_dir(source.path().join("assets")).unwrap();
+        std::fs::write(source.path().join("assets/theme.json"), b"theme").unwrap();
+        let plan = InstallPlan {
+            directories: vec!["assets".into()],
+            files: vec![
+                InstallFile {
+                    path: component_file.into(),
+                    sha256: digest(b"runtime"),
+                },
+                InstallFile {
+                    path: "assets/theme.json".into(),
+                    sha256: digest(b"theme"),
+                },
+            ],
+        };
+        let staged = stage_local_package(spec, source.path(), &plan).unwrap();
+        assert!(!staged.path().join("unlisted.dll").exists());
+        assert_eq!(
+            std::fs::read(staged.path().join("assets/theme.json")).unwrap(),
+            b"theme"
+        );
+        std::fs::write(source.path().join("assets/theme.json"), b"changed").unwrap();
+        assert!(stage_local_package(spec, source.path(), &plan).is_err());
+        assert_eq!(
+            std::fs::read(staged.path().join("assets/theme.json")).unwrap(),
+            b"theme"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -80,16 +84,18 @@ fn fixed_install_rejects_changed_declared_file_before_executing_metadata() {
     )
     .unwrap();
     std::fs::write(source.join("theme"), b"changed").unwrap();
+    let spec = ComponentSpec::dcc_cua();
+    let target = current_target(spec).unwrap();
     let build_manifest = |version: &str, foreground: &str| InstallManifest {
         schema_version: 1,
         name: "dcc-cua".into(),
         version: version.into(),
-        target: current_target().unwrap().into(),
+        target: target.into(),
         asset: InstallAsset {
-            name: format!("dcc-cua-{version}-{}.tar.gz", current_target().unwrap()),
+            name: format!("dcc-cua-{version}-{target}.tar.gz"),
             url: format!(
-                "{OFFICIAL_RELEASES}/download/v{version}/dcc-cua-{version}-{}.tar.gz",
-                current_target().unwrap()
+                "{}/download/v{version}/dcc-cua-{version}-{target}.tar.gz",
+                spec.official_releases
             ),
             sha256: "a".repeat(64),
         },
@@ -115,6 +121,7 @@ fn fixed_install_rejects_changed_declared_file_before_executing_metadata() {
     std::fs::write(&manifest_path, &manifest).unwrap();
     std::fs::write(&previous_path, &previous).unwrap();
     let result = install(VerifiedInstallRequest {
+        component: "dcc-cua".into(),
         target_core_cli: anchor,
         expected_core_cli_sha256: digest(b"core"),
         manifest: manifest_path,

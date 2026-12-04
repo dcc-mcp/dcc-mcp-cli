@@ -18,7 +18,7 @@ use crate::application::gateway_profile::GatewayTarget;
 use crate::application::instance_selection::{
     InstanceSelectionError, instance_field, select_instances,
 };
-use crate::application::{local_control, local_registry};
+use crate::application::{buddy, local_control, local_registry};
 use crate::domain::rest::{
     CallRequest, DescribeRequest, DirectCallRequest, Endpoint, FeedbackQueryRequest,
     LoadSkillRequest, ReloadSkillsRequest, SearchRequest, StatsRequest, StopInstanceRequest,
@@ -31,6 +31,27 @@ use job_wait::*;
 
 const RELOAD_SKILLS_TOOL: &str = "dcc_admin__reload_skills";
 
+#[derive(Clone, Default)]
+struct BuddyHandle(Option<dcc_buddy_client::BuddyClient>);
+
+impl std::fmt::Debug for BuddyHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("BuddyHandle")
+            .field(&self.as_client().is_connected())
+            .finish()
+    }
+}
+
+impl BuddyHandle {
+    #[inline(always)]
+    fn as_client(&self) -> &dcc_buddy_client::BuddyClient {
+        match &self.0 {
+            Some(client) => client,
+            None => buddy::global_client(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DccControlPlane {
     target: GatewayTarget,
@@ -39,6 +60,7 @@ pub struct DccControlPlane {
     require_gateway: bool,
     auto_gateway_enabled: bool,
     transport: TransportMode,
+    buddy: BuddyHandle,
 }
 
 impl DccControlPlane {
@@ -57,6 +79,7 @@ impl DccControlPlane {
             require_gateway,
             auto_gateway_enabled: true,
             transport: TransportMode::Auto,
+            buddy: BuddyHandle::default(),
         }
     }
 
@@ -69,6 +92,12 @@ impl DccControlPlane {
     #[must_use]
     pub fn with_transport(mut self, transport: TransportMode) -> Self {
         self.transport = transport;
+        self
+    }
+
+    #[must_use]
+    pub fn with_buddy_client(mut self, buddy: dcc_buddy_client::BuddyClient) -> Self {
+        self.buddy = BuddyHandle(Some(buddy));
         self
     }
 
@@ -127,8 +156,14 @@ impl DccControlPlane {
     }
 
     pub async fn search(&self, request: SearchRequest) -> anyhow::Result<Value> {
+        let buddy_client = self.buddy.as_client();
         if self.uses_direct_local() {
-            return local_control::search_local(self.registry_dir()?, request).await;
+            return local_control::search_local_with_buddy(
+                self.registry_dir()?,
+                request,
+                buddy_client,
+            )
+            .await;
         }
         if request.gateway_only.is_some() {
             // `--gateway-only` compares the local `tools/list` inventory
@@ -142,10 +177,36 @@ impl DccControlPlane {
                  drop --gateway / --require-gateway / --transport rest to compare against the gateway"
             );
         }
-        self.gateway_client()
+        let buddy_dcc_type = buddy_client
+            .is_connected()
+            .then(|| request.dcc_type.clone())
+            .flatten();
+        buddy::emit_search_begin(
+            buddy_client,
+            buddy_dcc_type.as_deref(),
+            request.query.as_deref(),
+        );
+        let result = self
+            .gateway_client()
             .search(request)
             .await
-            .map_err(Into::into)
+            .map_err(anyhow::Error::from);
+        if buddy_client.is_connected() {
+            match &result {
+                Ok(_) => {
+                    buddy::emit_search_end(buddy_client, buddy_dcc_type.as_deref(), true, None);
+                }
+                Err(err) => {
+                    buddy::emit_search_end(
+                        buddy_client,
+                        buddy_dcc_type.as_deref(),
+                        false,
+                        Some(&err.to_string()),
+                    );
+                }
+            }
+        }
+        result
     }
 
     pub async fn describe(&self, tool_slug: String) -> anyhow::Result<Value> {
@@ -194,6 +255,7 @@ impl DccControlPlane {
         meta: Option<Value>,
         timeout: Duration,
     ) -> anyhow::Result<Value> {
+        let buddy_client = self.buddy.as_client();
         let direct_local = self.uses_direct_local();
         if !direct_local
             && self.transport == TransportMode::Mcp
@@ -204,7 +266,7 @@ impl DccControlPlane {
             );
         }
         let value = if direct_local {
-            local_control::call_local(
+            local_control::call_local_with_buddy(
                 self.registry_dir()?,
                 tool_slug,
                 dcc_type,
@@ -212,15 +274,28 @@ impl DccControlPlane {
                 arguments,
                 meta,
                 timeout,
+                buddy_client,
             )
             .await?
         } else {
+            let buddy_connected = buddy_client.is_connected();
+            let buddy_slug = buddy_connected.then(|| tool_slug.clone());
+            let buddy_dcc = buddy_connected.then(|| dcc_type.clone()).flatten();
+            let buddy_meta = buddy_connected.then(|| meta.clone()).flatten();
+            if buddy_connected {
+                buddy::emit_call_begin(
+                    buddy_client,
+                    buddy_meta.as_ref(),
+                    buddy_dcc.as_deref(),
+                    buddy_slug.as_deref().unwrap_or_default(),
+                );
+            }
             let client = DccMcpClient::with_gateway(
                 self.endpoint.clone(),
                 HttpGateway::with_timeout(timeout),
             )
             .with_transport(self.transport);
-            match (dcc_type, instance_id) {
+            let result = match (dcc_type, instance_id) {
                 (Some(dcc_type), Some(instance_id)) => client
                     .direct_call(DirectCallRequest {
                         dcc_type,
@@ -230,7 +305,7 @@ impl DccControlPlane {
                         meta,
                     })
                     .await
-                    .map_err(anyhow::Error::from)?,
+                    .map_err(anyhow::Error::from),
                 (None, None) => client
                     .call(CallRequest {
                         tool_slug,
@@ -238,11 +313,26 @@ impl DccControlPlane {
                         meta,
                     })
                     .await
-                    .map_err(anyhow::Error::from)?,
-                _ => anyhow::bail!(
+                    .map_err(anyhow::Error::from),
+                _ => Err(anyhow::anyhow!(
                     "call requires both --dcc-type and --instance-id for direct backend-tool calls"
-                ),
+                )),
+            };
+            if buddy_connected {
+                let ok = result
+                    .as_ref()
+                    .is_ok_and(local_control::call_result_succeeded);
+                let err_detail = result.as_ref().err().map(ToString::to_string);
+                buddy::emit_call_end(
+                    buddy_client,
+                    buddy_meta.as_ref(),
+                    buddy_dcc.as_deref(),
+                    buddy_slug.as_deref().unwrap_or_default(),
+                    ok,
+                    err_detail.as_deref(),
+                );
             }
+            result?
         };
         Ok(attach_call_route(value, direct_local))
     }
@@ -551,14 +641,35 @@ impl DccControlPlane {
         if self.transport == TransportMode::Mcp {
             anyhow::bail!("--transport mcp does not support REST-only batch calls yet");
         }
+        let buddy_client = self.buddy.as_client();
+        let buddy_connected = buddy_client.is_connected();
+        let buddy_meta = buddy_connected.then(|| body.clone());
+        if buddy_connected {
+            buddy::emit_call_begin(buddy_client, buddy_meta.as_ref(), None, "call_batch");
+        }
         // Local mode owns and auto-starts the machine gateway, so batches use
         // its REST endpoint even though single calls can take the direct MCP path.
-        let value =
+        let result =
             DccMcpClient::with_gateway(self.endpoint.clone(), HttpGateway::with_timeout(timeout))
                 .with_transport(self.transport)
                 .call_batch(body)
                 .await
-                .map_err(anyhow::Error::from)?;
+                .map_err(anyhow::Error::from);
+        if buddy_connected {
+            let ok = result
+                .as_ref()
+                .is_ok_and(local_control::call_result_succeeded);
+            let err_detail = result.as_ref().err().map(ToString::to_string);
+            buddy::emit_call_end(
+                buddy_client,
+                buddy_meta.as_ref(),
+                None,
+                "call_batch",
+                ok,
+                err_detail.as_deref(),
+            );
+        }
+        let value = result?;
         Ok(attach_call_route(value, false))
     }
 
