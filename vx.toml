@@ -1,0 +1,14 @@
+[tools]
+just = "1.58.0"
+node = "22"
+python = "3.12.10"
+rust = "1.95"
+uv = "latest"
+
+# MSVC is host-provided (Visual Studio Build Tools) on Windows.
+[tools.msvc]
+version = "system"
+os = ["windows"]
+
+[settings]
+auto_install = true
