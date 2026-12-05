@@ -36,9 +36,9 @@ pub(crate) struct SetupArgs {
 
 #[derive(Debug, Clone, clap::Args)]
 pub(crate) struct EventsArgs {
-    /// Event filter, comma separated; `prefix.*` wildcards (e.g. `skill.*,tool.*`).
-    #[arg(long)]
-    pub filter: Option<String>,
+    /// Topic filter, comma separated; exact names or `prefix.*` (e.g. `skill.*,tool.*`).
+    #[arg(long, alias = "filter")]
+    pub topics: Option<String>,
     /// Stop after this many events (0 = stream until interrupted).
     #[arg(long, default_value_t = 0)]
     pub limit: usize,
@@ -186,8 +186,8 @@ pub(crate) async fn run_setup(args: SetupArgs) -> anyhow::Result<Value> {
 pub(crate) async fn run_events(base_url: &str, args: EventsArgs) -> anyhow::Result<Value> {
     use std::io::Write;
     let mut url = format!("{}/v1/events", base_url.trim_end_matches('/'));
-    if let Some(filter) = args.filter.as_deref() {
-        url.push_str("?filter=");
+    if let Some(filter) = args.topics.as_deref() {
+        url.push_str("?topics=");
         url.push_str(&filter.replace(',', "%2C").replace('*', "%2A"));
     }
     let client = reqwest::Client::builder().build()?;
