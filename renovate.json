@@ -1,9 +1,18 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "description": "Renovate configuration for dcc-mcp-cli (compatible with github>dcc-mcp/.github)",
+  "description": "Quota-safe Renovate configuration for dcc-mcp-cli",
   "extends": [
-    "config:recommended"
+    "github>dcc-mcp/.github"
   ],
+  "timezone": "Asia/Shanghai",
+  "schedule": [
+    "* 3-5 1 * *"
+  ],
+  "prHourlyLimit": 1,
+  "prConcurrentLimit": 2,
+  "branchConcurrentLimit": 2,
+  "rebaseWhen": "conflicted",
+  "dependencyDashboard": true,
   "customManagers": [
     {
       "customType": "regex",
@@ -20,39 +29,93 @@
   ],
   "packageRules": [
     {
-      "matchManagers": ["cargo"],
-      "groupName": "rust dependencies",
-      "matchUpdateTypes": ["minor", "patch"],
-      "automerge": true,
-      "automergeType": "pr"
-    },
-    {
-      "matchManagers": ["pep621", "pip_requirements"],
-      "groupName": "python dependencies",
-      "matchUpdateTypes": ["minor", "patch"],
-      "automerge": true,
-      "automergeType": "pr"
-    },
-    {
-      "matchManagers": ["github-actions"],
-      "groupName": "github actions",
-      "matchUpdateTypes": ["minor", "patch"],
-      "automerge": true,
-      "automergeType": "pr"
-    },
-    {
-      "description": "Prioritize dcc-mcp-core, dcc-buddy, dcc-cua, and ipckit updates in dedicated immediate PRs",
-      "matchPackageNames": [
-        "dcc-mcp-core",
-        "dcc-mcp-*",
+      "description": "Require manual Dependency Dashboard approval for third-party major upgrades",
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "excludePackageNames": [
+        "dcc-mcp*",
         "dcc-buddy*",
         "dcc-cua*",
         "ipckit",
+        "cua-driver-*",
+        "auroraview*",
+        "@auroraview/*",
         "dcc-mcp/*",
-        "loonghao/ipckit"
+        "loonghao/*",
+        "try-auroraview/*"
+      ],
+      "dependencyDashboardApproval": true,
+      "automerge": false
+    },
+    {
+      "description": "Prevent Renovate from altering intentional workflow Python and runner matrix pins",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchPackageNames": [
+        "python",
+        "actions/python-versions",
+        "ubuntu",
+        "windows"
+      ],
+      "enabled": false
+    },
+    {
+      "matchManagers": [
+        "cargo"
+      ],
+      "groupName": "rust dependencies",
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "automerge": false
+    },
+    {
+      "matchManagers": [
+        "pep621",
+        "pip_requirements"
+      ],
+      "groupName": "python dependencies",
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "automerge": false
+    },
+    {
+      "matchManagers": [
+        "github-actions"
+      ],
+      "groupName": "github actions",
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "digest"
+      ],
+      "automerge": false
+    },
+    {
+      "description": "Consolidate internal ecosystem updates into off-peak PRs with a 2-hour stabilization window",
+      "matchPackageNames": [
+        "dcc-mcp*",
+        "dcc-buddy*",
+        "dcc-cua*",
+        "ipckit",
+        "cua-driver-*",
+        "auroraview*",
+        "@auroraview/*",
+        "dcc-mcp/*",
+        "loonghao/ipckit",
+        "loonghao/cua",
+        "try-auroraview/*"
       ],
       "groupName": "dcc-mcp ecosystem",
-      "schedule": ["at any time"],
+      "schedule": [
+        "* 2-5 * * 0,3"
+      ],
+      "minimumReleaseAge": "2 hours",
       "prPriority": 10,
       "automerge": false
     }
