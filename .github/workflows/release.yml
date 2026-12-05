@@ -314,7 +314,7 @@ jobs:
             exit 1
           fi
       - name: Publish to WinGet
-        uses: dcc-mcp/winget-releaser@d1b420769e4f42cdaf1990aee944be5076a524ca
+        uses: dcc-mcp/winget-releaser@752febaab806c67ac5a2496641dbf4968dd2c8f6
         with:
           identifier: ${{ env.WINGET_IDENTIFIER }}
           fork-user: loonghao
