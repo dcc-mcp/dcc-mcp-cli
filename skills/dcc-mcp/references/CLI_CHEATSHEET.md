@@ -21,16 +21,26 @@ dccmcp mcp prompts list --url http://127.0.0.1:9765/mcp
 
 ## CLI setup
 
+`pip install dcc-mcp-core` does **not** provide `dccmcp`. Install the CLI
+separately via PyPI (`dcc-mcp-cli`; there is no `dccmcp` package on PyPI) or a
+standalone installer. `dcc-mcp-cli` versions independently from `dcc-mcp-core`
+(`0.23.2`–`0.23.3` pairs with `dcc-mcp-core==0.22.2`; there is no
+`dcc-mcp-cli==0.22.2`).
+
 If `dccmcp` is missing, obtain user consent before installing the latest
 official release:
 
 ```bash
-# Linux/macOS
+# Python / PyPI (installs both `dccmcp` and `dcc-mcp-cli`)
+pip install dcc-mcp-cli
+# or: uv tool install dcc-mcp-cli
+
+# Linux/macOS standalone installer
 curl -fL https://raw.githubusercontent.com/dcc-mcp/dcc-mcp-cli/main/scripts/install-cli.sh -o install-cli.sh
 cat install-cli.sh
 sh ./install-cli.sh
 
-# Windows PowerShell
+# Windows PowerShell standalone installer
 Invoke-WebRequest https://raw.githubusercontent.com/dcc-mcp/dcc-mcp-cli/main/scripts/install-cli.ps1 -OutFile .\install-cli.ps1
 Get-Content -Raw .\install-cli.ps1
 & .\install-cli.ps1

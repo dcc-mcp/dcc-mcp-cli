@@ -1,9 +1,11 @@
-"""PyPI wrapper that installs and runs the ``dcc-mcp-cli`` binary.
+"""PyPI wrapper that installs and runs the ``dccmcp`` / ``dcc-mcp-cli`` binary.
 
-``pip install dcc-mcp-cli`` (or ``uvx dcc-mcp-cli``) puts a ``dcc-mcp-cli``
-command on ``PATH``. The wheel carries the compressed release archive of the
-Rust binary for the installing platform and unpacks it into the environment's
-scripts directory on first use, so the executing process is the real binary.
+``pip install dcc-mcp-cli`` puts both ``dccmcp`` and the ``dcc-mcp-cli``
+compatibility command on ``PATH``. ``uvx dcc-mcp-cli`` runs the tool in a
+temporary environment and does not put either command on ``PATH``. The wheel
+carries the compressed release archive of the Rust binary for the installing
+platform and unpacks it into the environment's scripts directory on first use,
+so the executing process is the real binary.
 
 Most users never import this package. Programmatic callers can use
 :func:`binary_path` to spawn the binary without searching ``PATH``::

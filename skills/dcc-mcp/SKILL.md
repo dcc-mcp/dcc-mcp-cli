@@ -147,16 +147,26 @@ or when the user explicitly chooses that integration.
 
 ### CLI installation
 
+Installing `dcc-mcp-core` does **not** install `dccmcp` (Core ships only the
+library and `dcc-mcp-server`). The CLI is distributed separately as
+`dcc-mcp-cli` (there is no `dccmcp` package on PyPI), and its version line
+advances independently from `dcc-mcp-core` (`dcc-mcp-cli` `0.23.2`–`0.23.3`
+pairs with `dcc-mcp-core==0.22.2`; there is no `dcc-mcp-cli==0.22.2`).
+
 If both `dccmcp` and its `dcc-mcp-cli` compatibility alias are missing, obtain the user's consent before installing the
 latest official release:
 
 ```bash
-# Linux/macOS
+# Python / PyPI (installs both `dccmcp` and `dcc-mcp-cli`)
+pip install dcc-mcp-cli
+# or: uv tool install dcc-mcp-cli
+
+# Linux/macOS standalone installer
 curl -fL https://raw.githubusercontent.com/dcc-mcp/dcc-mcp-cli/main/scripts/install-cli.sh -o install-cli.sh
 cat install-cli.sh
 sh ./install-cli.sh
 
-# Windows PowerShell
+# Windows PowerShell standalone installer
 Invoke-WebRequest https://raw.githubusercontent.com/dcc-mcp/dcc-mcp-cli/main/scripts/install-cli.ps1 -OutFile .\install-cli.ps1
 Get-Content -Raw .\install-cli.ps1
 & .\install-cli.ps1

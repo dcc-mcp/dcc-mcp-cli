@@ -12,6 +12,17 @@ uv tool install dcc-mcp-cli
 pip install dcc-mcp-cli
 ```
 
+## Separate from `dcc-mcp-core`
+
+Installing `dcc-mcp-core` (`pip install dcc-mcp-core`) installs only the Core
+library and `dcc-mcp-server` — it does **not** include the `dccmcp` CLI.
+Install **`dcc-mcp-cli`** separately (there is no `dccmcp` package on PyPI)
+to expose both `dccmcp` and `dcc-mcp-cli`.
+
+`dcc-mcp-cli` and `dcc-mcp-core` follow independent version lines, so there is
+no `dcc-mcp-cli==0.22.2` release. Use `dcc-mcp-cli` `0.23.2`–`0.23.3` (or
+newer `0.23.x`) alongside `dcc-mcp-core==0.22.2`.
+
 ## Why a wrapper instead of a raw binary wheel?
 
 `pkg/dcc-mcp-server-bin` ships its raw executable through maturin's
