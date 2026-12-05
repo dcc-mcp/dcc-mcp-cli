@@ -153,8 +153,8 @@ or when the user explicitly chooses that integration.
 Installing `dcc-mcp-core` does **not** install `dccmcp` (Core ships only the
 library and `dcc-mcp-server`). The CLI is distributed separately as
 `dcc-mcp-cli` (there is no `dccmcp` package on PyPI), and its version line
-advances independently from `dcc-mcp-core` (`dcc-mcp-cli` `0.23.2`–`0.23.3`
-pairs with `dcc-mcp-core==0.22.2`; there is no `dcc-mcp-cli==0.22.2`).
+advances independently from `dcc-mcp-core` (`dcc-mcp-cli` `0.23.4`
+pairs with `dcc-mcp-core==0.22.3`; there is no `dcc-mcp-cli==0.22.3`).
 
 If both `dccmcp` and its `dcc-mcp-cli` compatibility alias are missing, obtain the user's consent before installing the
 latest official release:
