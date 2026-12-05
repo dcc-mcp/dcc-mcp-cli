@@ -107,8 +107,9 @@ vx python scripts/dcc_gateway.py --ensure-cli list
 |---------|---------|
 | `dccmcp search --query sphere --dcc-type maya --limit 20` | Find tools |
 | `dccmcp describe <slug>` | Inspect schema |
-| `dccmcp call <slug> --json '{"radius":2}' --meta-json '{"agent_context":{"session_id":"task-42"}}'` | Invoke one tool with a stable task-scoped stats identifier |
-| `dccmcp call <slug> --json '{"radius":2}' --meta-json '{"lease_owner":"workflow-42","agent_context":{"session_id":"task-42"}}'` | Invoke a tool on an instance leased by this workflow |
+| `dccmcp call <slug> --agent-session-id task-42 --json '{"radius":2}'` | Invoke one tool through the local gateway by default with a stable task-scoped stats identifier |
+| `dccmcp call <slug> --require-gateway --agent-session-id task-42 --json '{"radius":2}'` | Require gateway routing without falling back to `local_mcp_direct` |
+| `dccmcp call <slug> --agent-session-id task-42 --json '{"radius":2}' --meta-json '{"lease_owner":"workflow-42"}'` | Invoke a tool on an instance leased by this workflow |
 
 `discover` reports host installations, while `dcc-types` reports the release
 catalog. Entries include
@@ -124,8 +125,13 @@ After acceptance, query only the task scope:
 dccmcp stats --range 24h --dcc-type maya --session-id task-42
 ```
 
-Gateway stats are aggregate evidence and may not include direct local calls. A
-`total_calls` value of `0` means there is no telemetry evidence. Feed the JSON
+Default `dccmcp call` routes through the local gateway when auto-gateway is enabled
+(`control_route="gateway"`, `gateway_stats_recorded=true`). Direct local MCP
+calls (`local_mcp_direct`, e.g. under `--no-auto-gateway` or fallback) emit a
+stderr warning, set `gateway_stats_recorded=false`, and are listed under
+`stats_coverage.excluded_control_routes`. Add `--require-gateway` when a workflow
+must fail closed rather than fall back. A `total_calls` value of `0` means there
+is no telemetry evidence. Feed the JSON
 plus bounded task and validation summaries to the `review_skill_improvement`
 prompt in `dcc-mcp-skills-creator`; do not include raw prompts, secrets, private
 paths, or full tool payloads.

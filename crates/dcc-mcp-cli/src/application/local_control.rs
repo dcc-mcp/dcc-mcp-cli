@@ -790,23 +790,27 @@ fn resolve_tool_route(
     })
 }
 
-struct ParsedToolSlug {
-    dcc_type: Option<String>,
-    instance_hint: Option<String>,
-    backend_tool: String,
+pub(crate) struct ParsedToolSlug {
+    pub(crate) dcc_type: Option<String>,
+    pub(crate) instance_hint: Option<String>,
+    pub(crate) backend_tool: String,
 }
 
-fn parse_local_tool_slug(tool_slug: &str) -> ParsedToolSlug {
+pub(crate) fn parse_local_tool_slug(tool_slug: &str) -> ParsedToolSlug {
     let mut parts = tool_slug.splitn(3, '.');
     let first = parts.next().unwrap_or_default();
     let second = parts.next();
     let third = parts.next();
     match (second, third) {
-        (Some(instance), Some(tool)) => ParsedToolSlug {
-            dcc_type: Some(first.to_string()),
-            instance_hint: Some(instance.to_string()),
-            backend_tool: tool.to_string(),
-        },
+        (Some(instance), Some(tool))
+            if !first.is_empty() && !instance.is_empty() && !tool.is_empty() =>
+        {
+            ParsedToolSlug {
+                dcc_type: Some(first.to_string()),
+                instance_hint: Some(instance.to_string()),
+                backend_tool: tool.to_string(),
+            }
+        }
         _ => ParsedToolSlug {
             dcc_type: None,
             instance_hint: None,

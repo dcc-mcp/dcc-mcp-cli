@@ -442,8 +442,53 @@ fn doctor_reports_local_defaults_without_starting_gateway() {
     assert_eq!(doctor["profile"]["stored_current"], "local");
     assert_eq!(doctor["profile"]["selected"]["name"], "local");
     assert_eq!(doctor["profile"]["selected"]["mode"], "local");
-    assert_eq!(doctor["control"]["route"], "local_mcp_direct");
-    assert_eq!(doctor["control"]["gateway_stats_recorded"], false);
+    assert_eq!(doctor["control"]["route"], "gateway");
+    assert_eq!(doctor["control"]["gateway_stats_recorded"], true);
+
+    let direct_doctor = run_json_with_env(
+        &[
+            "--no-auto-gateway",
+            "--auto-gateway-bin",
+            cli_bin,
+            "doctor",
+            "--gateway-port",
+            &port_s,
+        ],
+        &envs,
+    );
+    assert_eq!(direct_doctor["control"]["route"], "local_mcp_direct");
+    assert_eq!(direct_doctor["control"]["gateway_stats_recorded"], false);
+
+    let mcp_doctor = run_json_with_env(
+        &[
+            "--transport",
+            "mcp",
+            "--auto-gateway-bin",
+            cli_bin,
+            "doctor",
+            "--gateway-port",
+            &port_s,
+        ],
+        &envs,
+    );
+    assert_eq!(mcp_doctor["control"]["route"], "local_mcp_direct");
+    assert_eq!(mcp_doctor["control"]["gateway_stats_recorded"], false);
+
+    let rest_doctor = run_json_with_env(
+        &[
+            "--no-auto-gateway",
+            "--transport",
+            "rest",
+            "--auto-gateway-bin",
+            cli_bin,
+            "doctor",
+            "--gateway-port",
+            &port_s,
+        ],
+        &envs,
+    );
+    assert_eq!(rest_doctor["control"]["route"], "gateway");
+    assert_eq!(rest_doctor["control"]["gateway_stats_recorded"], true);
     assert_eq!(doctor["local"]["registry_dir"], registry_s);
     assert_eq!(doctor["local"]["inventory"]["ok"], true);
     assert_eq!(doctor["local"]["inventory"]["total"], 0);

@@ -18,6 +18,7 @@ use crate::application::gateway_profile::GatewayTarget;
 use crate::application::instance_selection::{
     InstanceSelectionError, instance_field, select_instances,
 };
+use crate::application::local_instance::LocalInstanceSelectionError;
 use crate::application::{buddy, local_control, local_registry};
 use crate::domain::rest::{
     CallRequest, DescribeRequest, DirectCallRequest, Endpoint, FeedbackQueryRequest,
@@ -112,6 +113,11 @@ impl DccControlPlane {
         self.target.is_local() && !self.require_gateway && self.transport != TransportMode::Rest
     }
 
+    fn call_prefers_gateway(&self) -> bool {
+        !self.uses_direct_local()
+            || (self.auto_gateway_enabled && self.transport != TransportMode::Mcp)
+    }
+
     pub async fn list_instances(&self) -> anyhow::Result<Value> {
         if self.uses_direct_local() {
             local_registry::list_local_instances(self.registry_dir()?)
@@ -128,7 +134,7 @@ impl DccControlPlane {
             .stats(request)
             .await
             .map_err(anyhow::Error::from)?;
-        Ok(attach_stats_coverage(value, self.uses_direct_local()))
+        Ok(attach_stats_coverage(value, !self.call_prefers_gateway()))
     }
 
     /// File feedback through the gateway even when the instance inventory is empty.
@@ -256,85 +262,188 @@ impl DccControlPlane {
         timeout: Duration,
     ) -> anyhow::Result<Value> {
         let buddy_client = self.buddy.as_client();
-        let direct_local = self.uses_direct_local();
-        if !direct_local
-            && self.transport == TransportMode::Mcp
-            && (dcc_type.is_some() || instance_id.is_some())
-        {
+        if !self.uses_direct_local() {
+            let (gateway_tool, gateway_dcc, gateway_instance) =
+                resolve_explicit_gateway_target(tool_slug, dcc_type, instance_id);
+            let value = self
+                .call_via_gateway(
+                    gateway_tool,
+                    gateway_dcc,
+                    gateway_instance,
+                    arguments,
+                    meta,
+                    timeout,
+                    buddy_client,
+                )
+                .await?;
+            return Ok(attach_call_route(value, false));
+        }
+
+        if self.auto_gateway_enabled && self.transport != TransportMode::Mcp {
+            let (gateway_tool, gateway_dcc, gateway_instance) = self.resolve_gateway_call_target(
+                tool_slug.clone(),
+                dcc_type.clone(),
+                instance_id.clone(),
+            )?;
+            match self
+                .call_via_gateway(
+                    gateway_tool,
+                    gateway_dcc,
+                    gateway_instance,
+                    arguments.clone(),
+                    meta.clone(),
+                    timeout,
+                    buddy_client,
+                )
+                .await
+            {
+                Ok(value) => return Ok(attach_call_route(value, false)),
+                Err(error) if should_fallback_to_direct_local(&error) => {
+                    match local_control::call_local_with_buddy(
+                        self.registry_dir()?,
+                        tool_slug,
+                        dcc_type,
+                        instance_id,
+                        arguments,
+                        meta,
+                        timeout,
+                        buddy_client,
+                    )
+                    .await
+                    {
+                        Ok(value) => return Ok(attach_call_route(value, true)),
+                        Err(local_error) => {
+                            return Err(error.context(format!("{local_error:#}")));
+                        }
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+
+        let value = local_control::call_local_with_buddy(
+            self.registry_dir()?,
+            tool_slug,
+            dcc_type,
+            instance_id,
+            arguments,
+            meta,
+            timeout,
+            buddy_client,
+        )
+        .await?;
+        Ok(attach_call_route(value, true))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_via_gateway(
+        &self,
+        tool_slug: String,
+        dcc_type: Option<String>,
+        instance_id: Option<String>,
+        arguments: Value,
+        meta: Option<Value>,
+        timeout: Duration,
+        buddy_client: &dcc_buddy_client::BuddyClient,
+    ) -> anyhow::Result<Value> {
+        if self.transport == TransportMode::Mcp && (dcc_type.is_some() || instance_id.is_some()) {
             anyhow::bail!(
                 "--transport mcp requires a gateway tool slug; direct backend calls need REST routing"
             );
         }
-        let value = if direct_local {
-            local_control::call_local_with_buddy(
-                self.registry_dir()?,
-                tool_slug,
-                dcc_type,
-                instance_id,
-                arguments,
-                meta,
-                timeout,
+        let buddy_connected = buddy_client.is_connected();
+        let buddy_slug = buddy_connected.then(|| tool_slug.clone());
+        let buddy_dcc = buddy_connected.then(|| dcc_type.clone()).flatten();
+        let buddy_meta = buddy_connected.then(|| meta.clone()).flatten();
+        if buddy_connected {
+            buddy::emit_call_begin(
                 buddy_client,
-            )
-            .await?
-        } else {
-            let buddy_connected = buddy_client.is_connected();
-            let buddy_slug = buddy_connected.then(|| tool_slug.clone());
-            let buddy_dcc = buddy_connected.then(|| dcc_type.clone()).flatten();
-            let buddy_meta = buddy_connected.then(|| meta.clone()).flatten();
-            if buddy_connected {
-                buddy::emit_call_begin(
-                    buddy_client,
-                    buddy_meta.as_ref(),
-                    buddy_dcc.as_deref(),
-                    buddy_slug.as_deref().unwrap_or_default(),
-                );
-            }
-            let client = DccMcpClient::with_gateway(
-                self.endpoint.clone(),
-                HttpGateway::with_timeout(timeout),
-            )
-            .with_transport(self.transport);
-            let result = match (dcc_type, instance_id) {
-                (Some(dcc_type), Some(instance_id)) => client
-                    .direct_call(DirectCallRequest {
-                        dcc_type,
-                        instance_id,
-                        backend_tool: tool_slug,
-                        arguments,
-                        meta,
-                    })
-                    .await
-                    .map_err(anyhow::Error::from),
-                (None, None) => client
-                    .call(CallRequest {
-                        tool_slug,
-                        arguments,
-                        meta,
-                    })
-                    .await
-                    .map_err(anyhow::Error::from),
-                _ => Err(anyhow::anyhow!(
-                    "call requires both --dcc-type and --instance-id for direct backend-tool calls"
-                )),
-            };
-            if buddy_connected {
-                let ok = result
-                    .as_ref()
-                    .is_ok_and(local_control::call_result_succeeded);
-                let err_detail = result.as_ref().err().map(ToString::to_string);
-                buddy::emit_call_end(
-                    buddy_client,
-                    buddy_meta.as_ref(),
-                    buddy_dcc.as_deref(),
-                    buddy_slug.as_deref().unwrap_or_default(),
-                    ok,
-                    err_detail.as_deref(),
-                );
-            }
-            result?
+                buddy_meta.as_ref(),
+                buddy_dcc.as_deref(),
+                buddy_slug.as_deref().unwrap_or_default(),
+            );
+        }
+        let client =
+            DccMcpClient::with_gateway(self.endpoint.clone(), HttpGateway::with_timeout(timeout))
+                .with_transport(self.transport);
+        let result = match (dcc_type, instance_id) {
+            (Some(dcc_type), Some(instance_id)) => client
+                .direct_call(DirectCallRequest {
+                    dcc_type,
+                    instance_id,
+                    backend_tool: tool_slug,
+                    arguments,
+                    meta,
+                })
+                .await
+                .map_err(anyhow::Error::from),
+            (None, None) => client
+                .call(CallRequest {
+                    tool_slug,
+                    arguments,
+                    meta,
+                })
+                .await
+                .map_err(anyhow::Error::from),
+            _ => Err(anyhow::anyhow!(
+                "call requires both --dcc-type and --instance-id for direct backend-tool calls"
+            )),
         };
-        Ok(attach_call_route(value, direct_local))
+        if buddy_connected {
+            let ok = result
+                .as_ref()
+                .is_ok_and(local_control::call_result_succeeded);
+            let err_detail = result.as_ref().err().map(ToString::to_string);
+            buddy::emit_call_end(
+                buddy_client,
+                buddy_meta.as_ref(),
+                buddy_dcc.as_deref(),
+                buddy_slug.as_deref().unwrap_or_default(),
+                ok,
+                err_detail.as_deref(),
+            );
+        }
+        result
+    }
+
+    fn resolve_gateway_call_target(
+        &self,
+        tool_slug: String,
+        dcc_type: Option<String>,
+        instance_id: Option<String>,
+    ) -> anyhow::Result<(String, Option<String>, Option<String>)> {
+        let (gateway_tool, resolved_dcc, resolved_instance) =
+            resolve_explicit_gateway_target(tool_slug, dcc_type, instance_id);
+        if resolved_dcc.is_some() == resolved_instance.is_some() {
+            return Ok((gateway_tool, resolved_dcc, resolved_instance));
+        }
+        let Ok(registry_dir) = self.registry_dir() else {
+            return Ok((gateway_tool, resolved_dcc, resolved_instance));
+        };
+        match crate::application::local_instance::select_one_routable_entry(
+            &registry_dir,
+            resolved_dcc.as_deref(),
+            resolved_instance.as_deref(),
+        ) {
+            Ok(entry) => Ok((
+                gateway_tool,
+                Some(entry.dcc_type),
+                Some(entry.instance_id.to_string()),
+            )),
+            Err(err) => {
+                if err
+                    .downcast_ref::<LocalInstanceSelectionError>()
+                    .is_some_and(|sel| matches!(sel, LocalInstanceSelectionError::Ambiguous(_)))
+                    || err
+                        .downcast_ref::<InstanceSelectionError>()
+                        .is_some_and(|sel| matches!(sel, InstanceSelectionError::Ambiguous { .. }))
+                {
+                    Err(err)
+                } else {
+                    Ok((gateway_tool, resolved_dcc, resolved_instance))
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -371,6 +480,42 @@ impl DccControlPlane {
         meta: Option<Value>,
         request_timeout: Duration,
         wait_timeout: Duration,
+        on_progress: F,
+    ) -> anyhow::Result<Value>
+    where
+        F: FnMut(&JobWaitProgress),
+    {
+        let mut used_direct_local = false;
+        let mut result = self
+            .call_and_wait_with_progress_inner(
+                tool_slug,
+                dcc_type,
+                instance_id,
+                arguments,
+                meta,
+                request_timeout,
+                wait_timeout,
+                &mut used_direct_local,
+                on_progress,
+            )
+            .await?;
+        if used_direct_local {
+            result = attach_call_route(result, true);
+        }
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_and_wait_with_progress_inner<F>(
+        &self,
+        tool_slug: String,
+        dcc_type: Option<String>,
+        instance_id: Option<String>,
+        arguments: Value,
+        meta: Option<Value>,
+        request_timeout: Duration,
+        wait_timeout: Duration,
+        used_direct_local: &mut bool,
         mut on_progress: F,
     ) -> anyhow::Result<Value>
     where
@@ -388,6 +533,9 @@ impl DccControlPlane {
                 request_timeout,
             )
             .await?;
+        if result_used_direct_local(&result) {
+            *used_direct_local = true;
+        }
         let started = tokio::time::Instant::now();
         let mut control_plane_disruptions = 0_u64;
         let mut last_poll_error: Option<String> = None;
@@ -456,11 +604,14 @@ impl DccControlPlane {
                 };
                 match poll_result {
                     Ok(value) => {
+                        if result_used_direct_local(&value) {
+                            *used_direct_local = true;
+                        }
                         result = value;
                         last_poll_error = None;
                     }
                     Err(error)
-                        if !self.uses_direct_local() && job_poll_error_is_retryable(&error) =>
+                        if self.call_prefers_gateway() && job_poll_error_is_retryable(&error) =>
                     {
                         control_plane_disruptions = control_plane_disruptions.saturating_add(1);
                         let outage_started = last_poll_error.is_none();
@@ -571,10 +722,15 @@ impl DccControlPlane {
                 .await;
             let poll_result = match poll_result {
                 Ok(value) => {
+                    if result_used_direct_local(&value) {
+                        *used_direct_local = true;
+                    }
                     last_poll_error = None;
                     value
                 }
-                Err(error) if !self.uses_direct_local() && job_poll_error_is_retryable(&error) => {
+                Err(error)
+                    if self.call_prefers_gateway() && job_poll_error_is_retryable(&error) =>
+                {
                     control_plane_disruptions = control_plane_disruptions.saturating_add(1);
                     let outage_started = last_poll_error.is_none();
                     last_poll_error = Some(error.to_string());
@@ -762,18 +918,76 @@ fn request_targets_instance(body: &Value) -> bool {
         .is_some_and(|instance_id| !instance_id.trim().is_empty())
 }
 
-fn gateway_reported_instance_offline(error: &ClientError) -> bool {
-    let ClientError::Http(HttpError::Status { status, body }) = error else {
-        return false;
-    };
-    if *status != reqwest::StatusCode::BAD_GATEWAY {
-        return false;
+fn resolve_explicit_gateway_target(
+    tool_slug: String,
+    dcc_type: Option<String>,
+    instance_id: Option<String>,
+) -> (String, Option<String>, Option<String>) {
+    if dcc_type.is_none() && instance_id.is_none() {
+        return (tool_slug, None, None);
     }
-    let Ok(value) = serde_json::from_str::<Value>(body) else {
+    let parsed = local_control::parse_local_tool_slug(&tool_slug);
+    (
+        parsed.backend_tool,
+        dcc_type.or(parsed.dcc_type),
+        instance_id.or(parsed.instance_hint),
+    )
+}
+
+fn result_used_direct_local(value: &Value) -> bool {
+    value.get("control_route").and_then(Value::as_str) == Some("local_mcp_direct")
+        || value.get("gateway_stats_recorded").and_then(Value::as_bool) == Some(false)
+}
+
+fn gateway_error_kind(error: &ClientError) -> Option<(reqwest::StatusCode, String)> {
+    let ClientError::Http(HttpError::Status { status, body }) = error else {
+        return None;
+    };
+    let value = serde_json::from_str::<Value>(body).ok()?;
+    let kind = value
+        .get("kind")
+        .or_else(|| value.pointer("/error/kind"))
+        .and_then(Value::as_str)?
+        .to_string();
+    Some((*status, kind))
+}
+
+fn gateway_reported_instance_offline(error: &ClientError) -> bool {
+    matches!(
+        gateway_error_kind(error),
+        Some((reqwest::StatusCode::BAD_GATEWAY, ref kind)) if kind == "instance-offline"
+    )
+}
+
+fn should_fallback_to_direct_local(error: &anyhow::Error) -> bool {
+    let Some(client_error) = error.downcast_ref::<ClientError>() else {
         return false;
     };
-    value.get("kind").and_then(Value::as_str) == Some("instance-offline")
-        || value.pointer("/error/kind").and_then(Value::as_str) == Some("instance-offline")
+    match client_error {
+        ClientError::Http(HttpError::Request(req_err)) => req_err.is_connect(),
+        ClientError::Http(HttpError::Status { .. }) => {
+            matches!(
+                gateway_error_kind(client_error),
+                Some((reqwest::StatusCode::NOT_FOUND, ref kind))
+                    if matches!(
+                        kind.as_str(),
+                        "unknown-slug" | "instance-not-found" | "instance-offline"
+                    )
+            ) || matches!(
+                gateway_error_kind(client_error),
+                Some((
+                    reqwest::StatusCode::SERVICE_UNAVAILABLE
+                        | reqwest::StatusCode::GONE
+                        | reqwest::StatusCode::BAD_GATEWAY,
+                    ref kind,
+                )) if kind == "instance-offline"
+            )
+        }
+        ClientError::Http(
+            HttpError::MissingRequestId { .. } | HttpError::RequestIdMismatch { .. },
+        )
+        | ClientError::Protocol(_) => false,
+    }
 }
 
 fn attach_call_route(mut value: Value, direct_local: bool) -> Value {
@@ -791,7 +1005,7 @@ fn attach_call_route(mut value: Value, direct_local: bool) -> Value {
             object.insert(
                 "gateway_stats_hint".to_string(),
                 json!(
-                    "Use --require-gateway and _meta.agent_context.session_id for attributable gateway stats."
+                    "Call used direct local MCP (local_mcp_direct) and was not recorded in gateway stats. Omit --no-auto-gateway or pass --require-gateway and _meta.agent_context.session_id for attributable gateway stats."
                 ),
             );
         }
@@ -809,7 +1023,11 @@ fn attach_stats_coverage(mut value: Value, direct_local: bool) -> Value {
                 "configured_route_recorded": !direct_local,
                 "excluded_control_routes": ["local_mcp_direct"],
                 "session_id_meta_path": "_meta.agent_context.session_id",
-                "hint": "Use --require-gateway for every task call when gateway stats are required evidence.",
+                "hint": if direct_local {
+                    "Calls configured for direct local MCP (local_mcp_direct) are excluded from gateway stats. Omit --no-auto-gateway or pass --require-gateway --agent-session-id <id> when gateway stats are required evidence."
+                } else {
+                    "Gateway-routed calls are recorded in stats. Pass --agent-session-id <id> for task attribution, or --require-gateway to fail closed without direct MCP fallback."
+                },
             }),
         );
     }
