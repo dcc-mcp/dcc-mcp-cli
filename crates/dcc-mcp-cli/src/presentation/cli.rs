@@ -175,7 +175,7 @@ impl Args {
             args.no_update_maintenance = true;
             args.no_auto_gateway = true;
         }
-        if matches!(&args.command, Command::Doctor { .. }) {
+        if matches!(&args.command, Command::Doctor { .. } | Command::Setup(_)) {
             // Diagnostics must not mutate the inspected installation or update caches.
             // Keep the existing bounded version and adapter-import probes unchanged.
             args.no_update_maintenance = true;
@@ -344,6 +344,11 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
         }
         return Ok(());
     }
+    if let Command::Setup(setup) = command {
+        // Onboarding never needs a running gateway; dispatch before that machinery.
+        let value = super::setup_cmd::run_setup(setup).await?;
+        return writer.write_data(&result_output::select_fields(value, &select));
+    }
     if let Command::Components {
         action: action @ super::components_cmd::ComponentsAction::InstallVerified(_),
     } = command
@@ -423,6 +428,8 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
     let mut value = match command {
         Command::Cua { .. } => unreachable!("CUA was forwarded before setup"),
         Command::Mcp { action } => mcp::run(action, &base_url).await?,
+        Command::Setup(_) => unreachable!("setup was dispatched before gateway setup"),
+        Command::Events(events) => super::setup_cmd::run_events(&base_url, events).await?,
         Command::Discover { dcc_type, paths } => to_json(
             crate::application::dcc_discovery::discover_dcc_installations(
                 dcc_type.as_deref(),
