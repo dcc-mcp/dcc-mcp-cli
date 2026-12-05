@@ -403,7 +403,8 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
         !no_auto_gateway,
         require_gateway,
         &endpoint,
-    )?;
+    )?
+    .with_transport(transport);
     if !no_auto_gateway {
         ensure_gateway_for_command(
             &base_url,

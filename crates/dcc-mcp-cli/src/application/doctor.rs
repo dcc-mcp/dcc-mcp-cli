@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use serde_json::{Map, Value, json};
 
 use crate::application::adapter_import::{self, AdapterImportRequest, probe_adapters};
+use crate::application::client::TransportMode;
 use crate::application::gateway_profile::{GatewayProfileStore, GatewayTarget};
 use crate::application::{gateway_ctrl, gateway_discovery, gateway_ensure, local_registry};
 use crate::domain::rest::Endpoint;
@@ -24,6 +25,7 @@ pub struct DoctorContext {
     server_bin: Option<PathBuf>,
     auto_gateway_enabled: bool,
     require_gateway: bool,
+    transport: TransportMode,
     default_gateway_host: String,
     default_gateway_port: u16,
 }
@@ -53,9 +55,16 @@ impl DoctorContext {
             server_bin,
             auto_gateway_enabled,
             require_gateway,
+            transport: TransportMode::Auto,
             default_gateway_host,
             default_gateway_port,
         })
+    }
+
+    #[must_use]
+    pub fn with_transport(mut self, transport: TransportMode) -> Self {
+        self.transport = transport;
+        self
     }
 
     #[must_use]
@@ -73,6 +82,7 @@ impl DoctorContext {
             server_bin: self.server_bin.clone(),
             auto_gateway_enabled: self.auto_gateway_enabled,
             require_gateway: self.require_gateway,
+            transport: self.transport,
             gateway_host: gateway_host.unwrap_or_else(|| self.default_gateway_host.clone()),
             gateway_port: gateway_port.unwrap_or(self.default_gateway_port),
             adapter_python: BTreeMap::new(),
@@ -107,6 +117,7 @@ pub struct DoctorRequest {
     pub server_bin: Option<PathBuf>,
     pub auto_gateway_enabled: bool,
     pub require_gateway: bool,
+    pub transport: TransportMode,
     pub gateway_host: String,
     pub gateway_port: u16,
     /// Explicit `<dcc_type>=<python>` interpreter overrides for adapter probes.
@@ -119,9 +130,11 @@ pub struct DoctorRequest {
 }
 
 pub async fn run_doctor(request: DoctorRequest) -> anyhow::Result<Value> {
-    let direct_local = request.gateway_target.is_local()
+    let uses_direct_local = request.gateway_target.is_local()
         && !request.require_gateway
-        && !request.auto_gateway_enabled;
+        && request.transport != TransportMode::Rest;
+    let direct_local = uses_direct_local
+        && !(request.auto_gateway_enabled && request.transport != TransportMode::Mcp);
     let registry_dir = request
         .registry_dir
         .clone()
@@ -196,8 +209,12 @@ pub async fn run_doctor(request: DoctorRequest) -> anyhow::Result<Value> {
             "route": if direct_local { "local_mcp_direct" } else { "gateway" },
             "gateway_stats_recorded": !direct_local,
             "stats_hint": if direct_local {
-                "Calls are configured for direct local MCP (--no-auto-gateway) and are excluded from gateway stats. Omit --no-auto-gateway or pass --require-gateway and _meta.agent_context.session_id when gateway stats are required evidence."
-            } else if request.gateway_target.is_local() && !request.require_gateway {
+                if request.transport == TransportMode::Mcp && request.auto_gateway_enabled {
+                    "Calls are configured for direct local MCP (--transport mcp) and are excluded from gateway stats. Omit --transport mcp or pass --require-gateway and _meta.agent_context.session_id when gateway stats are required evidence."
+                } else {
+                    "Calls are configured for direct local MCP (--no-auto-gateway) and are excluded from gateway stats. Omit --no-auto-gateway or pass --require-gateway and _meta.agent_context.session_id when gateway stats are required evidence."
+                }
+            } else if uses_direct_local {
                 "Default local calls route through the gateway and are recorded in stats (with direct MCP fallback if unavailable). Pass --agent-session-id <id> for task attribution, or --require-gateway to fail closed."
             } else {
                 "Gateway-routed calls can be attributed with _meta.agent_context.session_id."
@@ -543,5 +560,52 @@ mod diagnostic_tests {
             "local_registry_unknown"
         );
         assert_eq!(report["local"]["inventory"]["capabilities"]["reported"], 0);
+    }
+
+    #[tokio::test]
+    async fn run_doctor_reports_transport_accurate_control_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let profiles = dir.path().join("profiles.json");
+        let empty_instances = json!({"instances": []});
+
+        let mut mcp_request = DoctorContext::new(
+            profiles.clone(),
+            GatewayProfileStore::load(&profiles).unwrap(),
+            GatewayTarget::Local,
+            None,
+            true,
+            false,
+            &Endpoint::new("http://127.0.0.1:9765"),
+        )
+        .unwrap()
+        .with_transport(TransportMode::Mcp)
+        .request(Some(dir.path().to_path_buf()), None, None);
+        mcp_request.gateway_instances = Some(empty_instances.clone());
+        let mcp_report = run_doctor(mcp_request).await.unwrap();
+        assert_eq!(mcp_report["control"]["route"], "local_mcp_direct");
+        assert_eq!(mcp_report["control"]["gateway_stats_recorded"], false);
+        assert!(
+            mcp_report["control"]["stats_hint"]
+                .as_str()
+                .unwrap()
+                .contains("--transport mcp")
+        );
+
+        let mut rest_request = DoctorContext::new(
+            profiles.clone(),
+            GatewayProfileStore::load(&profiles).unwrap(),
+            GatewayTarget::Local,
+            None,
+            false,
+            false,
+            &Endpoint::new("http://127.0.0.1:9765"),
+        )
+        .unwrap()
+        .with_transport(TransportMode::Rest)
+        .request(Some(dir.path().to_path_buf()), None, None);
+        rest_request.gateway_instances = Some(empty_instances);
+        let rest_report = run_doctor(rest_request).await.unwrap();
+        assert_eq!(rest_report["control"]["route"], "gateway");
+        assert_eq!(rest_report["control"]["gateway_stats_recorded"], true);
     }
 }

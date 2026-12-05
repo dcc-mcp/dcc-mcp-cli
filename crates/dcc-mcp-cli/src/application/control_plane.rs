@@ -18,6 +18,7 @@ use crate::application::gateway_profile::GatewayTarget;
 use crate::application::instance_selection::{
     InstanceSelectionError, instance_field, select_instances,
 };
+use crate::application::local_instance::LocalInstanceSelectionError;
 use crate::application::{buddy, local_control, local_registry};
 use crate::domain::rest::{
     CallRequest, DescribeRequest, DirectCallRequest, Endpoint, FeedbackQueryRequest,
@@ -262,11 +263,13 @@ impl DccControlPlane {
     ) -> anyhow::Result<Value> {
         let buddy_client = self.buddy.as_client();
         if !self.uses_direct_local() {
+            let (gateway_tool, gateway_dcc, gateway_instance) =
+                resolve_explicit_gateway_target(tool_slug, dcc_type, instance_id);
             let value = self
                 .call_via_gateway(
-                    tool_slug,
-                    dcc_type,
-                    instance_id,
+                    gateway_tool,
+                    gateway_dcc,
+                    gateway_instance,
                     arguments,
                     meta,
                     timeout,
@@ -277,11 +280,14 @@ impl DccControlPlane {
         }
 
         if self.auto_gateway_enabled && self.transport != TransportMode::Mcp {
-            let (gateway_dcc, gateway_instance) =
-                self.resolve_gateway_call_target(dcc_type.clone(), instance_id.clone())?;
+            let (gateway_tool, gateway_dcc, gateway_instance) = self.resolve_gateway_call_target(
+                tool_slug.clone(),
+                dcc_type.clone(),
+                instance_id.clone(),
+            )?;
             match self
                 .call_via_gateway(
-                    tool_slug.clone(),
+                    gateway_tool,
                     gateway_dcc,
                     gateway_instance,
                     arguments.clone(),
@@ -293,16 +299,6 @@ impl DccControlPlane {
             {
                 Ok(value) => return Ok(attach_call_route(value, false)),
                 Err(error) if should_fallback_to_direct_local(&error) => {
-                    let is_connect =
-                        error
-                            .downcast_ref::<ClientError>()
-                            .is_some_and(|client_error| {
-                                matches!(
-                                    client_error,
-                                    ClientError::Http(HttpError::Request(req_err))
-                                        if req_err.is_connect()
-                                )
-                            });
                     match local_control::call_local_with_buddy(
                         self.registry_dir()?,
                         tool_slug,
@@ -317,7 +313,7 @@ impl DccControlPlane {
                     {
                         Ok(value) => return Ok(attach_call_route(value, true)),
                         Err(local_error) => {
-                            return Err(if is_connect { local_error } else { error });
+                            return Err(error.context(format!("{local_error:#}")));
                         }
                     }
                 }
@@ -412,29 +408,39 @@ impl DccControlPlane {
 
     fn resolve_gateway_call_target(
         &self,
+        tool_slug: String,
         dcc_type: Option<String>,
         instance_id: Option<String>,
-    ) -> anyhow::Result<(Option<String>, Option<String>)> {
-        if dcc_type.is_some() == instance_id.is_some() {
-            return Ok((dcc_type, instance_id));
+    ) -> anyhow::Result<(String, Option<String>, Option<String>)> {
+        let (gateway_tool, resolved_dcc, resolved_instance) =
+            resolve_explicit_gateway_target(tool_slug, dcc_type, instance_id);
+        if resolved_dcc.is_some() == resolved_instance.is_some() {
+            return Ok((gateway_tool, resolved_dcc, resolved_instance));
         }
         let Ok(registry_dir) = self.registry_dir() else {
-            return Ok((dcc_type, instance_id));
+            return Ok((gateway_tool, resolved_dcc, resolved_instance));
         };
         match crate::application::local_instance::select_one_routable_entry(
             &registry_dir,
-            dcc_type.as_deref(),
-            instance_id.as_deref(),
+            resolved_dcc.as_deref(),
+            resolved_instance.as_deref(),
         ) {
-            Ok(entry) => Ok((Some(entry.dcc_type), Some(entry.instance_id.to_string()))),
+            Ok(entry) => Ok((
+                gateway_tool,
+                Some(entry.dcc_type),
+                Some(entry.instance_id.to_string()),
+            )),
             Err(err) => {
                 if err
-                    .downcast_ref::<InstanceSelectionError>()
-                    .is_some_and(|sel| matches!(sel, InstanceSelectionError::Ambiguous { .. }))
+                    .downcast_ref::<LocalInstanceSelectionError>()
+                    .is_some_and(|sel| matches!(sel, LocalInstanceSelectionError::Ambiguous(_)))
+                    || err
+                        .downcast_ref::<InstanceSelectionError>()
+                        .is_some_and(|sel| matches!(sel, InstanceSelectionError::Ambiguous { .. }))
                 {
                     Err(err)
                 } else {
-                    Ok((dcc_type, instance_id))
+                    Ok((gateway_tool, resolved_dcc, resolved_instance))
                 }
             }
         }
@@ -474,6 +480,42 @@ impl DccControlPlane {
         meta: Option<Value>,
         request_timeout: Duration,
         wait_timeout: Duration,
+        on_progress: F,
+    ) -> anyhow::Result<Value>
+    where
+        F: FnMut(&JobWaitProgress),
+    {
+        let mut used_direct_local = false;
+        let mut result = self
+            .call_and_wait_with_progress_inner(
+                tool_slug,
+                dcc_type,
+                instance_id,
+                arguments,
+                meta,
+                request_timeout,
+                wait_timeout,
+                &mut used_direct_local,
+                on_progress,
+            )
+            .await?;
+        if used_direct_local {
+            result = attach_call_route(result, true);
+        }
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_and_wait_with_progress_inner<F>(
+        &self,
+        tool_slug: String,
+        dcc_type: Option<String>,
+        instance_id: Option<String>,
+        arguments: Value,
+        meta: Option<Value>,
+        request_timeout: Duration,
+        wait_timeout: Duration,
+        used_direct_local: &mut bool,
         mut on_progress: F,
     ) -> anyhow::Result<Value>
     where
@@ -491,6 +533,9 @@ impl DccControlPlane {
                 request_timeout,
             )
             .await?;
+        if result_used_direct_local(&result) {
+            *used_direct_local = true;
+        }
         let started = tokio::time::Instant::now();
         let mut control_plane_disruptions = 0_u64;
         let mut last_poll_error: Option<String> = None;
@@ -559,6 +604,9 @@ impl DccControlPlane {
                 };
                 match poll_result {
                     Ok(value) => {
+                        if result_used_direct_local(&value) {
+                            *used_direct_local = true;
+                        }
                         result = value;
                         last_poll_error = None;
                     }
@@ -674,6 +722,9 @@ impl DccControlPlane {
                 .await;
             let poll_result = match poll_result {
                 Ok(value) => {
+                    if result_used_direct_local(&value) {
+                        *used_direct_local = true;
+                    }
                     last_poll_error = None;
                     value
                 }
@@ -867,6 +918,27 @@ fn request_targets_instance(body: &Value) -> bool {
         .is_some_and(|instance_id| !instance_id.trim().is_empty())
 }
 
+fn resolve_explicit_gateway_target(
+    tool_slug: String,
+    dcc_type: Option<String>,
+    instance_id: Option<String>,
+) -> (String, Option<String>, Option<String>) {
+    if dcc_type.is_none() && instance_id.is_none() {
+        return (tool_slug, None, None);
+    }
+    let parsed = local_control::parse_local_tool_slug(&tool_slug);
+    (
+        parsed.backend_tool,
+        dcc_type.or(parsed.dcc_type),
+        instance_id.or(parsed.instance_hint),
+    )
+}
+
+fn result_used_direct_local(value: &Value) -> bool {
+    value.get("control_route").and_then(Value::as_str) == Some("local_mcp_direct")
+        || value.get("gateway_stats_recorded").and_then(Value::as_bool) == Some(false)
+}
+
 fn gateway_error_kind(error: &ClientError) -> Option<(reqwest::StatusCode, String)> {
     let ClientError::Http(HttpError::Status { status, body }) = error else {
         return None;
@@ -894,15 +966,22 @@ fn should_fallback_to_direct_local(error: &anyhow::Error) -> bool {
     match client_error {
         ClientError::Http(HttpError::Request(req_err)) => req_err.is_connect(),
         ClientError::Http(HttpError::Status { .. }) => {
-            gateway_reported_instance_offline(client_error)
-                || matches!(
-                    gateway_error_kind(client_error),
-                    Some((reqwest::StatusCode::NOT_FOUND, ref kind))
-                        if matches!(
-                            kind.as_str(),
-                            "unknown-slug" | "instance-not-found" | "instance-offline"
-                        )
-                )
+            matches!(
+                gateway_error_kind(client_error),
+                Some((reqwest::StatusCode::NOT_FOUND, ref kind))
+                    if matches!(
+                        kind.as_str(),
+                        "unknown-slug" | "instance-not-found" | "instance-offline"
+                    )
+            ) || matches!(
+                gateway_error_kind(client_error),
+                Some((
+                    reqwest::StatusCode::SERVICE_UNAVAILABLE
+                        | reqwest::StatusCode::GONE
+                        | reqwest::StatusCode::BAD_GATEWAY,
+                    ref kind,
+                )) if kind == "instance-offline"
+            )
         }
         ClientError::Http(
             HttpError::MissingRequestId { .. } | HttpError::RequestIdMismatch { .. },

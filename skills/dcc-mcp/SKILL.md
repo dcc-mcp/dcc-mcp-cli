@@ -57,8 +57,9 @@ describe, load, and call tools. In an **agent or headless CLI host** without an
 MCP connector, control DCC-MCP through **`dccmcp`**. In the built-in `local`
 profile, it uses the local FileRegistry/MCP endpoints for inventory and routes
 `call`, `call --batch`, and `load-skill` through the auto-started local gateway
-by default (with bounded direct MCP fallback), and gateway REST (`/v1/search`,
-`/v1/describe`, `/v1/call`) for named remote profiles.
+by default (`call` and `load-skill` keep bounded direct MCP fallback; `call --batch`
+requires the gateway), and gateway REST (`/v1/search`, `/v1/describe`, `/v1/call`)
+for named remote profiles.
 
 The CLI returns JSON by default. The bundled Python fallback is gateway-REST
 only and sends `Accept: application/json` because the gateway REST API itself
@@ -291,11 +292,12 @@ agents without maintaining per-host MCP server lists.
 
 `dccmcp` has a built-in `local` profile. In local mode, agent-control
 commands first ensure the machine-wide loopback gateway is healthy, then
-`list` reads the core default FileRegistry directly, `call`, `call --batch`, and
-`load-skill` route through the local gateway by default (with bounded direct
-MCP fallback when the gateway cannot reach/resolve a local row), and `search`,
-`describe`, `wait-ready`, and guarded `stop-instance` talk to the selected
-local DCC instance's advertised MCP/readyz/safe-stop endpoints. If a `call`
+`list` reads the core default FileRegistry directly, `call` and `load-skill`
+route through the local gateway by default (with bounded direct MCP fallback
+when the gateway cannot reach/resolve a local row), `call --batch` always
+requires the local gateway (no direct MCP fallback), and `search`, `describe`,
+`wait-ready`, and guarded `stop-instance` talk to the selected local DCC
+instance's advertised MCP/readyz/safe-stop endpoints. If a `call`
 runs directly via `local_mcp_direct` (for example with `--no-auto-gateway` or
 a fallback), the CLI emits a stderr warning and reports
 `gateway_stats_recorded=false`. Add `--require-gateway` to fail closed without

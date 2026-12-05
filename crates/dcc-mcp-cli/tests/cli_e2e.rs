@@ -1636,4 +1636,26 @@ fn direct_local_call_warns_on_stderr_when_gateway_stats_are_bypassed() {
         stderr.contains("local_mcp_direct") && stderr.contains("gateway stats"),
         "expected stderr warning about bypassed gateway stats, got: {stderr}"
     );
+
+    let wait_output = cli_command()
+        .args(["--no-auto-gateway", "call", &slug, "--wait", "--json", "{}"])
+        .env("DCC_MCP_REGISTRY_DIR", &registry_s)
+        .env("DCC_MCP_GATEWAY_PROFILES_FILE", &profiles_s)
+        .env("DCC_MCP_GATEWAY_PROFILE", "local")
+        .env_remove("DCC_MCP_BASE_URL")
+        .output()
+        .unwrap();
+    let wait_stdout = String::from_utf8_lossy(&wait_output.stdout);
+    let wait_stderr = String::from_utf8_lossy(&wait_output.stderr);
+    assert!(
+        wait_output.status.success(),
+        "stdout: {wait_stdout}\nstderr: {wait_stderr}"
+    );
+    let wait_payload: Value = serde_json::from_str(&wait_stdout).unwrap();
+    assert_eq!(wait_payload["control_route"], "local_mcp_direct");
+    assert_eq!(wait_payload["gateway_stats_recorded"], false);
+    assert!(
+        wait_stderr.contains("local_mcp_direct") && wait_stderr.contains("gateway stats"),
+        "expected stderr warning on --wait direct local call, got: {wait_stderr}"
+    );
 }

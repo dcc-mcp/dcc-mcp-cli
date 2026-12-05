@@ -13,6 +13,13 @@ use dcc_mcp_transport::discovery::types::{
     GATEWAY_SENTINEL_DCC_TYPE, ServiceEntry, ServiceStatus, instance_status_from_entry,
 };
 use serde_json::{Value, json};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub(crate) enum LocalInstanceSelectionError {
+    #[error("{0}")]
+    Ambiguous(String),
+}
 
 const DISPATCH_STATUS_METADATA_KEY: &str = "dispatch_status";
 const DISCOVERY_MCP_URL_METADATA_KEY: &str = "discovery_mcp_url";
@@ -102,13 +109,14 @@ pub(crate) fn select_one_entry(
     match matches.as_slice() {
         [] => anyhow::bail!("no live local DCC instance matched the request"),
         [entry] => Ok(entry.clone()),
-        many => anyhow::bail!(
+        many => Err(LocalInstanceSelectionError::Ambiguous(format!(
             "local instance selection is ambiguous; provide --dcc-type and --instance-id. candidates: {}",
             many.iter()
                 .map(|entry| format!("{}:{}", entry.dcc_type, instance_short(entry)))
                 .collect::<Vec<_>>()
                 .join(", ")
-        ),
+        ))
+        .into()),
     }
 }
 
@@ -136,13 +144,14 @@ pub(crate) fn select_one_routable_entry(
                 .join(", ")
         ),
         [entry] => Ok(entry.clone()),
-        many => anyhow::bail!(
+        many => Err(LocalInstanceSelectionError::Ambiguous(format!(
             "local instance selection is ambiguous; provide --dcc-type and --instance-id. candidates: {}",
             many.iter()
                 .map(|entry| format!("{}:{}", entry.dcc_type, instance_short(entry)))
                 .collect::<Vec<_>>()
                 .join(", ")
-        ),
+        ))
+        .into()),
     }
 }
 
