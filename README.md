@@ -9,6 +9,13 @@ gateway, transport, marketplace, and skill APIs remain in
 [`dcc-mcp-core`](https://github.com/dcc-mcp/dcc-mcp-core) and are consumed as
 versioned Git dependencies.
 
+> **Installing Core does not install `dccmcp`:** `pip install dcc-mcp-core`
+> installs only the Core library (`dcc-mcp-core`) and `dcc-mcp-server`. To get
+> the `dccmcp` command, install **`dcc-mcp-cli`** separately (from PyPI, the
+> standalone installer, Homebrew, or WinGet). There is no `dccmcp` package on
+> PyPI, and `dcc-mcp-cli` follows its own version line (`0.23.x` pairs with
+> `dcc-mcp-core` `0.22.x`). See [Install](#install) below.
+
 ## Breaking change in 0.21.0
 
 Version 0.21.0 moved the command-line control plane into this dedicated
@@ -73,6 +80,34 @@ first-party adapter.
 
 ## Install
 
+Installing `dcc-mcp-core` (for example `pip install dcc-mcp-core==0.22.2`)
+installs only `dcc-mcp-core` and `dcc-mcp-server`. Install the CLI separately
+using any of the channels below. Every channel provides the primary `dccmcp`
+command; PyPI (`dcc-mcp-cli`) and the standalone installers also install the
+`dcc-mcp-cli` compatibility alias (Homebrew and WinGet provide `dccmcp` only).
+
+### Python / PyPI (`dcc-mcp-cli`)
+
+There is no `dccmcp` package on PyPI; the PyPI distribution name is
+`dcc-mcp-cli`:
+
+```bash
+# Install into your active Python environment or virtualenv
+pip install dcc-mcp-cli
+
+# Or install into an isolated tool environment / run directly with uv
+uv tool install dcc-mcp-cli
+uvx dcc-mcp-cli --version
+```
+
+Verify the installation with:
+
+```bash
+dccmcp --version
+```
+
+### Standalone installers (Linux, macOS, Windows)
+
 Linux and macOS
 
 ```bash
@@ -93,10 +128,26 @@ The installer places `dccmcp` on `PATH` and creates the `dcc-mcp-cli`
 compatibility alias beside it. Set `DCC_MCP_VERSION` or pass `--version` to
 install a specific release.
 
+### Package managers
+
 Windows users can install the published package with
 `winget install --id DccMcp.DccMcpCli --exact` when WinGet has accepted the
 package. macOS users can install the maintained formula with
-`brew tap dcc-mcp/tap && brew install dccmcp`.
+`brew tap dcc-mcp/tap && brew install dccmcp`. Both provide the `dccmcp`
+command.
+
+### Version pairing with `dcc-mcp-core`
+
+`dcc-mcp-cli` and `dcc-mcp-core` follow independent version lines, so there is
+no `dcc-mcp-cli==0.22.2` release. Pair your `dcc-mcp-core` installation with
+the corresponding `dcc-mcp-cli` release line:
+
+| `dcc-mcp-cli` | Pinned `dcc-mcp-core` | Notes |
+|---|---|---|
+| `0.23.2` – `0.23.3` | `0.22.2` | Current release line compatible with `dcc-mcp-core==0.22.2` |
+| `0.23.0` – `0.23.1` | `0.22.1` | Migrated Core CLI surface into standalone CLI |
+| `0.21.3` | `0.21.0` | Bundled adapter catalog aligned with Core `0.22.0` |
+| `0.21.0` – `0.21.2` | `0.21.0` | Initial standalone CLI split |
 
 ## Update
 
