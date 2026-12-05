@@ -840,6 +840,34 @@ pub(crate) fn spawn_local_mcp_fixture() -> LocalMcpFixture {
                                         }],
                                         "skill_candidates": []
                                     })
+                                } else if query == "echo" {
+                                    // Untyped loaded skill tool (`dcc == ""`) is dropped if
+                                    // the caller sends a `dcc` filter to `search_tools`.
+                                    let dcc_filter = arguments
+                                        .get("dcc")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default();
+                                    let tools = if dcc_filter.is_empty() {
+                                        vec![json!({
+                                            "kind": "tool",
+                                            "name": "test_echo__echo",
+                                            "description": "Echo input payload",
+                                            "category": "test",
+                                            "group": "",
+                                            "enabled": true,
+                                            "has_schema": false,
+                                            "dcc": "",
+                                            "skill_name": "test-echo"
+                                        })]
+                                    } else {
+                                        vec![]
+                                    };
+                                    json!({
+                                        "total": tools.len(),
+                                        "query": query,
+                                        "tools": tools,
+                                        "skill_candidates": []
+                                    })
                                 } else if query == "skill-only" {
                                     json!({
                                         "total": 1,

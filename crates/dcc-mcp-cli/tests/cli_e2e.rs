@@ -670,6 +670,42 @@ fn local_search_without_query_lists_tools_for_dcc_filter() {
 }
 
 #[test]
+fn local_search_finds_loaded_untyped_skill_tools() {
+    let fixture = spawn_local_mcp_fixture();
+    let registry = TempDir::new().unwrap();
+    let file_registry = FileRegistry::new(registry.path()).unwrap();
+    let mut entry = ServiceEntry::new("maya", "127.0.0.1", 0);
+    entry
+        .metadata
+        .insert("mcp_url".to_string(), fixture.mcp_url());
+    file_registry.register(entry).unwrap();
+
+    let registry_s = registry.path().to_string_lossy().to_string();
+    let profiles_s = registry
+        .path()
+        .join("gateway-profiles.json")
+        .to_string_lossy()
+        .to_string();
+    let envs = [
+        ("DCC_MCP_REGISTRY_DIR", registry_s.as_str()),
+        ("DCC_MCP_GATEWAY_PROFILES_FILE", profiles_s.as_str()),
+        ("DCC_MCP_GATEWAY_PROFILE", "local"),
+        ("DCC_MCP_BASE_URL", ""),
+        ("DCC_MCP_CLI_NO_AUTO_GATEWAY", "true"),
+    ];
+
+    let search = run_json_with_env(&["search", "--query", "echo"], &envs);
+    assert_eq!(search["source"], "local_mcp");
+    assert_eq!(search["total"], 1);
+    assert_eq!(search["hits"][0]["backend_tool"], "test_echo__echo");
+
+    let filtered = run_json_with_env(&["search", "--query", "echo", "--dcc-type", "maya"], &envs);
+    assert_eq!(filtered["source"], "local_mcp");
+    assert_eq!(filtered["total"], 1);
+    assert_eq!(filtered["hits"][0]["backend_tool"], "test_echo__echo");
+}
+
+#[test]
 fn local_describe_uses_rest_for_loaded_tool_missing_from_tools_list() {
     let fixture = spawn_local_mcp_fixture();
     let registry = TempDir::new().unwrap();
