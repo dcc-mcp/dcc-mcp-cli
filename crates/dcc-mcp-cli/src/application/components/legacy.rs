@@ -31,6 +31,7 @@ where
     F: FnOnce(String) -> Fut,
     Fut: Future<Output = anyhow::Result<Vec<u8>>>,
 {
+    let spec = ComponentSpec::dcc_cua();
     let receipt = root.join(".dcc-cua-install-receipt.json");
     match std::fs::symlink_metadata(&receipt) {
         // A receipt, including a malformed one or link, must be handled by the
@@ -39,8 +40,8 @@ where
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
         Err(error) => return Err(error.into()),
     }
-    let name = component_file_name();
-    if !is_real_package_path(root, name, false)? {
+    let name = spec.component_file_name();
+    if !is_real_package_path(spec, root, name, false)? {
         return Ok(None);
     }
     let path = root.join(name);
@@ -61,7 +62,7 @@ where
     let version = read_version_hint(&path).context(
         "cannot identify the legacy dcc-cua release safely; preserve or relocate the conflicting executable before retrying",
     )?;
-    let url = manifest_url(target, Some(&version))?;
+    let url = manifest_url(spec, target, Some(&version))?;
     let bytes = load_manifest(url).await.context(
         "cannot obtain the official legacy dcc-cua manifest; existing files were preserved",
     )?;
@@ -70,14 +71,14 @@ where
     }
     let manifest: InstallManifest = serde_json::from_slice(&bytes)
         .context("official legacy dcc-cua manifest is invalid JSON")?;
-    validate_install_manifest(&manifest, target, Some(&version))?;
+    validate_install_manifest(spec, &manifest, target, Some(&version))?;
     let foreground = manifest
         .install
         .files
         .iter()
         .find(|file| file.path == name)
         .context("official legacy manifest does not declare the foreground executable")?;
-    if !is_real_package_path(root, name, false)?
+    if !is_real_package_path(spec, root, name, false)?
         || dcc_mcp_updater::sha256_file(&path)? != foreground.sha256
     {
         bail!(

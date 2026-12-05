@@ -17,12 +17,105 @@ use tempfile::TempDir;
 mod legacy;
 pub mod verified_local;
 
-const OFFICIAL_RELEASES: &str = "https://github.com/dcc-mcp/dcc-cua/releases";
-const COMPONENT_NAME: &str = "dcc-cua";
 const MANIFEST_SCHEMA_VERSION: u64 = 1;
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_ARCHIVE_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComponentKind {
+    DccCua,
+    DccBuddy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComponentSpec {
+    pub kind: ComponentKind,
+    pub name: &'static str,
+    pub official_releases: &'static str,
+    pub archive_prefix: &'static str,
+    pub manifest_prefix: &'static str,
+    pub binary_stem: &'static str,
+    pub unix_executables: &'static [&'static str],
+    pub supports_legacy_migration: bool,
+}
+
+impl ComponentSpec {
+    pub fn from_name(name: &str) -> anyhow::Result<Self> {
+        match name {
+            "dcc-cua" => Ok(Self::dcc_cua()),
+            "dcc-buddy" => Ok(Self::dcc_buddy()),
+            _ => bail!("unsupported companion component: {name}"),
+        }
+    }
+
+    #[must_use]
+    pub const fn dcc_cua() -> Self {
+        Self {
+            kind: ComponentKind::DccCua,
+            name: "dcc-cua",
+            official_releases: "https://github.com/dcc-mcp/dcc-cua/releases",
+            archive_prefix: "dcc-cua",
+            manifest_prefix: "dcc-cua",
+            binary_stem: "dcc-cua",
+            unix_executables: &["dcc-cua", "dcc-cua-background"],
+            supports_legacy_migration: true,
+        }
+    }
+
+    #[must_use]
+    pub const fn dcc_buddy() -> Self {
+        Self {
+            kind: ComponentKind::DccBuddy,
+            name: "dcc-buddy",
+            official_releases: "https://github.com/dcc-mcp/dcc-buddy/releases",
+            archive_prefix: "dcc-buddy",
+            manifest_prefix: "dcc-buddy",
+            binary_stem: "dcc-buddy-daemon",
+            unix_executables: &["dcc-buddy-daemon", "dcc-buddy"],
+            supports_legacy_migration: false,
+        }
+    }
+
+    #[must_use]
+    pub fn component_file_name(self) -> &'static str {
+        if cfg!(windows) {
+            match self.kind {
+                ComponentKind::DccCua => "dcc-cua.exe",
+                ComponentKind::DccBuddy => "dcc-buddy-daemon.exe",
+            }
+        } else {
+            self.binary_stem
+        }
+    }
+
+    #[must_use]
+    pub fn executable_for_target(self, target: &str) -> &'static str {
+        if target.ends_with("windows-msvc") {
+            match self.kind {
+                ComponentKind::DccCua => "dcc-cua.exe",
+                ComponentKind::DccBuddy => "dcc-buddy-daemon.exe",
+            }
+        } else {
+            self.binary_stem
+        }
+    }
+
+    #[must_use]
+    pub fn manifest_file_name(self, target: &str) -> String {
+        format!("{}-install-manifest-{target}.json", self.manifest_prefix)
+    }
+
+    #[must_use]
+    pub fn asset_name(self, version: &Version, target: &str, extension: &str) -> String {
+        format!("{}-{version}-{target}.{extension}", self.archive_prefix)
+    }
+
+    #[must_use]
+    pub fn is_unix_executable(self, path: &str) -> bool {
+        self.unix_executables.contains(&path)
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -60,6 +153,7 @@ pub struct InstallFile {
 #[derive(Debug, Clone)]
 pub struct ComponentService {
     client: reqwest::Client,
+    spec: ComponentSpec,
     current_exe: PathBuf,
     target: &'static str,
 }
@@ -70,18 +164,35 @@ impl ComponentService {
     /// The path is resolved through [`crate::application::current_exe`] so a
     /// symlinked launch (WinGet portable `Links`, a Homebrew-style shim)
     /// places components beside the real binary instead of beside the link.
-    pub fn for_current_process() -> anyhow::Result<Self> {
+    pub fn for_current_process(component: &str) -> anyhow::Result<Self> {
+        let spec = ComponentSpec::from_name(component)?;
         Self::new(
+            spec.name,
             crate::application::current_exe::current_exe()?,
-            current_target()?,
+            current_target(spec)?,
         )
     }
 
-    pub fn new(current_exe: PathBuf, target: &'static str) -> anyhow::Result<Self> {
+    pub fn new(
+        component: &str,
+        current_exe: PathBuf,
+        target: &'static str,
+    ) -> anyhow::Result<Self> {
+        let spec = ComponentSpec::from_name(component)?;
+        Self::for_spec(spec, current_exe, target)
+    }
+
+    pub fn for_spec(
+        spec: ComponentSpec,
+        current_exe: PathBuf,
+        target: &'static str,
+    ) -> anyhow::Result<Self> {
+        validate_target(spec, target)?;
         Ok(Self {
             client: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(60))
                 .build()?,
+            spec,
             current_exe,
             target,
         })
@@ -92,16 +203,16 @@ impl ComponentService {
         if !path.is_file() {
             return Ok(json!({
                 "schema_version": 1,
-                "component": COMPONENT_NAME,
+                "component": self.spec.name,
                 "status": "missing",
                 "target": self.target,
                 "path": path,
             }));
         }
-        match validate_candidate(&path, None) {
+        match validate_candidate(self.spec, &path, None) {
             Ok(version) => Ok(json!({
                 "schema_version": 1,
-                "component": COMPONENT_NAME,
+                "component": self.spec.name,
                 "status": "ready",
                 "target": self.target,
                 "version": version,
@@ -109,7 +220,7 @@ impl ComponentService {
             })),
             Err(error) => Ok(json!({
                 "schema_version": 1,
-                "component": COMPONENT_NAME,
+                "component": self.spec.name,
                 "status": "incompatible",
                 "target": self.target,
                 "path": path,
@@ -119,29 +230,30 @@ impl ComponentService {
     }
 
     pub async fn ensure(&self, requested_version: Option<&str>) -> anyhow::Result<Value> {
-        let manifest_url = manifest_url(self.target, requested_version)?;
+        let name = self.spec.name;
+        let manifest_url = manifest_url(self.spec, self.target, requested_version)?;
         let manifest_bytes =
             download_bounded(&self.client, &manifest_url, MAX_MANIFEST_BYTES).await?;
         let manifest: InstallManifest = serde_json::from_slice(&manifest_bytes)
-            .context("official dcc-cua install manifest is invalid JSON")?;
-        validate_install_manifest(&manifest, self.target, requested_version)?;
+            .with_context(|| format!("official {name} install manifest is invalid JSON"))?;
+        validate_install_manifest(self.spec, &manifest, self.target, requested_version)?;
 
         let install_dir = self
             .current_exe
             .parent()
             .context("dcc-mcp-cli executable has no parent directory")?;
-        if verify_extracted_install_plan(install_dir, &manifest.install).is_ok()
-            && package_executables_ready(install_dir, &manifest.install)?
+        if verify_extracted_install_plan(self.spec, install_dir, &manifest.install).is_ok()
+            && package_executables_ready(self.spec, install_dir, &manifest.install)?
             && let Ok(status) = self.status()
             && status["status"] == "ready"
             && status["version"] == manifest.version
-            && reconcile_existing_package(install_dir, &manifest.install, || {
+            && reconcile_existing_package(self.spec, install_dir, &manifest.install, || {
                 self.install_package(install_dir, &manifest, None)
             })?
         {
             return Ok(json!({
                 "schema_version": 1,
-                "component": COMPONENT_NAME,
+                "component": name,
                 "status": "existing",
                 "target": self.target,
                 "version": manifest.version,
@@ -149,36 +261,40 @@ impl ComponentService {
             }));
         }
 
-        let legacy_digest =
+        let legacy_digest = if self.spec.supports_legacy_migration {
             legacy::verified_foreground_digest(&self.client, install_dir, self.target, &manifest)
-                .await?;
+                .await?
+        } else {
+            None
+        };
 
         let archive =
             download_bounded(&self.client, &manifest.asset.url, MAX_ARCHIVE_BYTES).await?;
-        let transaction = TempDir::new().context("cannot create dcc-cua install transaction")?;
+        let transaction =
+            TempDir::new().with_context(|| format!("cannot create {name} install transaction"))?;
         let archive_path = transaction.path().join(&manifest.asset.name);
         std::fs::write(&archive_path, &archive)?;
         let actual_sha = dcc_mcp_updater::sha256_file(&archive_path)?;
         if actual_sha != manifest.asset.sha256 {
             bail!(
-                "dcc-cua archive SHA-256 mismatch: expected {}, got {actual_sha}",
+                "{name} archive SHA-256 mismatch: expected {}, got {actual_sha}",
                 manifest.asset.sha256
             );
         }
 
         let extracted = transaction.path().join("extracted");
         std::fs::create_dir(&extracted)?;
-        extract_archive(&archive_path, &extracted)?;
-        verify_extracted_install_plan(&extracted, &manifest.install)?;
-        prepare_package_executables(&extracted, &manifest.install)?;
-        let candidate = extracted.join(component_file_name());
-        let candidate_version = validate_candidate(&candidate, Some(&manifest.version))?;
+        extract_archive(self.spec, &archive_path, &extracted)?;
+        verify_extracted_install_plan(self.spec, &extracted, &manifest.install)?;
+        prepare_package_executables(self.spec, &extracted, &manifest.install)?;
+        let candidate = extracted.join(self.spec.component_file_name());
+        let candidate_version = validate_candidate(self.spec, &candidate, Some(&manifest.version))?;
         self.install_package(&extracted, &manifest, legacy_digest.as_deref())?;
         let installed = self.component_path()?;
 
         Ok(json!({
             "schema_version": 1,
-            "component": COMPONENT_NAME,
+            "component": name,
             "status": "installed",
             "target": self.target,
             "version": candidate_version,
@@ -193,18 +309,19 @@ impl ComponentService {
         manifest: &InstallManifest,
         legacy_digest: Option<&str>,
     ) -> anyhow::Result<()> {
+        let component_file = self.spec.component_file_name();
         let mut files = package_files(&manifest.install);
         // Publish the foreground entry point after its background runtime and assets.
-        files.sort_by_key(|file| file.path == component_file_name());
+        files.sort_by_key(|file| file.path == component_file);
         dcc_mcp_updater::install_verified_package(
             "dcc-mcp-cli",
             &self.current_exe,
             dcc_mcp_updater::PackageIdentity {
-                name: COMPONENT_NAME,
+                name: self.spec.name,
                 version: &manifest.version,
                 verified_legacy_foreground: legacy_digest.map(|sha256| {
                     dcc_mcp_updater::PackageFile {
-                        path: component_file_name(),
+                        path: component_file,
                         sha256,
                     }
                 }),
@@ -213,9 +330,13 @@ impl ComponentService {
             &manifest.install.directories,
             &files,
             |root| {
-                validate_candidate(&root.join(component_file_name()), Some(&manifest.version))
-                    .map(|_| ())
-                    .map_err(|error| dcc_mcp_updater::UpdateError::Stage(error.to_string()))
+                validate_candidate(
+                    self.spec,
+                    &root.join(component_file),
+                    Some(&manifest.version),
+                )
+                .map(|_| ())
+                .map_err(|error| dcc_mcp_updater::UpdateError::Stage(error.to_string()))
             },
         )?;
         Ok(())
@@ -226,126 +347,141 @@ impl ComponentService {
             .current_exe
             .parent()
             .context("dcc-mcp-cli executable has no parent directory")?
-            .join(component_file_name()))
+            .join(self.spec.component_file_name()))
     }
 }
 
-pub fn manifest_url(target: &str, requested_version: Option<&str>) -> anyhow::Result<String> {
-    validate_target(target)?;
-    let file_name = format!("dcc-cua-install-manifest-{target}.json");
+pub fn manifest_url(
+    spec: ComponentSpec,
+    target: &str,
+    requested_version: Option<&str>,
+) -> anyhow::Result<String> {
+    validate_target(spec, target)?;
+    let file_name = spec.manifest_file_name(target);
+    let releases = spec.official_releases;
     match requested_version {
         Some(raw) => {
-            let version = parse_stable_version(raw)?;
-            Ok(format!(
-                "{OFFICIAL_RELEASES}/download/v{version}/{file_name}"
-            ))
+            let version = parse_stable_version(spec, raw)?;
+            Ok(format!("{releases}/download/v{version}/{file_name}"))
         }
-        None => Ok(format!("{OFFICIAL_RELEASES}/latest/download/{file_name}")),
+        None => Ok(format!("{releases}/latest/download/{file_name}")),
     }
 }
 
 pub fn validate_install_manifest(
+    spec: ComponentSpec,
     manifest: &InstallManifest,
     expected_target: &str,
     requested_version: Option<&str>,
 ) -> anyhow::Result<()> {
-    if manifest.schema_version != MANIFEST_SCHEMA_VERSION || manifest.name != COMPONENT_NAME {
-        bail!("official dcc-cua install manifest has an unsupported identity");
+    let name = spec.name;
+    if manifest.schema_version != MANIFEST_SCHEMA_VERSION || manifest.name != name {
+        bail!("official {name} install manifest has an unsupported identity");
     }
-    validate_target(expected_target)?;
+    validate_target(spec, expected_target)?;
     if manifest.target != expected_target {
-        bail!("official dcc-cua install manifest target does not match this CLI");
+        bail!("official {name} install manifest target does not match this CLI");
     }
-    let version = parse_stable_version(&manifest.version)?;
+    let version = parse_stable_version(spec, &manifest.version)?;
     if version.to_string() != manifest.version {
-        bail!("official dcc-cua install manifest version is not canonical");
+        bail!("official {name} install manifest version is not canonical");
     }
     if let Some(requested) = requested_version
-        && parse_stable_version(requested)? != version
+        && parse_stable_version(spec, requested)? != version
     {
-        bail!("official dcc-cua install manifest version does not match the requested version");
+        bail!("official {name} install manifest version does not match the requested version");
     }
-    let extension = archive_extension(expected_target)?;
-    let expected_name = format!("dcc-cua-{version}-{expected_target}.{extension}");
+    let extension = archive_extension(spec, expected_target)?;
+    let expected_name = spec.asset_name(&version, expected_target, extension);
     if manifest.asset.name != expected_name {
-        bail!("official dcc-cua install manifest asset name is invalid");
+        bail!("official {name} install manifest asset name is invalid");
     }
-    let expected_url = format!("{OFFICIAL_RELEASES}/download/v{version}/{expected_name}");
+    let expected_url = format!(
+        "{}/download/v{version}/{expected_name}",
+        spec.official_releases
+    );
     if manifest.asset.url != expected_url {
-        bail!("official dcc-cua install manifest contains a non-official asset URL");
+        bail!("official {name} install manifest contains a non-official asset URL");
     }
-    validate_sha256(&manifest.asset.sha256, "asset")?;
-    validate_install_plan(&manifest.install)?;
-    let executable = if expected_target.ends_with("windows-msvc") {
-        "dcc-cua.exe"
-    } else {
-        "dcc-cua"
-    };
+    validate_sha256(spec, &manifest.asset.sha256, "asset")?;
+    validate_install_plan(spec, &manifest.install)?;
+    let executable = spec.executable_for_target(expected_target);
     if !manifest
         .install
         .files
         .iter()
         .any(|file| file.path == executable)
     {
-        bail!("official dcc-cua install manifest does not declare its executable");
+        bail!("official {name} install manifest does not declare its executable");
     }
     Ok(())
 }
 
-fn validate_install_plan(plan: &InstallPlan) -> anyhow::Result<()> {
+fn validate_install_plan(spec: ComponentSpec, plan: &InstallPlan) -> anyhow::Result<()> {
+    let name = spec.name;
     dcc_mcp_updater::validate_package_paths(&plan.directories, &package_files(plan))?;
     if plan.files.is_empty() {
-        bail!("official dcc-cua install manifest has an empty install plan");
+        bail!("official {name} install manifest has an empty install plan");
     }
     let mut paths = BTreeSet::new();
     for directory in &plan.directories {
-        validate_install_path(directory)?;
+        validate_install_path(spec, directory)?;
         if !paths.insert(directory.as_str()) {
-            bail!("official dcc-cua install manifest contains a duplicate install path");
+            bail!("official {name} install manifest contains a duplicate install path");
         }
     }
     for file in &plan.files {
-        validate_install_path(&file.path)?;
+        validate_install_path(spec, &file.path)?;
         if !paths.insert(file.path.as_str()) {
-            bail!("official dcc-cua install manifest contains a duplicate install path");
+            bail!("official {name} install manifest contains a duplicate install path");
         }
-        validate_sha256(&file.sha256, "install file")?;
+        validate_sha256(spec, &file.sha256, "install file")?;
     }
     Ok(())
 }
 
-fn validate_install_path(path: &str) -> anyhow::Result<()> {
+fn validate_install_path(spec: ComponentSpec, path: &str) -> anyhow::Result<()> {
+    let name = spec.name;
     if path.contains('\\') || path.split('/').any(|part| part.is_empty()) {
-        bail!("official dcc-cua install manifest contains an unsafe install path");
+        bail!("official {name} install manifest contains an unsafe install path");
     }
-    validate_relative_path(Path::new(path))
-        .context("official dcc-cua install manifest contains an unsafe install path")
+    validate_relative_path(spec, Path::new(path)).with_context(|| {
+        format!("official {name} install manifest contains an unsafe install path")
+    })
 }
 
-fn validate_sha256(value: &str, subject: &str) -> anyhow::Result<()> {
+fn validate_sha256(spec: ComponentSpec, value: &str, subject: &str) -> anyhow::Result<()> {
     if value.len() != 64
         || !value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     {
-        bail!("official dcc-cua install manifest contains an invalid {subject} SHA-256");
+        bail!(
+            "official {} install manifest contains an invalid {subject} SHA-256",
+            spec.name
+        );
     }
     Ok(())
 }
 
-fn verify_extracted_install_plan(root: &Path, plan: &InstallPlan) -> anyhow::Result<()> {
+fn verify_extracted_install_plan(
+    spec: ComponentSpec,
+    root: &Path,
+    plan: &InstallPlan,
+) -> anyhow::Result<()> {
+    let name = spec.name;
     for directory in &plan.directories {
-        if !is_real_package_path(root, directory, true)? {
-            bail!("dcc-cua archive is missing a declared install directory");
+        if !is_real_package_path(spec, root, directory, true)? {
+            bail!("{name} archive is missing a declared install directory");
         }
     }
     for file in &plan.files {
         let path = root.join(&file.path);
-        if !is_real_package_path(root, &file.path, false)? {
-            bail!("dcc-cua archive is missing a declared install file");
+        if !is_real_package_path(spec, root, &file.path, false)? {
+            bail!("{name} archive is missing a declared install file");
         }
         if dcc_mcp_updater::sha256_file(&path)? != file.sha256 {
-            bail!("dcc-cua archive install file SHA-256 mismatch");
+            bail!("{name} archive install file SHA-256 mismatch");
         }
     }
     Ok(())
@@ -361,8 +497,13 @@ fn package_files(plan: &InstallPlan) -> Vec<dcc_mcp_updater::PackageFile<'_>> {
         .collect()
 }
 
-fn is_real_package_path(root: &Path, relative: &str, directory: bool) -> anyhow::Result<bool> {
-    validate_install_path(relative)?;
+fn is_real_package_path(
+    spec: ComponentSpec,
+    root: &Path,
+    relative: &str,
+    directory: bool,
+) -> anyhow::Result<bool> {
+    validate_install_path(spec, relative)?;
     let mut path = root.to_path_buf();
     let mut components = Path::new(relative).components().peekable();
     while let Some(component) = components.next() {
@@ -383,14 +524,18 @@ fn is_real_package_path(root: &Path, relative: &str, directory: bool) -> anyhow:
     Ok(true)
 }
 
-fn prepare_package_executables(root: &Path, plan: &InstallPlan) -> anyhow::Result<()> {
+fn prepare_package_executables(
+    spec: ComponentSpec,
+    root: &Path,
+    plan: &InstallPlan,
+) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        // The install manifest has no mode field. Only the two known runtime
+        // The install manifest has no mode field. Only the known runtime
         // entry points are executable; assets and configuration remain data.
         for file in &plan.files {
-            if matches!(file.path.as_str(), "dcc-cua" | "dcc-cua-background") {
+            if spec.is_unix_executable(&file.path) {
                 std::fs::set_permissions(
                     root.join(&file.path),
                     std::fs::Permissions::from_mode(0o755),
@@ -399,11 +544,12 @@ fn prepare_package_executables(root: &Path, plan: &InstallPlan) -> anyhow::Resul
         }
     }
     #[cfg(not(unix))]
-    let _ = (root, plan);
+    let _ = (spec, root, plan);
     Ok(())
 }
 
 fn reconcile_existing_package(
+    spec: ComponentSpec,
     root: &Path,
     plan: &InstallPlan,
     reconcile: impl FnOnce() -> anyhow::Result<()>,
@@ -415,17 +561,21 @@ fn reconcile_existing_package(
     // current plan must still fail closed rather than report `existing`.
     match reconcile() {
         Ok(()) => Ok(true),
-        Err(_) if verify_extracted_install_plan(root, plan).is_err() => Ok(false),
+        Err(_) if verify_extracted_install_plan(spec, root, plan).is_err() => Ok(false),
         Err(error) => Err(error),
     }
 }
 
-fn package_executables_ready(root: &Path, plan: &InstallPlan) -> anyhow::Result<bool> {
+fn package_executables_ready(
+    spec: ComponentSpec,
+    root: &Path,
+    plan: &InstallPlan,
+) -> anyhow::Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         for file in &plan.files {
-            if matches!(file.path.as_str(), "dcc-cua" | "dcc-cua-background")
+            if spec.is_unix_executable(&file.path)
                 && std::fs::metadata(root.join(&file.path))?
                     .permissions()
                     .mode()
@@ -437,22 +587,28 @@ fn package_executables_ready(root: &Path, plan: &InstallPlan) -> anyhow::Result<
         }
     }
     #[cfg(not(unix))]
-    let _ = (root, plan);
+    let _ = (spec, root, plan);
     Ok(true)
 }
 
-fn parse_stable_version(raw: &str) -> anyhow::Result<Version> {
+fn parse_stable_version(spec: ComponentSpec, raw: &str) -> anyhow::Result<Version> {
+    let name = spec.name;
     let value = raw.strip_prefix('v').unwrap_or(raw);
-    let version =
-        Version::parse(value).context("dcc-cua version is not valid semantic versioning")?;
+    let version = Version::parse(value)
+        .with_context(|| format!("{name} version is not valid semantic versioning"))?;
     if !version.pre.is_empty() {
-        bail!("dcc-cua install manifests must reference a stable release");
+        bail!("{name} install manifests must reference a stable release");
     }
     Ok(version)
 }
 
-fn current_target() -> anyhow::Result<&'static str> {
-    current_target_impl().context("dcc-cua companion installation is unsupported on this target")
+fn current_target(spec: ComponentSpec) -> anyhow::Result<&'static str> {
+    current_target_impl().with_context(|| {
+        format!(
+            "{} companion installation is unsupported on this target",
+            spec.name
+        )
+    })
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -485,7 +641,7 @@ fn current_target_impl() -> Option<&'static str> {
     None
 }
 
-fn validate_target(target: &str) -> anyhow::Result<()> {
+fn validate_target(spec: ComponentSpec, target: &str) -> anyhow::Result<()> {
     if !matches!(
         target,
         "x86_64-pc-windows-msvc"
@@ -493,26 +649,18 @@ fn validate_target(target: &str) -> anyhow::Result<()> {
             | "aarch64-apple-darwin"
             | "x86_64-apple-darwin"
     ) {
-        bail!("unsupported dcc-cua release target: {target}");
+        bail!("unsupported {} release target: {target}", spec.name);
     }
     Ok(())
 }
 
-fn archive_extension(target: &str) -> anyhow::Result<&'static str> {
-    validate_target(target)?;
+fn archive_extension(spec: ComponentSpec, target: &str) -> anyhow::Result<&'static str> {
+    validate_target(spec, target)?;
     Ok(if target.ends_with("windows-msvc") {
         "zip"
     } else {
         "tar.gz"
     })
-}
-
-fn component_file_name() -> &'static str {
-    if cfg!(windows) {
-        "dcc-cua.exe"
-    } else {
-        "dcc-cua"
-    }
 }
 
 async fn download_bounded(
@@ -545,37 +693,38 @@ async fn download_bounded(
     Ok(bytes)
 }
 
-fn extract_archive(archive: &Path, destination: &Path) -> anyhow::Result<()> {
+fn extract_archive(spec: ComponentSpec, archive: &Path, destination: &Path) -> anyhow::Result<()> {
     match archive.extension().and_then(OsStr::to_str) {
-        Some("zip") => extract_zip(archive, destination),
-        Some("gz") => extract_tar_gz(archive, destination),
-        _ => bail!("unsupported dcc-cua archive format"),
+        Some("zip") => extract_zip(spec, archive, destination),
+        Some("gz") => extract_tar_gz(spec, archive, destination),
+        _ => bail!("unsupported {} archive format", spec.name),
     }
 }
 
-fn extract_zip(archive: &Path, destination: &Path) -> anyhow::Result<()> {
+fn extract_zip(spec: ComponentSpec, archive: &Path, destination: &Path) -> anyhow::Result<()> {
+    let name = spec.name;
     let file = std::fs::File::open(archive)?;
     let mut zip = zip::ZipArchive::new(file)?;
     if zip.len() > MAX_ARCHIVE_ENTRIES {
-        bail!("dcc-cua archive contains too many entries");
+        bail!("{name} archive contains too many entries");
     }
     let mut total = 0_u64;
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index)?;
         let relative = entry
             .enclosed_name()
-            .context("dcc-cua archive contains an unsafe path")?
+            .with_context(|| format!("{name} archive contains an unsafe path"))?
             .to_path_buf();
-        validate_relative_path(&relative)?;
+        validate_relative_path(spec, &relative)?;
         if entry
             .unix_mode()
             .is_some_and(|mode| mode & 0o170000 == 0o120000)
         {
-            bail!("dcc-cua archive contains a symbolic link");
+            bail!("{name} archive contains a symbolic link");
         }
         total = total.saturating_add(entry.size());
         if total > MAX_ARCHIVE_BYTES as u64 {
-            bail!("dcc-cua archive expands beyond the allowed size");
+            bail!("{name} archive expands beyond the allowed size");
         }
         let output = destination.join(relative);
         if entry.is_dir() {
@@ -592,7 +741,8 @@ fn extract_zip(archive: &Path, destination: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn extract_tar_gz(archive: &Path, destination: &Path) -> anyhow::Result<()> {
+fn extract_tar_gz(spec: ComponentSpec, archive: &Path, destination: &Path) -> anyhow::Result<()> {
+    let name = spec.name;
     let file = std::fs::File::open(archive)?;
     let mut tar = tar::Archive::new(GzDecoder::new(file));
     let mut count = 0_usize;
@@ -601,20 +751,20 @@ fn extract_tar_gz(archive: &Path, destination: &Path) -> anyhow::Result<()> {
         let mut entry = entry?;
         count += 1;
         if count > MAX_ARCHIVE_ENTRIES {
-            bail!("dcc-cua archive contains too many entries");
+            bail!("{name} archive contains too many entries");
         }
         let entry_type = entry.header().entry_type();
         if entry_type.is_symlink() || entry_type.is_hard_link() {
-            bail!("dcc-cua archive contains a link");
+            bail!("{name} archive contains a link");
         }
         if !(entry_type.is_file() || entry_type.is_dir()) {
-            bail!("dcc-cua archive contains an unsupported entry type");
+            bail!("{name} archive contains an unsupported entry type");
         }
         let relative = entry.path()?.into_owned();
-        validate_relative_path(&relative)?;
+        validate_relative_path(spec, &relative)?;
         total = total.saturating_add(entry.size());
         if total > MAX_ARCHIVE_BYTES as u64 {
-            bail!("dcc-cua archive expands beyond the allowed size");
+            bail!("{name} archive expands beyond the allowed size");
         }
         let output = destination.join(relative);
         if entry_type.is_dir() {
@@ -631,20 +781,25 @@ fn extract_tar_gz(archive: &Path, destination: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn validate_relative_path(path: &Path) -> anyhow::Result<()> {
+fn validate_relative_path(spec: ComponentSpec, path: &Path) -> anyhow::Result<()> {
     if path.as_os_str().is_empty()
         || path
             .components()
             .any(|part| !matches!(part, Component::Normal(_)))
     {
-        bail!("dcc-cua archive contains an unsafe path");
+        bail!("{} archive contains an unsafe path", spec.name);
     }
     Ok(())
 }
 
-fn validate_candidate(path: &Path, expected_version: Option<&str>) -> anyhow::Result<String> {
+fn validate_candidate(
+    spec: ComponentSpec,
+    path: &Path,
+    expected_version: Option<&str>,
+) -> anyhow::Result<String> {
+    let name = spec.name;
     if !path.is_file() {
-        bail!("dcc-cua archive does not contain the expected executable");
+        bail!("{name} archive does not contain the expected executable");
     }
     let stdout = tempfile::NamedTempFile::new()?;
     let stdout_writer = stdout.reopen()?;
@@ -654,7 +809,7 @@ fn validate_candidate(path: &Path, expected_version: Option<&str>) -> anyhow::Re
         .stdout(Stdio::from(stdout_writer))
         .stderr(Stdio::null())
         .spawn()
-        .context("cannot execute the candidate dcc-cua manifest command")?;
+        .with_context(|| format!("cannot execute the candidate {name} manifest command"))?;
     let deadline = Instant::now() + Duration::from_secs(5);
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -663,33 +818,55 @@ fn validate_candidate(path: &Path, expected_version: Option<&str>) -> anyhow::Re
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("candidate dcc-cua manifest command timed out");
+            bail!("candidate {name} manifest command timed out");
         }
         std::thread::sleep(Duration::from_millis(20));
     };
     let output = std::fs::read(stdout.path())?;
     if !status.success() || output.len() > MAX_MANIFEST_BYTES {
-        bail!("candidate dcc-cua manifest command failed");
+        bail!("candidate {name} manifest command failed");
     }
-    let manifest: Value = serde_json::from_slice(&output)
-        .context("candidate dcc-cua returned invalid manifest JSON")?;
-    if manifest["schema_version"] != 1
-        || manifest["name"] != COMPONENT_NAME
-        || manifest.pointer("/host/protocol_version") != Some(&json!(1))
-        || manifest.pointer("/host/ensure_command/0") != Some(&json!("host-ensure"))
-        || manifest.pointer("/core_bridge/command") != Some(&json!(["host-jsonl"]))
-        || manifest.pointer("/runtime/separate_driver_required") != Some(&json!(false))
-    {
-        bail!("candidate dcc-cua runtime contract is incompatible with Core");
+    validate_candidate_manifest_json(spec, &output, expected_version)
+}
+
+pub(crate) fn validate_candidate_manifest_json(
+    spec: ComponentSpec,
+    output: &[u8],
+    expected_version: Option<&str>,
+) -> anyhow::Result<String> {
+    let name = spec.name;
+    if output.len() > MAX_MANIFEST_BYTES {
+        bail!("candidate {name} manifest command failed");
+    }
+    let manifest: Value = serde_json::from_slice(output)
+        .with_context(|| format!("candidate {name} returned invalid manifest JSON"))?;
+    let contract_ok = match spec.kind {
+        ComponentKind::DccCua => {
+            manifest["schema_version"] == 1
+                && manifest["name"] == name
+                && manifest.pointer("/host/protocol_version") == Some(&json!(1))
+                && manifest.pointer("/host/ensure_command/0") == Some(&json!("host-ensure"))
+                && manifest.pointer("/core_bridge/command") == Some(&json!(["host-jsonl"]))
+                && manifest.pointer("/runtime/separate_driver_required") == Some(&json!(false))
+        }
+        ComponentKind::DccBuddy => {
+            manifest["schema_version"] == 1
+                && manifest["name"] == name
+                && manifest["protocol_version"] == 2
+                && manifest.pointer("/daemon/binary") == Some(&json!("dcc-buddy-daemon"))
+        }
+    };
+    if !contract_ok {
+        bail!("candidate {name} runtime contract is incompatible with Core");
     }
     let version = manifest["version"]
         .as_str()
-        .context("candidate dcc-cua manifest is missing its version")?;
-    let parsed = parse_stable_version(version)?;
+        .with_context(|| format!("candidate {name} manifest is missing its version"))?;
+    let parsed = parse_stable_version(spec, version)?;
     if let Some(expected) = expected_version
-        && parsed != parse_stable_version(expected)?
+        && parsed != parse_stable_version(spec, expected)?
     {
-        bail!("candidate dcc-cua version does not match the install manifest");
+        bail!("candidate {name} version does not match the install manifest");
     }
     Ok(parsed.to_string())
 }
@@ -698,32 +875,31 @@ fn validate_candidate(path: &Path, expected_version: Option<&str>) -> anyhow::Re
 mod tests {
     use super::*;
 
-    fn manifest(target: &str) -> InstallManifest {
-        let version = "0.6.0";
-        let extension = archive_extension(target).unwrap();
-        let name = format!("dcc-cua-{version}-{target}.{extension}");
+    fn manifest_for(spec: ComponentSpec, target: &str, version: &str) -> InstallManifest {
+        let extension = archive_extension(spec, target).unwrap();
+        let name = format!("{}-{version}-{target}.{extension}", spec.archive_prefix);
         InstallManifest {
             schema_version: 1,
-            name: COMPONENT_NAME.into(),
+            name: spec.name.into(),
             version: version.into(),
             target: target.into(),
             asset: InstallAsset {
-                url: format!("{OFFICIAL_RELEASES}/download/v{version}/{name}"),
+                url: format!("{}/download/v{version}/{name}", spec.official_releases),
                 name,
                 sha256: "a".repeat(64),
             },
             install: InstallPlan {
                 directories: vec!["assets".into()],
                 files: vec![InstallFile {
-                    path: if target.ends_with("windows-msvc") {
-                        "dcc-cua.exe".into()
-                    } else {
-                        "dcc-cua".into()
-                    },
+                    path: spec.executable_for_target(target).into(),
                     sha256: "b".repeat(64),
                 }],
             },
         }
+    }
+
+    fn manifest(target: &str) -> InstallManifest {
+        manifest_for(ComponentSpec::dcc_cua(), target, "0.6.0")
     }
 
     /// Create `link` as a file symlink to `target`.
@@ -765,26 +941,32 @@ mod tests {
         };
         let target = "x86_64-pc-windows-msvc";
 
-        let via_real_path = ComponentService::new(
-            crate::application::current_exe::resolve(&package_exe),
-            target,
-        )
-        .unwrap();
-        let via_symlink =
-            ComponentService::new(crate::application::current_exe::resolve(&link_exe), target)
-                .unwrap();
+        for component in ["dcc-cua", "dcc-buddy"] {
+            let via_real_path = ComponentService::new(
+                component,
+                crate::application::current_exe::resolve(&package_exe),
+                target,
+            )
+            .unwrap();
+            let via_symlink = ComponentService::new(
+                component,
+                crate::application::current_exe::resolve(&link_exe),
+                target,
+            )
+            .unwrap();
 
-        let expected = resolve_dir(via_real_path.component_path().unwrap().parent().unwrap());
-        let actual = resolve_dir(via_symlink.component_path().unwrap().parent().unwrap());
-        assert_eq!(actual, expected);
-        assert!(
-            !via_symlink
-                .component_path()
-                .unwrap()
-                .to_string_lossy()
-                .contains("Links"),
-            "the component must not be looked up inside the Links directory"
-        );
+            let expected = resolve_dir(via_real_path.component_path().unwrap().parent().unwrap());
+            let actual = resolve_dir(via_symlink.component_path().unwrap().parent().unwrap());
+            assert_eq!(actual, expected);
+            assert!(
+                !via_symlink
+                    .component_path()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains("Links"),
+                "the component must not be looked up inside the Links directory"
+            );
+        }
     }
 
     fn resolve_dir(path: &Path) -> PathBuf {
@@ -793,17 +975,18 @@ mod tests {
 
     #[test]
     fn released_manifest_shape_includes_a_typed_install_plan() {
+        let spec = ComponentSpec::dcc_cua();
         let target = "x86_64-pc-windows-msvc";
         let version = "1.8.1";
         let asset_name = format!("dcc-cua-{version}-{target}.zip");
         let document = json!({
             "schema_version": 1,
-            "name": COMPONENT_NAME,
+            "name": spec.name,
             "version": version,
             "target": target,
             "asset": {
                 "name": asset_name,
-                "url": format!("{OFFICIAL_RELEASES}/download/v{version}/{asset_name}"),
+                "url": format!("{}/download/v{version}/{asset_name}", spec.official_releases),
                 "sha256": "a".repeat(64),
             },
             "install": {
@@ -813,60 +996,168 @@ mod tests {
         });
 
         let manifest: InstallManifest = serde_json::from_value(document).unwrap();
-        validate_install_manifest(&manifest, target, Some(version)).unwrap();
+        validate_install_manifest(spec, &manifest, target, Some(version)).unwrap();
+    }
+
+    #[test]
+    fn dcc_buddy_released_manifest_shape_validates_daemon_binary() {
+        let spec = ComponentSpec::dcc_buddy();
+        let target = "x86_64-pc-windows-msvc";
+        let version = "0.2.0";
+        let asset_name = format!("dcc-buddy-{version}-{target}.zip");
+        let document = json!({
+            "schema_version": 1,
+            "name": "dcc-buddy",
+            "version": version,
+            "target": target,
+            "asset": {
+                "name": asset_name,
+                "url": format!("https://github.com/dcc-mcp/dcc-buddy/releases/download/v{version}/{asset_name}"),
+                "sha256": "a".repeat(64),
+            },
+            "install": {
+                "directories": ["assets"],
+                "files": [{"path": "dcc-buddy-daemon.exe", "sha256": "b".repeat(64)}],
+            },
+        });
+
+        let parsed: InstallManifest = serde_json::from_value(document).unwrap();
+        validate_install_manifest(spec, &parsed, target, Some(version)).unwrap();
+
+        let mut missing_daemon = parsed;
+        missing_daemon.install.files[0].path = "dcc-buddy.exe".into();
+        assert!(validate_install_manifest(spec, &missing_daemon, target, Some(version)).is_err());
     }
 
     #[test]
     fn versionless_and_pinned_manifest_urls_are_exact() {
         let target = "x86_64-pc-windows-msvc";
+        let cua = ComponentSpec::dcc_cua();
         assert_eq!(
-            manifest_url(target, None).unwrap(),
-            format!("{OFFICIAL_RELEASES}/latest/download/dcc-cua-install-manifest-{target}.json")
+            manifest_url(cua, target, None).unwrap(),
+            format!(
+                "https://github.com/dcc-mcp/dcc-cua/releases/latest/download/dcc-cua-install-manifest-{target}.json"
+            )
         );
         assert_eq!(
-            manifest_url(target, Some("0.6.0")).unwrap(),
-            format!("{OFFICIAL_RELEASES}/download/v0.6.0/dcc-cua-install-manifest-{target}.json")
+            manifest_url(cua, target, Some("0.6.0")).unwrap(),
+            format!(
+                "https://github.com/dcc-mcp/dcc-cua/releases/download/v0.6.0/dcc-cua-install-manifest-{target}.json"
+            )
+        );
+
+        let buddy = ComponentSpec::dcc_buddy();
+        assert_eq!(
+            manifest_url(buddy, target, None).unwrap(),
+            format!(
+                "https://github.com/dcc-mcp/dcc-buddy/releases/latest/download/dcc-buddy-install-manifest-{target}.json"
+            )
+        );
+        assert_eq!(
+            manifest_url(buddy, target, Some("0.2.0")).unwrap(),
+            format!(
+                "https://github.com/dcc-mcp/dcc-buddy/releases/download/v0.2.0/dcc-buddy-install-manifest-{target}.json"
+            )
         );
     }
 
     #[test]
     fn manifest_requires_exact_official_asset_binding_and_sha() {
+        let spec = ComponentSpec::dcc_cua();
         let target = "x86_64-pc-windows-msvc";
         let valid = manifest(target);
-        validate_install_manifest(&valid, target, None).unwrap();
+        validate_install_manifest(spec, &valid, target, None).unwrap();
 
         let mut replaced = valid.clone();
         replaced.asset.url = "https://example.invalid/dcc-cua.zip".into();
-        assert!(validate_install_manifest(&replaced, target, None).is_err());
+        assert!(validate_install_manifest(spec, &replaced, target, None).is_err());
 
         let mut uppercase_sha = valid;
         uppercase_sha.asset.sha256 = "A".repeat(64);
-        assert!(validate_install_manifest(&uppercase_sha, target, None).is_err());
+        assert!(validate_install_manifest(spec, &uppercase_sha, target, None).is_err());
+
+        let buddy = ComponentSpec::dcc_buddy();
+        let valid_buddy = manifest_for(buddy, target, "0.2.0");
+        validate_install_manifest(buddy, &valid_buddy, target, None).unwrap();
+        let mut wrong_origin = valid_buddy;
+        wrong_origin.asset.url = format!(
+            "https://github.com/dcc-mcp/dcc-cua/releases/download/v0.2.0/{}",
+            wrong_origin.asset.name
+        );
+        assert!(validate_install_manifest(buddy, &wrong_origin, target, None).is_err());
     }
 
     #[test]
     fn manifest_install_plan_rejects_unsafe_duplicate_and_invalid_entries() {
+        let spec = ComponentSpec::dcc_cua();
         let target = "x86_64-pc-windows-msvc";
 
         let mut unsafe_path = manifest(target);
         unsafe_path.install.files[0].path = "../dcc-cua.exe".into();
-        assert!(validate_install_manifest(&unsafe_path, target, None).is_err());
+        assert!(validate_install_manifest(spec, &unsafe_path, target, None).is_err());
 
         let mut duplicate = manifest(target);
         duplicate.install.directories.push("assets".into());
-        assert!(validate_install_manifest(&duplicate, target, None).is_err());
+        assert!(validate_install_manifest(spec, &duplicate, target, None).is_err());
 
         let mut invalid_digest = manifest(target);
         invalid_digest.install.files[0].sha256 = "B".repeat(64);
-        assert!(validate_install_manifest(&invalid_digest, target, None).is_err());
+        assert!(validate_install_manifest(spec, &invalid_digest, target, None).is_err());
 
         let mut empty = manifest(target);
         empty.install.files.clear();
-        assert!(validate_install_manifest(&empty, target, None).is_err());
+        assert!(validate_install_manifest(spec, &empty, target, None).is_err());
+    }
+
+    #[test]
+    fn candidate_manifest_validation_enforces_component_contract() {
+        let cua = ComponentSpec::dcc_cua();
+        let cua_json = serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "name": "dcc-cua",
+            "version": "1.8.1",
+            "host": {"protocol_version": 1, "ensure_command": ["host-ensure"]},
+            "core_bridge": {"command": ["host-jsonl"]},
+            "runtime": {"separate_driver_required": false},
+        }))
+        .unwrap();
+        assert_eq!(
+            validate_candidate_manifest_json(cua, &cua_json, Some("1.8.1")).unwrap(),
+            "1.8.1"
+        );
+
+        let buddy = ComponentSpec::dcc_buddy();
+        let buddy_json = serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "name": "dcc-buddy",
+            "version": "0.2.0",
+            "protocol_version": 2,
+            "daemon": {
+                "binary": "dcc-buddy-daemon",
+                "default_endpoint": "\\\\.\\pipe\\dcc-buddy-v1"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            validate_candidate_manifest_json(buddy, &buddy_json, Some("0.2.0")).unwrap(),
+            "0.2.0"
+        );
+        assert!(validate_candidate_manifest_json(buddy, &cua_json, None).is_err());
+
+        let wrong_proto = serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "name": "dcc-buddy",
+            "version": "0.2.0",
+            "protocol_version": 1,
+            "daemon": {"binary": "dcc-buddy-daemon"}
+        }))
+        .unwrap();
+        assert!(validate_candidate_manifest_json(buddy, &wrong_proto, None).is_err());
     }
 
     #[test]
     fn extracted_install_plan_verifies_declared_content() {
+        let spec = ComponentSpec::dcc_cua();
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("assets")).unwrap();
         let executable = root.path().join("dcc-cua.exe");
@@ -879,55 +1170,65 @@ mod tests {
             }],
         };
 
-        verify_extracted_install_plan(root.path(), &plan).unwrap();
+        verify_extracted_install_plan(spec, root.path(), &plan).unwrap();
         std::fs::write(&executable, b"tampered executable").unwrap();
-        assert!(verify_extracted_install_plan(root.path(), &plan).is_err());
+        assert!(verify_extracted_install_plan(spec, root.path(), &plan).is_err());
     }
 
     #[test]
     fn archive_paths_reject_parent_and_root_components() {
-        assert!(validate_relative_path(Path::new("assets/profile.json")).is_ok());
-        assert!(validate_relative_path(Path::new("../dcc-cua")).is_err());
-        assert!(validate_relative_path(Path::new("/dcc-cua")).is_err());
+        let spec = ComponentSpec::dcc_cua();
+        assert!(validate_relative_path(spec, Path::new("assets/profile.json")).is_ok());
+        assert!(validate_relative_path(spec, Path::new("../dcc-cua")).is_err());
+        assert!(validate_relative_path(spec, Path::new("/dcc-cua")).is_err());
     }
 
     #[cfg(unix)]
     #[test]
     fn only_manifest_declared_runtime_entry_points_receive_executable_mode() {
         use std::os::unix::fs::PermissionsExt;
-        let root = tempfile::tempdir().unwrap();
-        let mut plan = InstallPlan {
-            directories: vec!["assets".into()],
-            files: vec![],
-        };
-        std::fs::create_dir(root.path().join("assets")).unwrap();
-        for path in ["dcc-cua", "dcc-cua-background", "assets/data.json"] {
-            let file = root.path().join(path);
-            std::fs::write(&file, b"content").unwrap();
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
-            plan.files.push(InstallFile {
-                path: path.into(),
-                sha256: dcc_mcp_updater::sha256_file(&file).unwrap(),
-            });
+        for (spec, execs) in [
+            (ComponentSpec::dcc_cua(), ["dcc-cua", "dcc-cua-background"]),
+            (
+                ComponentSpec::dcc_buddy(),
+                ["dcc-buddy-daemon", "dcc-buddy"],
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut plan = InstallPlan {
+                directories: vec!["assets".into()],
+                files: vec![],
+            };
+            std::fs::create_dir(root.path().join("assets")).unwrap();
+            for path in [execs[0], execs[1], "assets/data.json"] {
+                let file = root.path().join(path);
+                std::fs::write(&file, b"content").unwrap();
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+                plan.files.push(InstallFile {
+                    path: path.into(),
+                    sha256: dcc_mcp_updater::sha256_file(&file).unwrap(),
+                });
+            }
+            assert!(!package_executables_ready(spec, root.path(), &plan).unwrap());
+            prepare_package_executables(spec, root.path(), &plan).unwrap();
+            assert!(package_executables_ready(spec, root.path(), &plan).unwrap());
+            assert_eq!(
+                std::fs::metadata(root.path().join("assets/data.json"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o644
+            );
+            std::fs::remove_file(root.path().join(execs[1])).unwrap();
+            assert!(verify_extracted_install_plan(spec, root.path(), &plan).is_err());
         }
-        assert!(!package_executables_ready(root.path(), &plan).unwrap());
-        prepare_package_executables(root.path(), &plan).unwrap();
-        assert!(package_executables_ready(root.path(), &plan).unwrap());
-        assert_eq!(
-            std::fs::metadata(root.path().join("assets/data.json"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o644
-        );
-        std::fs::remove_file(root.path().join("dcc-cua-background")).unwrap();
-        assert!(verify_extracted_install_plan(root.path(), &plan).is_err());
     }
 
     #[cfg(unix)]
     #[test]
     fn installed_package_check_rejects_symlinked_assets_even_with_matching_hashes() {
+        let spec = ComponentSpec::dcc_cua();
         let root = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let file = outside.path().join("data.json");
@@ -940,12 +1241,13 @@ mod tests {
                 sha256: dcc_mcp_updater::sha256_file(&file).unwrap(),
             }],
         };
-        assert!(verify_extracted_install_plan(root.path(), &plan).is_err());
+        assert!(verify_extracted_install_plan(spec, root.path(), &plan).is_err());
     }
 
     #[cfg(unix)]
     #[test]
     fn package_install_repairs_a_legacy_foreground_only_installation() {
+        let spec = ComponentSpec::dcc_cua();
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join("source");
         let installed = root.path().join("installed");
@@ -954,7 +1256,7 @@ mod tests {
         let current = installed.join("dcc-mcp-cli");
         std::fs::write(&current, b"core cli").unwrap();
         let contract = json!({
-            "schema_version": 1, "name": COMPONENT_NAME, "version": "0.6.0",
+            "schema_version": 1, "name": spec.name, "version": "0.6.0",
             "host": {"protocol_version": 1, "ensure_command": ["host-ensure"]},
             "core_bridge": {"command": ["host-jsonl"]},
             "runtime": {"separate_driver_required": false},
@@ -974,23 +1276,71 @@ mod tests {
                 sha256: dcc_mcp_updater::sha256_file(&file).unwrap(),
             });
         }
-        prepare_package_executables(&source, &manifest.install).unwrap();
+        prepare_package_executables(spec, &source, &manifest.install).unwrap();
         std::fs::copy(source.join("dcc-cua"), installed.join("dcc-cua")).unwrap();
-        assert!(verify_extracted_install_plan(&installed, &manifest.install).is_err());
-        let service = ComponentService::new(current, "x86_64-unknown-linux-gnu").unwrap();
+        assert!(verify_extracted_install_plan(spec, &installed, &manifest.install).is_err());
+        let service =
+            ComponentService::new("dcc-cua", current, "x86_64-unknown-linux-gnu").unwrap();
         service.install_package(&source, &manifest, None).unwrap();
-        verify_extracted_install_plan(&installed, &manifest.install).unwrap();
-        assert!(package_executables_ready(&installed, &manifest.install).unwrap());
+        verify_extracted_install_plan(spec, &installed, &manifest.install).unwrap();
+        assert!(package_executables_ready(spec, &installed, &manifest.install).unwrap());
         assert_eq!(service.status().unwrap()["status"], "ready");
         assert!(installed.join(".dcc-cua-install-receipt.json").is_file());
         service
             .install_package(&installed, &manifest, None)
             .unwrap();
-        verify_extracted_install_plan(&installed, &manifest.install).unwrap();
+        verify_extracted_install_plan(spec, &installed, &manifest.install).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dcc_buddy_package_install_writes_receipt_and_reports_ready() {
+        let spec = ComponentSpec::dcc_buddy();
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let installed = root.path().join("installed");
+        std::fs::create_dir_all(source.join("assets")).unwrap();
+        std::fs::create_dir(&installed).unwrap();
+        let current = installed.join("dcc-mcp-cli");
+        std::fs::write(&current, b"core cli").unwrap();
+        let contract = json!({
+            "schema_version": 1,
+            "name": "dcc-buddy",
+            "version": "0.2.0",
+            "protocol_version": 2,
+            "daemon": {"binary": "dcc-buddy-daemon", "default_endpoint": "~/.dcc-mcp/buddy.sock"}
+        });
+        let script = format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", contract);
+        let mut manifest = manifest_for(spec, "x86_64-unknown-linux-gnu", "0.2.0");
+        manifest.install.files.clear();
+        for (path, bytes) in [
+            ("dcc-buddy-daemon", script.as_bytes()),
+            ("dcc-buddy", b"cli".as_slice()),
+            ("assets/skin.json", b"{}".as_slice()),
+        ] {
+            let file = source.join(path);
+            std::fs::write(&file, bytes).unwrap();
+            manifest.install.files.push(InstallFile {
+                path: path.into(),
+                sha256: dcc_mcp_updater::sha256_file(&file).unwrap(),
+            });
+        }
+        prepare_package_executables(spec, &source, &manifest.install).unwrap();
+        let service =
+            ComponentService::new("dcc-buddy", current, "x86_64-unknown-linux-gnu").unwrap();
+        service.install_package(&source, &manifest, None).unwrap();
+        verify_extracted_install_plan(spec, &installed, &manifest.install).unwrap();
+        assert!(package_executables_ready(spec, &installed, &manifest.install).unwrap());
+        let status = service.status().unwrap();
+        assert_eq!(status["component"], "dcc-buddy");
+        assert_eq!(status["status"], "ready");
+        assert_eq!(status["version"], "0.2.0");
+        assert!(installed.join(".dcc-buddy-install-receipt.json").is_file());
     }
 
     #[test]
     fn existing_reconciliation_falls_back_after_recovery_but_preserves_intact_plan_errors() {
+        let spec = ComponentSpec::dcc_cua();
         let root = tempfile::tempdir().unwrap();
         let target = root.path().join("dcc-cua");
         std::fs::write(&target, b"published new runtime").unwrap();
@@ -1001,8 +1351,8 @@ mod tests {
                 sha256: dcc_mcp_updater::sha256_file(&target).unwrap(),
             }],
         };
-        verify_extracted_install_plan(root.path(), &plan).unwrap();
-        let existing = reconcile_existing_package(root.path(), &plan, || {
+        verify_extracted_install_plan(spec, root.path(), &plan).unwrap();
+        let existing = reconcile_existing_package(spec, root.path(), &plan, || {
             std::fs::write(&target, b"recovered old runtime")?;
             bail!("local fast-path source was rolled back");
         })
@@ -1012,12 +1362,12 @@ mod tests {
             "the same ensure must continue with a fresh verified archive"
         );
         std::fs::write(&target, b"published new runtime").unwrap();
-        let error = reconcile_existing_package(root.path(), &plan, || {
+        let error = reconcile_existing_package(spec, root.path(), &plan, || {
             bail!("invalid ownership receipt");
         })
         .unwrap_err();
         assert!(error.to_string().contains("invalid ownership receipt"));
-        assert!(reconcile_existing_package(root.path(), &plan, || Ok(())).unwrap());
+        assert!(reconcile_existing_package(spec, root.path(), &plan, || Ok(())).unwrap());
     }
 
     #[cfg(unix)]
@@ -1030,11 +1380,28 @@ mod tests {
         let runtime = root.path().join("dcc-cua");
         std::fs::write(&runtime, b"#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let service = ComponentService::new(current, "x86_64-unknown-linux-gnu").unwrap();
+        let service =
+            ComponentService::new("dcc-cua", current, "x86_64-unknown-linux-gnu").unwrap();
         assert_eq!(service.status().unwrap()["status"], "incompatible");
         assert_eq!(
             std::fs::metadata(runtime).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn status_reports_missing_for_dcc_buddy_when_absent() {
+        let root = tempfile::tempdir().unwrap();
+        let current = root.path().join(if cfg!(windows) {
+            "dcc-mcp-cli.exe"
+        } else {
+            "dcc-mcp-cli"
+        });
+        std::fs::write(&current, b"core cli").unwrap();
+        let target = current_target(ComponentSpec::dcc_buddy()).unwrap();
+        let service = ComponentService::new("dcc-buddy", current, target).unwrap();
+        let status = service.status().unwrap();
+        assert_eq!(status["component"], "dcc-buddy");
+        assert_eq!(status["status"], "missing");
     }
 }

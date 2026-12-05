@@ -1044,3 +1044,194 @@ async fn gateway_only_is_rejected_outside_the_direct_local_path() {
         }
     }
 }
+
+#[tokio::test]
+async fn gateway_search_call_and_batch_emit_buddy_status_and_orav_events() {
+    use dcc_buddy_protocol::{BuddyEvent, BuddyStatus, OravPhase};
+
+    async fn search() -> Json<Value> {
+        Json(json!({"total": 1, "hits": [{"slug": "maya.abc.ping"}]}))
+    }
+    async fn call(Json(body): Json<Value>) -> Json<Value> {
+        if body["tool_slug"] == "maya.abc.fail" {
+            Json(json!({"success": false, "error": "boom"}))
+        } else {
+            Json(json!({"success": true, "request": body}))
+        }
+    }
+    async fn call_batch(Json(_body): Json<Value>) -> Json<Value> {
+        Json(json!({"success": true, "results": [{"ok": true}]}))
+    }
+
+    let app = Router::new()
+        .route("/v1/search", post(search))
+        .route("/v1/call", post(call))
+        .route("/v1/call_batch", post(call_batch))
+        .layer(middleware::from_fn(echo_request_id));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let registry = tempdir().unwrap();
+
+    let (buddy, frames) = buddy::test_support::recording_client();
+    let control = DccControlPlane::new(
+        GatewayTarget::Local,
+        Endpoint::new(format!("http://{addr}")),
+        Some(registry.path().to_path_buf()),
+        true,
+    )
+    .with_buddy_client(buddy);
+
+    control
+        .search(SearchRequest {
+            query: Some("ping".into()),
+            dcc_type: Some("maya".into()),
+            instance_id: None,
+            limit: Some(5),
+            gateway_only: None,
+        })
+        .await
+        .unwrap();
+
+    control
+        .call(
+            "maya.abc.ping".into(),
+            None,
+            None,
+            json!({}),
+            Some(json!({"agent_context": {"session_id": "sess-1"}})),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+
+    control
+        .call(
+            "maya.abc.fail".into(),
+            None,
+            None,
+            json!({}),
+            Some(json!({"agent_context": {"session_id": "sess-1"}})),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+
+    control
+        .call_batch(
+            json!({
+                "calls": [{
+                    "tool_slug": "maya.abc.ping",
+                    "arguments": {},
+                    "meta": {"agent_context": {"session_id": "sess-batch"}}
+                }]
+            }),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+
+    let events = buddy::test_support::decode_events(&frames, 16);
+    assert_eq!(events.len(), 16);
+
+    assert!(matches!(
+        &events[0],
+        BuddyEvent::Status {
+            status: BuddyStatus::Search,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &events[1],
+        BuddyEvent::Orav {
+            phase: OravPhase::Observe,
+            ok: None,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &events[2],
+        BuddyEvent::Orav {
+            phase: OravPhase::Observe,
+            ok: Some(true),
+            ..
+        }
+    ));
+    assert!(matches!(
+        &events[3],
+        BuddyEvent::Status {
+            status: BuddyStatus::Done,
+            ..
+        }
+    ));
+
+    // Successful call
+    assert!(matches!(
+        &events[4],
+        BuddyEvent::Status {
+            session,
+            status: BuddyStatus::Busy,
+            ..
+        } if session == "sess-1"
+    ));
+    assert!(matches!(
+        &events[5],
+        BuddyEvent::Orav {
+            phase: OravPhase::Act,
+            ok: None,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &events[6],
+        BuddyEvent::Orav {
+            phase: OravPhase::Verify,
+            ok: Some(true),
+            ..
+        }
+    ));
+    assert!(matches!(
+        &events[7],
+        BuddyEvent::Status {
+            status: BuddyStatus::Done,
+            ..
+        }
+    ));
+
+    // Domain-failed call -> Failed + Verify(ok=false)
+    assert!(matches!(
+        &events[10],
+        BuddyEvent::Orav {
+            phase: OravPhase::Verify,
+            ok: Some(false),
+            ..
+        }
+    ));
+    assert!(matches!(
+        &events[11],
+        BuddyEvent::Status {
+            status: BuddyStatus::Failed,
+            ..
+        }
+    ));
+
+    // Batch call
+    assert!(matches!(
+        &events[12],
+        BuddyEvent::Status {
+            session,
+            status: BuddyStatus::Busy,
+            ..
+        } if session == "sess-batch"
+    ));
+    assert!(matches!(
+        &events[15],
+        BuddyEvent::Status {
+            session,
+            status: BuddyStatus::Done,
+            ..
+        } if session == "sess-batch"
+    ));
+
+    server.abort();
+}

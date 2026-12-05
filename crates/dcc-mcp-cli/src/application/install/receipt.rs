@@ -542,10 +542,7 @@ pub(super) fn receipt_uninstall_ownership_is_safe(
             return Ok(false);
         }
     }
-    if receipt.install_type == "pip" && !pip_receipt_is_safe_to_uninstall(receipt)? {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(receipt.install_type != "pip" || pip_receipt_is_safe_to_uninstall(receipt)?)
 }
 
 fn same_owned_path_set(
@@ -747,10 +744,7 @@ fn pip_receipt_is_healthy(expected: &InstallReceipt) -> Result<bool, String> {
         Ok(output) => output,
         Err(_) => return Ok(false),
     };
-    if !check.status.success() {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(check.status.success())
 }
 
 fn pip_receipt_matches_artifact(expected: &InstallReceipt, stdout: &[u8]) -> bool {

@@ -812,3 +812,158 @@ async fn gateway_only_without_a_limit_reports_no_truncation() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn search_local_and_call_local_emit_buddy_status_and_orav_events() {
+    use axum::Json;
+    use axum::Router;
+    use axum::http::{HeaderMap, StatusCode, header};
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::post;
+    use dcc_buddy_protocol::{BuddyEvent, BuddyStatus, OravPhase};
+
+    async fn local_mcp(headers: HeaderMap, Json(body): Json<Value>) -> Response {
+        let accept = headers
+            .get(header::ACCEPT)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        if !(accept.contains("application/json") && accept.contains("text/event-stream")) {
+            return StatusCode::NOT_ACCEPTABLE.into_response();
+        }
+        match body.get("method").and_then(Value::as_str).unwrap_or_default() {
+            "initialize" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": body.get("id").cloned().unwrap_or(Value::Null),
+                "result": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {"tools": {"listChanged": true}},
+                    "serverInfo": {"name": "fixture-local-mcp", "version": "test"}
+                }
+            }))
+            .into_response(),
+            "notifications/initialized" => (StatusCode::ACCEPTED, Json(json!({}))).into_response(),
+            "tools/list" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": body.get("id").cloned().unwrap_or(Value::Null),
+                "result": {
+                    "tools": [{"name": "maya_scene__ping", "description": "ping"}],
+                    "nextCursor": Value::Null
+                }
+            }))
+            .into_response(),
+            "tools/call" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": body.get("id").cloned().unwrap_or(Value::Null),
+                "result": {
+                    "isError": false,
+                    "content": [],
+                    "structuredContent": {"success": true}
+                }
+            }))
+            .into_response(),
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+
+    let app = Router::new().route("/mcp", post(local_mcp));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (registry_dir, _registry) = register_stub_instance(&format!("http://{addr}/mcp")).await;
+
+    let (buddy, frames) = buddy::test_support::recording_client();
+
+    search_local_with_buddy(
+        registry_dir.path().to_path_buf(),
+        SearchRequest {
+            query: None,
+            dcc_type: Some("maya".into()),
+            instance_id: None,
+            limit: Some(10),
+            gateway_only: None,
+        },
+        &buddy,
+    )
+    .await
+    .unwrap();
+
+    call_local_with_buddy(
+        registry_dir.path().to_path_buf(),
+        "maya_scene__ping".into(),
+        Some("maya".into()),
+        None,
+        json!({}),
+        Some(json!({"agent_context": {"session_id": "local-sess"}})),
+        Duration::from_secs(2),
+        &buddy,
+    )
+    .await
+    .unwrap();
+
+    let events = buddy::test_support::decode_events(&frames, 8);
+    assert_eq!(events.len(), 8);
+    assert!(matches!(
+        &events[0],
+        BuddyEvent::Status {
+            status: BuddyStatus::Search,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &events[1],
+        BuddyEvent::Orav {
+            phase: OravPhase::Observe,
+            ok: None,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &events[2],
+        BuddyEvent::Orav {
+            phase: OravPhase::Observe,
+            ok: Some(true),
+            ..
+        }
+    ));
+    assert!(matches!(
+        &events[3],
+        BuddyEvent::Status {
+            status: BuddyStatus::Done,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &events[4],
+        BuddyEvent::Status {
+            session,
+            status: BuddyStatus::Busy,
+            ..
+        } if session == "local-sess"
+    ));
+    assert!(matches!(
+        &events[5],
+        BuddyEvent::Orav {
+            phase: OravPhase::Act,
+            ok: None,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &events[6],
+        BuddyEvent::Orav {
+            phase: OravPhase::Verify,
+            ok: Some(true),
+            ..
+        }
+    ));
+    assert!(matches!(
+        &events[7],
+        BuddyEvent::Status {
+            session,
+            status: BuddyStatus::Done,
+            ..
+        } if session == "local-sess"
+    ));
+
+    server.abort();
+}

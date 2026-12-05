@@ -1,24 +1,24 @@
 use super::*;
 
 fn manifest(version: &str, target: &str, bytes: &[u8]) -> InstallManifest {
+    let spec = ComponentSpec::dcc_cua();
     let asset_name = format!(
         "dcc-cua-{version}-{target}.{}",
-        archive_extension(target).unwrap()
+        archive_extension(spec, target).unwrap()
     );
-    let path = if target.ends_with("windows-msvc") {
-        "dcc-cua.exe"
-    } else {
-        "dcc-cua"
-    };
+    let path = spec.executable_for_target(target);
     let temporary = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(temporary.path(), bytes).unwrap();
     InstallManifest {
         schema_version: 1,
-        name: COMPONENT_NAME.into(),
+        name: spec.name.into(),
         version: version.into(),
         target: target.into(),
         asset: InstallAsset {
-            url: format!("{OFFICIAL_RELEASES}/download/v{version}/{asset_name}"),
+            url: format!(
+                "{}/download/v{version}/{asset_name}",
+                spec.official_releases
+            ),
             name: asset_name,
             sha256: "a".repeat(64),
         },
@@ -85,15 +85,16 @@ fn version_hint_is_bounded_unambiguous_and_never_executes_the_file() {
 
 #[tokio::test]
 async fn only_a_fixed_official_manifest_and_matching_foreground_hash_authorize_migration() {
+    let spec = ComponentSpec::dcc_cua();
     let root = tempfile::tempdir().unwrap();
     let bytes = b"dcc-cua 1.9.0\0official legacy bytes";
-    std::fs::write(root.path().join(component_file_name()), bytes).unwrap();
+    std::fs::write(root.path().join(spec.component_file_name()), bytes).unwrap();
     let old = manifest("1.9.0", target(), bytes);
     let requested = manifest("1.10.0", target(), b"new runtime");
     let expected_hash = old.install.files[0].sha256.clone();
     let digest =
         verified_foreground_digest_with(root.path(), target(), &requested, |url| async move {
-            assert_eq!(url, manifest_url(target(), Some("1.9.0")).unwrap());
+            assert_eq!(url, manifest_url(spec, target(), Some("1.9.0")).unwrap());
             Ok(serde_json::to_vec(&old).unwrap())
         })
         .await
@@ -101,7 +102,7 @@ async fn only_a_fixed_official_manifest_and_matching_foreground_hash_authorize_m
         .unwrap();
     assert_eq!(digest, expected_hash);
     assert_eq!(
-        std::fs::read(root.path().join(component_file_name())).unwrap(),
+        std::fs::read(root.path().join(spec.component_file_name())).unwrap(),
         bytes
     );
     assert!(!root.path().join(".dcc-cua-install-receipt.json").exists());
@@ -109,9 +110,10 @@ async fn only_a_fixed_official_manifest_and_matching_foreground_hash_authorize_m
 
 #[tokio::test]
 async fn tampering_wrong_platform_and_network_failure_do_not_write_any_installation_file() {
+    let spec = ComponentSpec::dcc_cua();
     let root = tempfile::tempdir().unwrap();
     let bytes = b"dcc-cua 1.9.0\0untrusted bytes";
-    let path = root.path().join(component_file_name());
+    let path = root.path().join(spec.component_file_name());
     std::fs::write(&path, bytes).unwrap();
     let requested = manifest("1.10.0", target(), b"new runtime");
     let wrong_hash = manifest("1.9.0", target(), b"dcc-cua 1.9.0\0official bytes");
@@ -145,8 +147,13 @@ async fn tampering_wrong_platform_and_network_failure_do_not_write_any_installat
 
 #[tokio::test]
 async fn any_existing_receipt_disables_legacy_proofs_even_when_malformed() {
+    let spec = ComponentSpec::dcc_cua();
     let root = tempfile::tempdir().unwrap();
-    std::fs::write(root.path().join(component_file_name()), b"dcc-cua 1.9.0\0").unwrap();
+    std::fs::write(
+        root.path().join(spec.component_file_name()),
+        b"dcc-cua 1.9.0\0",
+    )
+    .unwrap();
     std::fs::write(
         root.path().join(".dcc-cua-install-receipt.json"),
         b"invalid",

@@ -166,16 +166,15 @@ dccmcp mcp tools call --url http://127.0.0.1:9765/mcp \
   --name create_sphere --json '{"radius": 2.0}'
 ```
 
-## Build
+## Build & Development (`vx` + `just`)
 
-The Windows target is always explicit MSVC.
+Development and CI use the unified `vx` + `just` toolchain (`vx.toml`, `vx.lock`, `justfile`). The Windows target is always explicit MSVC.
 
 ```powershell
-$env:CARGO_TARGET_DIR = "target-msvc"
-$env:RUSTUP_TOOLCHAIN = "1.95.0-x86_64-pc-windows-msvc"
-rustup target add x86_64-pc-windows-msvc
-cargo build --release --target x86_64-pc-windows-msvc -p dcc-mcp-cli --bin dccmcp --bin dcc-mcp-cli
-cargo test -p dcc-mcp-cli --tests --target x86_64-pc-windows-msvc
+vx just --list
+vx just build-release x86_64-pc-windows-msvc
+vx just test-rust x86_64-pc-windows-msvc
+vx just clippy x86_64-pc-windows-msvc
 ```
 
 Linux and macOS use their native targets. The release workflow builds the

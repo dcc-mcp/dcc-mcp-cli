@@ -1,0 +1,42 @@
+version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      ecosystem-priority:
+        patterns:
+          - "dcc-mcp-*"
+          - "dcc-buddy*"
+          - "dcc-cua*"
+          - "ipckit"
+      rust-minor-patch:
+        exclude-patterns:
+          - "dcc-mcp-*"
+          - "dcc-buddy*"
+          - "dcc-cua*"
+          - "ipckit"
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: "pip"
+    directory: "/pkg/dcc-mcp-cli-bin"
+    schedule:
+      interval: "weekly"
+    groups:
+      python-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      github-actions-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"

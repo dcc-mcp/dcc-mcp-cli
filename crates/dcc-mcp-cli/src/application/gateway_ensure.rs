@@ -12,10 +12,11 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use dcc_buddy_client::BuddyClient;
 use dcc_mcp_gateway_ensure as ensure;
 use serde::Serialize;
 
-use super::gateway_discovery;
+use super::{buddy, gateway_discovery};
 
 /// Idle-timeout default used when this CLI auto-launches a gateway on the
 /// caller's behalf (`gateway ensure`, endpoint auto-ensure).
@@ -71,11 +72,19 @@ pub struct EnsureGatewayArgs {
 
 /// Ensure the gateway is reachable at `host:port`, launching it once if needed.
 pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<EnsureResult> {
+    ensure_gateway_running_with_buddy(args, buddy::global_client()).await
+}
+
+pub(crate) async fn ensure_gateway_running_with_buddy(
+    args: &EnsureGatewayArgs,
+    buddy: &BuddyClient,
+) -> anyhow::Result<EnsureResult> {
     if args.port == 0 {
         anyhow::bail!("gateway port must be non-zero");
     }
 
     if ensure::gateway_health_ok(&args.host, args.port).await {
+        buddy::emit_gateway_healthy(buddy, &args.host, args.port, true);
         return Ok(ensure_result(
             args,
             true,
@@ -84,6 +93,20 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
         ));
     }
 
+    buddy::emit_gateway_connecting(buddy, &args.host, args.port);
+    let result = ensure_gateway_running_inner(args, buddy).await;
+    if let Err(err) = &result
+        && buddy.is_connected()
+    {
+        buddy::emit_gateway_failed(buddy, &args.host, args.port, &err.to_string());
+    }
+    result
+}
+
+async fn ensure_gateway_running_inner(
+    args: &EnsureGatewayArgs,
+    buddy: &BuddyClient,
+) -> anyhow::Result<EnsureResult> {
     std::fs::create_dir_all(&args.registry_dir)
         .with_context(|| format!("creating registry dir {}", args.registry_dir.display()))?;
     let lock_path = args.registry_dir.join("gateway-launch.lock");
@@ -92,6 +115,7 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
         Ok(_lock) => {
             // Double-check after acquiring the lock (race protection).
             if ensure::gateway_health_ok(&args.host, args.port).await {
+                buddy::emit_gateway_healthy(buddy, &args.host, args.port, true);
                 return Ok(ensure_result(
                     args,
                     true,
@@ -147,6 +171,7 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
                 ensure::write_pidfile(pidfile, launch.pid)?;
             }
 
+            buddy::emit_gateway_healthy(buddy, &args.host, args.port, false);
             Ok(ensure_result(args, false, Some(launch.pid), Some(exe)))
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -170,6 +195,7 @@ pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<
                 },
             )
             .await?;
+            buddy::emit_gateway_healthy(buddy, &args.host, args.port, true);
             Ok(ensure_result(
                 args,
                 true,
@@ -235,5 +261,78 @@ mod tests {
         let dir = default_registry_dir().unwrap();
         assert!(!dir.as_os_str().is_empty());
         assert!(dir.is_absolute());
+    }
+
+    #[tokio::test]
+    async fn ensure_gateway_emits_connecting_and_idle_or_failed_to_buddy() {
+        use axum::{Json, Router, routing::get};
+        use dcc_buddy_protocol::{BuddyEvent, BuddyStatus};
+        use serde_json::json;
+
+        let app = Router::new().route("/health", get(|| async { Json(json!({"ok": true})) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let reg = tempfile::tempdir().unwrap();
+        let (buddy, frames) = buddy::test_support::recording_client();
+        let args = EnsureGatewayArgs {
+            host: "127.0.0.1".to_string(),
+            port: addr.port(),
+            name: None,
+            registry_dir: reg.path().to_path_buf(),
+            remote_host: "127.0.0.1".to_string(),
+            remote_port: 59765,
+            gateway_idle_timeout_secs: 30,
+            gateway_bin: None,
+            wait_timeout_secs: 2,
+            pidfile: None,
+        };
+        let res = ensure_gateway_running_with_buddy(&args, &buddy)
+            .await
+            .unwrap();
+        assert!(res.already_running);
+
+        let events = buddy::test_support::decode_events(&frames, 1);
+        assert!(matches!(
+            &events[0],
+            BuddyEvent::Status {
+                status: BuddyStatus::Idle,
+                ..
+            }
+        ));
+
+        // Now point at a closed port and a non-existent binary so launch fails -> Connecting + Failed
+        server.abort();
+        let dead_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let (buddy2, frames2) = buddy::test_support::recording_client();
+        let fail_args = EnsureGatewayArgs {
+            port: dead_port,
+            gateway_bin: Some(reg.path().join("missing-gateway-bin")),
+            ..args
+        };
+        assert!(
+            ensure_gateway_running_with_buddy(&fail_args, &buddy2)
+                .await
+                .is_err()
+        );
+        let fail_events = buddy::test_support::decode_events(&frames2, 2);
+        assert!(matches!(
+            &fail_events[0],
+            BuddyEvent::Status {
+                status: BuddyStatus::Connecting,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &fail_events[1],
+            BuddyEvent::Status {
+                status: BuddyStatus::Failed,
+                ..
+            }
+        ));
     }
 }

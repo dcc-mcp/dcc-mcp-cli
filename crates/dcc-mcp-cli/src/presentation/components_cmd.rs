@@ -11,12 +11,12 @@ pub(crate) enum ComponentsAction {
     InstallVerified(Box<VerifiedInstallArgs>),
     /// Inspect one installed companion executable without downloading anything.
     Status {
-        #[arg(value_parser = ["dcc-cua"])]
+        #[arg(value_parser = ["dcc-cua", "dcc-buddy"])]
         component: String,
     },
     /// Install or reconcile one companion executable from its official manifest.
     Ensure {
-        #[arg(value_parser = ["dcc-cua"])]
+        #[arg(value_parser = ["dcc-cua", "dcc-buddy"])]
         component: String,
         /// Install an exact stable release instead of the latest release.
         #[arg(long)]
@@ -29,7 +29,7 @@ pub(crate) enum ComponentsAction {
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct VerifiedInstallArgs {
-    #[arg(value_parser = ["dcc-cua"])]
+    #[arg(value_parser = ["dcc-cua", "dcc-buddy"])]
     component: String,
     #[arg(long)]
     target_core_cli: PathBuf,
@@ -62,6 +62,7 @@ fn run_verified(args: VerifiedInstallArgs) -> anyhow::Result<Value> {
     }
     crate::application::components::verified_local::install(
         crate::application::components::verified_local::VerifiedInstallRequest {
+            component: args.component,
             target_core_cli: args.target_core_cli,
             expected_core_cli_sha256: args.expected_core_cli_sha256,
             manifest: args.manifest,
@@ -79,25 +80,79 @@ fn run_verified(args: VerifiedInstallArgs) -> anyhow::Result<Value> {
 pub(crate) async fn run(action: ComponentsAction) -> anyhow::Result<Value> {
     match action {
         ComponentsAction::InstallVerified(args) => run_verified(*args),
-        ComponentsAction::Status { component } => {
-            debug_assert_eq!(component, "dcc-cua");
-            ComponentService::for_current_process()
-                .context("failed to initialize component installer")?
-                .status()
-        }
+        ComponentsAction::Status { component } => ComponentService::for_current_process(&component)
+            .context("failed to initialize component installer")?
+            .status(),
         ComponentsAction::Ensure {
             component,
             version,
             yes,
         } => {
-            debug_assert_eq!(component, "dcc-cua");
             if !yes {
                 anyhow::bail!("components ensure requires explicit --yes consent");
             }
-            ComponentService::for_current_process()
+            ComponentService::for_current_process(&component)
                 .context("failed to initialize component installer")?
                 .ensure(version.as_deref())
                 .await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Debug, Parser)]
+    struct TestCli {
+        #[command(subcommand)]
+        action: ComponentsAction,
+    }
+
+    #[test]
+    fn parses_status_and_ensure_for_dcc_cua_and_dcc_buddy() {
+        for component in ["dcc-cua", "dcc-buddy"] {
+            let status = TestCli::try_parse_from(["components", "status", component]).unwrap();
+            assert!(matches!(
+                status.action,
+                ComponentsAction::Status { component: ref c } if c == component
+            ));
+
+            let ensure = TestCli::try_parse_from([
+                "components",
+                "ensure",
+                component,
+                "--version",
+                "0.2.0",
+                "--yes",
+            ])
+            .unwrap();
+            assert!(matches!(
+                ensure.action,
+                ComponentsAction::Ensure {
+                    component: ref c,
+                    version: Some(ref v),
+                    yes: true,
+                } if c == component && v == "0.2.0"
+            ));
+        }
+
+        assert!(TestCli::try_parse_from(["components", "status", "unknown"]).is_err());
+        assert!(TestCli::try_parse_from(["components", "ensure", "unknown", "--yes"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn ensure_requires_yes_for_both_components() {
+        for component in ["dcc-cua", "dcc-buddy"] {
+            let err = run(ComponentsAction::Ensure {
+                component: component.to_string(),
+                version: None,
+                yes: false,
+            })
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("--yes"));
         }
     }
 }

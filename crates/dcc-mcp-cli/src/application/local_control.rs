@@ -13,7 +13,9 @@ use dcc_mcp_jsonrpc::{CallToolResult, ToolContent};
 use dcc_mcp_transport::discovery::types::ServiceEntry;
 use serde_json::{Value, json};
 
-use crate::application::local_instance;
+use dcc_buddy_client::BuddyClient;
+
+use crate::application::{buddy, local_instance};
 use crate::domain::rest::{
     Endpoint, ReloadSkillsRequest, SearchRequest, StopInstanceRequest, WaitReadyRequest,
 };
@@ -23,6 +25,38 @@ const DEFAULT_REQUIRED_READINESS_FIELDS: &[&str] =
     &["process", "dcc", "skill_catalog", "dispatcher"];
 
 pub async fn search_local(registry_dir: PathBuf, request: SearchRequest) -> anyhow::Result<Value> {
+    search_local_with_buddy(registry_dir, request, buddy::global_client()).await
+}
+
+pub(crate) async fn search_local_with_buddy(
+    registry_dir: PathBuf,
+    request: SearchRequest,
+    buddy: &BuddyClient,
+) -> anyhow::Result<Value> {
+    let buddy_connected = buddy.is_connected();
+    let buddy_dcc_type = buddy_connected.then(|| request.dcc_type.clone()).flatten();
+    if buddy_connected {
+        buddy::emit_search_begin(buddy, buddy_dcc_type.as_deref(), request.query.as_deref());
+    }
+    let result = search_local_inner(registry_dir, request).await;
+    if buddy_connected {
+        match &result {
+            Ok(_) => buddy::emit_search_end(buddy, buddy_dcc_type.as_deref(), true, None),
+            Err(err) => buddy::emit_search_end(
+                buddy,
+                buddy_dcc_type.as_deref(),
+                false,
+                Some(&err.to_string()),
+            ),
+        }
+    }
+    result
+}
+
+async fn search_local_inner(
+    registry_dir: PathBuf,
+    request: SearchRequest,
+) -> anyhow::Result<Value> {
     let entries = local_instance::select_routable_entries(
         &registry_dir,
         request.dcc_type.as_deref(),
@@ -178,6 +212,82 @@ fn split_load_skill_request(
 }
 
 pub async fn call_local(
+    registry_dir: PathBuf,
+    tool_slug: String,
+    dcc_type: Option<String>,
+    instance_id: Option<String>,
+    arguments: Value,
+    meta: Option<Value>,
+    timeout: Duration,
+) -> anyhow::Result<Value> {
+    call_local_with_buddy(
+        registry_dir,
+        tool_slug,
+        dcc_type,
+        instance_id,
+        arguments,
+        meta,
+        timeout,
+        buddy::global_client(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn call_local_with_buddy(
+    registry_dir: PathBuf,
+    tool_slug: String,
+    dcc_type: Option<String>,
+    instance_id: Option<String>,
+    arguments: Value,
+    meta: Option<Value>,
+    timeout: Duration,
+    buddy: &BuddyClient,
+) -> anyhow::Result<Value> {
+    let buddy_connected = buddy.is_connected();
+    let buddy_slug = buddy_connected.then(|| tool_slug.clone());
+    let buddy_dcc = buddy_connected.then(|| dcc_type.clone()).flatten();
+    let buddy_meta = buddy_connected.then(|| meta.clone()).flatten();
+    if buddy_connected {
+        buddy::emit_call_begin(
+            buddy,
+            buddy_meta.as_ref(),
+            buddy_dcc.as_deref(),
+            buddy_slug.as_deref().unwrap_or_default(),
+        );
+    }
+    let result = call_local_inner(
+        registry_dir,
+        tool_slug,
+        dcc_type,
+        instance_id,
+        arguments,
+        meta,
+        timeout,
+    )
+    .await;
+    if buddy_connected {
+        let ok = result.as_ref().is_ok_and(call_result_succeeded);
+        let resolved_dcc = result
+            .as_ref()
+            .ok()
+            .and_then(|value| value.get("dcc_type").and_then(Value::as_str))
+            .map(str::to_string)
+            .or(buddy_dcc);
+        let err_detail = result.as_ref().err().map(ToString::to_string);
+        buddy::emit_call_end(
+            buddy,
+            buddy_meta.as_ref(),
+            resolved_dcc.as_deref(),
+            buddy_slug.as_deref().unwrap_or_default(),
+            ok,
+            err_detail.as_deref(),
+        );
+    }
+    result
+}
+
+async fn call_local_inner(
     registry_dir: PathBuf,
     tool_slug: String,
     dcc_type: Option<String>,

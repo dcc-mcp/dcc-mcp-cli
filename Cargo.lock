@@ -777,6 +777,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
+name = "dcc-buddy-client"
+version = "0.2.0"
+source = "git+https://github.com/dcc-mcp/dcc-buddy.git?branch=main#451bf9067381d0583027fb188881f118ce5fadff"
+dependencies = [
+ "dcc-buddy-protocol",
+ "ipckit 0.1.12 (git+https://github.com/loonghao/ipckit.git?branch=main)",
+ "serde_json",
+]
+
+[[package]]
+name = "dcc-buddy-protocol"
+version = "0.2.0"
+source = "git+https://github.com/dcc-mcp/dcc-buddy.git?branch=main#451bf9067381d0583027fb188881f118ce5fadff"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "dcc-mcp-actions"
 version = "0.22.2"
 source = "git+https://github.com/dcc-mcp/dcc-mcp-core.git?tag=v0.22.2#696e96494ecb779b6052f0dd4bf5e90dd6bf324b"
@@ -857,6 +876,8 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "clap",
+ "dcc-buddy-client",
+ "dcc-buddy-protocol",
  "dcc-mcp-actions",
  "dcc-mcp-attestation",
  "dcc-mcp-catalog",
@@ -879,8 +900,8 @@ dependencies = [
  "jsonschema",
  "libc",
  "reqwest 0.13.5",
- "semver",
  "same-file",
+ "semver",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -1353,7 +1374,7 @@ dependencies = [
  "dashmap",
  "dcc-mcp-models",
  "fs4",
- "ipckit",
+ "ipckit 0.1.12 (registry+https://github.com/rust-lang/crates.io-index)",
  "parking_lot",
  "rmp-serde",
  "serde",
@@ -2363,6 +2384,23 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ipckit"
+version = "0.1.12"
+source = "git+https://github.com/loonghao/ipckit.git?branch=main#21877d3457c7488f69a609bcb050cb52f0b86e3a"
+dependencies = [
+ "base64 0.23.1",
+ "crossbeam-channel",
+ "libc",
+ "parking_lot",
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror",
  "tracing",
  "windows-sys 0.61.2",
 ]
