@@ -163,7 +163,7 @@ jobs:
           python scripts/release/build_cli_wrapper_wheel.py --version "$version" --platform "$PLATFORM" --zip "dcc-mcp-cli-$version-$PLATFORM.zip" --out-dir dist
           python scripts/release/cli_wheel_tags.py retag --wheel-dir dist
           python scripts/release/cli_wheel_tags.py validate --wheel-dir dist --version "$version"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: cli-wheel-${{ matrix.platform }}
           path: dist/*.whl

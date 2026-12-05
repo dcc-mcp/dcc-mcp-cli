@@ -73,7 +73,7 @@ jobs:
           pathlib.Path("candidate-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
       - name: Upload qualified candidate
         if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: verified-component-installer-windows-${{ github.event.pull_request.head.sha || github.sha }}
           path: |
