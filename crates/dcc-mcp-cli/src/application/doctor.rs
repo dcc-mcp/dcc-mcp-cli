@@ -119,7 +119,9 @@ pub struct DoctorRequest {
 }
 
 pub async fn run_doctor(request: DoctorRequest) -> anyhow::Result<Value> {
-    let direct_local = request.gateway_target.is_local() && !request.require_gateway;
+    let direct_local = request.gateway_target.is_local()
+        && !request.require_gateway
+        && !request.auto_gateway_enabled;
     let registry_dir = request
         .registry_dir
         .clone()
@@ -194,7 +196,9 @@ pub async fn run_doctor(request: DoctorRequest) -> anyhow::Result<Value> {
             "route": if direct_local { "local_mcp_direct" } else { "gateway" },
             "gateway_stats_recorded": !direct_local,
             "stats_hint": if direct_local {
-                "Use --require-gateway and _meta.agent_context.session_id when gateway stats are required evidence."
+                "Calls are configured for direct local MCP (--no-auto-gateway) and are excluded from gateway stats. Omit --no-auto-gateway or pass --require-gateway and _meta.agent_context.session_id when gateway stats are required evidence."
+            } else if request.gateway_target.is_local() && !request.require_gateway {
+                "Default local calls route through the gateway and are recorded in stats (with direct MCP fallback if unavailable). Pass --agent-session-id <id> for task attribution, or --require-gateway to fail closed."
             } else {
                 "Gateway-routed calls can be attributed with _meta.agent_context.session_id."
             },

@@ -54,9 +54,11 @@ dccmcp stats --range 24h --dcc-type maya --session-id task-42
 Use this skill whenever the user asks to operate a supported DCC application.
 In an MCP-native host, use the gateway's structured inventory, search,
 describe, load, and call tools. In an **agent or headless CLI host** without an
-MCP connector, control DCC-MCP through **`dccmcp`**. The CLI uses local
-FileRegistry + direct per-DCC MCP in the built-in `local` profile, and gateway
-REST (`/v1/search`, `/v1/describe`, `/v1/call`) for named remote profiles.
+MCP connector, control DCC-MCP through **`dccmcp`**. In the built-in `local`
+profile, it uses the local FileRegistry/MCP endpoints for inventory and routes
+`call`, `call --batch`, and `load-skill` through the auto-started local gateway
+by default (with bounded direct MCP fallback), and gateway REST (`/v1/search`,
+`/v1/describe`, `/v1/call`) for named remote profiles.
 
 The CLI returns JSON by default. The bundled Python fallback is gateway-REST
 only and sends `Accept: application/json` because the gateway REST API itself
@@ -289,10 +291,16 @@ agents without maintaining per-host MCP server lists.
 
 `dccmcp` has a built-in `local` profile. In local mode, agent-control
 commands first ensure the machine-wide loopback gateway is healthy, then
-`list` reads the core default FileRegistry directly, and `search`, `describe`,
-`load-skill`, `call`, `wait-ready`, and guarded `stop-instance` talk to the
-selected local DCC instance's advertised MCP/readyz/safe-stop endpoints. Remote
-machines are selected through named gateway profiles:
+`list` reads the core default FileRegistry directly, `call`, `call --batch`, and
+`load-skill` route through the local gateway by default (with bounded direct
+MCP fallback when the gateway cannot reach/resolve a local row), and `search`,
+`describe`, `wait-ready`, and guarded `stop-instance` talk to the selected
+local DCC instance's advertised MCP/readyz/safe-stop endpoints. If a `call`
+runs directly via `local_mcp_direct` (for example with `--no-auto-gateway` or
+a fallback), the CLI emits a stderr warning and reports
+`gateway_stats_recorded=false`. Add `--require-gateway` to fail closed without
+direct MCP fallback, and `--agent-session-id <id>` to attribute calls in
+`dccmcp stats`. Remote machines are selected through named gateway profiles:
 
 Treat `list` as inventory plus diagnostics, not proof that a row is callable.
 It intentionally keeps live `booting` / `dispatch_status=unavailable` sidecar
@@ -462,13 +470,20 @@ Read `tool.inputSchema` and safety annotations before calling.
 ```bash
 # CLI (primary)
 dccmcp call maya.a1b2c3d4.maya_primitives__create_sphere \
-  --json '{"radius":2.0}' \
-  --meta-json '{"agent_context":{"session_id":"task-42"}}'
+  --agent-session-id task-42 \
+  --json '{"radius":2.0}'
+
+# Fail-closed gateway enforcement without direct local MCP fallback
+dccmcp call maya.a1b2c3d4.maya_primitives__create_sphere \
+  --require-gateway \
+  --agent-session-id task-42 \
+  --json '{"radius":2.0}'
 
 # When the workflow reserved this instance, repeat the exact lease owner.
 dccmcp call maya.a1b2c3d4.maya_primitives__create_sphere \
+  --agent-session-id task-42 \
   --json '{"radius":2.0}' \
-  --meta-json '{"lease_owner":"workflow-42","agent_context":{"session_id":"task-42"}}'
+  --meta-json '{"lease_owner":"workflow-42"}'
 
 # Python fallback
 python scripts/dcc_gateway.py call maya.a1b2c3d4.maya_primitives__create_sphere \

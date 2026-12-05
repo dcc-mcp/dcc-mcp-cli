@@ -1235,3 +1235,277 @@ async fn gateway_search_call_and_batch_emit_buddy_status_and_orav_events() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn default_local_call_routes_through_gateway_and_reports_stats_coverage() {
+    async fn call(Json(body): Json<Value>) -> Json<Value> {
+        Json(json!({"success": true, "request": body}))
+    }
+
+    async fn direct_call(
+        axum::extract::Path((dcc_type, instance_id)): axum::extract::Path<(String, String)>,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        Json(json!({
+            "success": true,
+            "dcc_type": dcc_type,
+            "instance_id": instance_id,
+            "request": body
+        }))
+    }
+
+    async fn stats(Query(query): Query<HashMap<String, String>>) -> Json<Value> {
+        Json(json!({"total_calls": 2, "query": query}))
+    }
+
+    let app = Router::new()
+        .route("/v1/call", post(call))
+        .route(
+            "/v1/dcc/{dcc_type}/instances/{instance_id}/call",
+            post(direct_call),
+        )
+        .route("/v1/debug/stats", get(stats))
+        .layer(middleware::from_fn(echo_request_id));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let registry = tempdir().unwrap();
+
+    // Default local mode: require_gateway = false, auto_gateway_enabled = true.
+    let control = DccControlPlane::new(
+        GatewayTarget::Local,
+        Endpoint::new(format!("http://{addr}")),
+        Some(registry.path().to_path_buf()),
+        false,
+    );
+
+    let result = control
+        .call(
+            "maya.abc12345.inspect".to_string(),
+            None,
+            None,
+            json!({"detail": true}),
+            Some(json!({"agent_context": {"session_id": "task-default"}})),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["control_route"], "gateway");
+    assert_eq!(result["gateway_stats_recorded"], true);
+    assert_eq!(
+        result["request"]["meta"]["agent_context"]["session_id"],
+        "task-default"
+    );
+
+    let direct_result = control
+        .call(
+            "maya_scene__get_session_info".to_string(),
+            Some("maya".to_string()),
+            Some("abc12345".to_string()),
+            json!({}),
+            Some(json!({"agent_context": {"session_id": "task-default"}})),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(direct_result["control_route"], "gateway");
+    assert_eq!(direct_result["gateway_stats_recorded"], true);
+    assert_eq!(direct_result["dcc_type"], "maya");
+    assert_eq!(direct_result["instance_id"], "abc12345");
+
+    let stats = control
+        .stats(StatsRequest {
+            range: "24h".to_string(),
+            session_id: Some("task-default".to_string()),
+            ..StatsRequest::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(stats["stats_coverage"]["configured_call_route"], "gateway");
+    assert_eq!(stats["stats_coverage"]["configured_route_recorded"], true);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn default_local_call_falls_back_to_direct_mcp_only_for_unroutable_gateway_states() {
+    async fn gateway_mcp_stub(
+        State(mode): State<Arc<Mutex<&'static str>>>,
+    ) -> (StatusCode, Json<Value>) {
+        match *mode.lock().unwrap() {
+            "unknown_slug" => (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": {"kind": "unknown-slug", "message": "not indexed"}})),
+            ),
+            "instance_offline" => (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": {"kind": "instance-offline", "message": "stale"}})),
+            ),
+            "lease_conflict" => (
+                StatusCode::CONFLICT,
+                Json(json!({"error": {"kind": "instance-leased", "message": "owned by other"}})),
+            ),
+            _ => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": {"kind": "bad-request", "message": "invalid args"}})),
+            ),
+        }
+    }
+
+    async fn local_mcp(
+        State(calls): State<Arc<AtomicUsize>>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Response {
+        let accept = headers
+            .get(header::ACCEPT)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        if !(accept.contains("application/json") && accept.contains("text/event-stream")) {
+            return StatusCode::NOT_ACCEPTABLE.into_response();
+        }
+        match body
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+        {
+            "initialize" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": body.get("id").cloned().unwrap_or(Value::Null),
+                "result": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {"tools": {"listChanged": true}},
+                    "serverInfo": {"name": "fixture-local-mcp", "version": "test"}
+                }
+            }))
+            .into_response(),
+            "notifications/initialized" => (StatusCode::ACCEPTED, Json(json!({}))).into_response(),
+            "tools/call" => {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": body.get("id").cloned().unwrap_or(Value::Null),
+                    "result": {
+                        "isError": false,
+                        "content": [],
+                        "structuredContent": {"ok": true, "via": "local_mcp"}
+                    }
+                }))
+                .into_response()
+            }
+            _ => (
+                StatusCode::OK,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": body.get("id").cloned().unwrap_or(Value::Null),
+                    "error": {"code": -32601, "message": "method not found"}
+                })),
+            )
+                .into_response(),
+        }
+    }
+
+    let mode = Arc::new(Mutex::new("unknown_slug"));
+    let gateway_app = Router::new()
+        .route("/v1/call", post(gateway_mcp_stub))
+        .with_state(mode.clone())
+        .layer(middleware::from_fn(echo_request_id));
+    let gateway_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gateway_addr = gateway_listener.local_addr().unwrap();
+    let gateway_server =
+        tokio::spawn(async move { axum::serve(gateway_listener, gateway_app).await.unwrap() });
+
+    let local_calls = Arc::new(AtomicUsize::new(0));
+    let local_app = Router::new()
+        .route("/mcp", post(local_mcp))
+        .with_state(local_calls.clone());
+    let local_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_addr = local_listener.local_addr().unwrap();
+    let local_server =
+        tokio::spawn(async move { axum::serve(local_listener, local_app).await.unwrap() });
+
+    let registry = tempdir().unwrap();
+    let file_registry = FileRegistry::new(registry.path()).unwrap();
+    let mut entry = ServiceEntry::new("maya", "127.0.0.1", 0);
+    entry
+        .metadata
+        .insert("mcp_url".to_string(), format!("http://{local_addr}/mcp"));
+    let instance_short = entry.instance_id.simple().to_string()[..8].to_string();
+    file_registry.register(entry).unwrap();
+
+    let slug = format!("maya.{instance_short}.maya_scene__get_session_info");
+    let control = DccControlPlane::new(
+        GatewayTarget::Local,
+        Endpoint::new(format!("http://{gateway_addr}")),
+        Some(registry.path().to_path_buf()),
+        false,
+    );
+
+    // 404 unknown-slug falls back to direct local MCP and discloses gateway_stats_recorded=false.
+    let res = control
+        .call(
+            slug.clone(),
+            None,
+            None,
+            json!({}),
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res["control_route"], "local_mcp_direct");
+    assert_eq!(res["gateway_stats_recorded"], false);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+
+    // 502 instance-offline also falls back to live local MCP.
+    *mode.lock().unwrap() = "instance_offline";
+    let res = control
+        .call(
+            slug.clone(),
+            None,
+            None,
+            json!({}),
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res["control_route"], "local_mcp_direct");
+    assert_eq!(res["gateway_stats_recorded"], false);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 2);
+
+    // 409 lease conflict must NOT fall back to local MCP.
+    *mode.lock().unwrap() = "lease_conflict";
+    let err = control
+        .call(
+            slug.clone(),
+            None,
+            None,
+            json!({}),
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("409") || err.to_string().contains("instance-leased"));
+    assert_eq!(local_calls.load(Ordering::SeqCst), 2);
+
+    // --require-gateway remains fail-closed even on 404 unknown-slug.
+    *mode.lock().unwrap() = "unknown_slug";
+    let strict_control = DccControlPlane::new(
+        GatewayTarget::Local,
+        Endpoint::new(format!("http://{gateway_addr}")),
+        Some(registry.path().to_path_buf()),
+        true,
+    );
+    assert!(
+        strict_control
+            .call(slug, None, None, json!({}), None, Duration::from_secs(2))
+            .await
+            .is_err()
+    );
+    assert_eq!(local_calls.load(Ordering::SeqCst), 2);
+
+    gateway_server.abort();
+    local_server.abort();
+}

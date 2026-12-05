@@ -33,10 +33,11 @@ Before any setup step, confirm:
 | `dccmcp health` fails | CLI auto-ensure could not start or reach the local loopback gateway | Inspect structured CLI output before endpoint/admin/update workflows |
 
 Local `dccmcp list` first ensures the machine-wide loopback gateway, then
-reads the FileRegistry directly. In the built-in `local` profile, `search`,
-`describe`, `load-skill`, `call`, `wait-ready`, and guarded `stop-instance` use
-the registered DCC instance's own MCP/readyz/safe-stop endpoints after the same
-gateway lifecycle check. Endpoint/admin/update workflows also auto-ensure a
+reads the FileRegistry directly. In the built-in `local` profile, `call`,
+`call --batch`, and `load-skill` route through the local gateway by default
+(with bounded direct MCP fallback), while `search`, `describe`, `wait-ready`,
+and guarded `stop-instance` use the registered DCC instance's own
+MCP/readyz/safe-stop endpoints after the same gateway lifecycle check. Endpoint/admin/update workflows also auto-ensure a
 machine-wide gateway daemon when they target loopback HTTP.
 Per-DCC adapters register themselves through their own sidecar/server runtime.
 For a continuing task, retain its original gateway, project, instance and

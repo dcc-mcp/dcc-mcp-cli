@@ -104,7 +104,7 @@ pub struct Args {
     /// Include maintenance metadata on call/list/search/describe (quiet by default).
     #[arg(long, global = true, conflicts_with = "no_update_maintenance")]
     show_maintenance: bool,
-    /// Require local agent-control calls to pass through the gateway for audit and stats.
+    /// Require local agent-control calls to pass through the gateway without direct MCP fallback.
     #[arg(
         long,
         global = true,
@@ -659,6 +659,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                 }
             };
             materialize_call_images(&mut result, &default_image_artifact_root());
+            warn_if_direct_local_call(&writer, &result);
             failed = !crate::application::local_control::call_result_succeeded(&result);
             if failed {
                 exit_code = ExitCode::GeneralError;
@@ -679,6 +680,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                 .call_batch(request, Duration::from_secs(effective_timeout.max(1)))
                 .await?;
             materialize_call_images(&mut result, &default_image_artifact_root());
+            warn_if_direct_local_call(&writer, &result);
             failed = !crate::application::local_control::call_result_succeeded(&result);
             if failed {
                 exit_code = ExitCode::GeneralError;
@@ -707,6 +709,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                 )
                 .await?;
             materialize_call_images(&mut result, &default_image_artifact_root());
+            warn_if_direct_local_call(&writer, &result);
             failed = !crate::application::local_control::call_result_succeeded(&result);
             if failed {
                 exit_code = ExitCode::GeneralError;
@@ -1195,6 +1198,19 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
         std::process::exit(exit_code.as_i32());
     }
     Ok(())
+}
+
+fn warn_if_direct_local_call(writer: &OutputWriter, result: &Value) {
+    if result.get("control_route").and_then(Value::as_str) == Some("local_mcp_direct")
+        || result
+            .get("gateway_stats_recorded")
+            .and_then(Value::as_bool)
+            == Some(false)
+    {
+        let _ = writer.diagnostic(
+            "warning: call used direct local MCP (local_mcp_direct) and was not recorded in gateway stats; omit --no-auto-gateway or pass --require-gateway --agent-session-id <id> to require gateway stats",
+        );
+    }
 }
 
 #[cfg(test)]
