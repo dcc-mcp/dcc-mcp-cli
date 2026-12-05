@@ -73,27 +73,7 @@ async fn search_local_inner(
 
     for entry in &entries {
         let payload = if let Some(query) = query.as_deref() {
-            let target_url = local_instance::discovery_mcp_url(entry)
-                .unwrap_or_else(|| local_instance::mcp_url(entry));
-            let search_result = mcp_call_tool(
-                &target_url,
-                "search_tools",
-                json!({
-                    "query": query,
-                    "dcc": entry.dcc_type,
-                    "limit": limit,
-                }),
-                None,
-            )
-            .await
-            .with_context(|| {
-                format!(
-                    "searching local {} instance {}",
-                    entry.dcc_type,
-                    local_instance::instance_short(entry)
-                )
-            })?;
-            call_result_payload(&search_result).unwrap_or(search_result)
+            search_entry_with_query(entry, query, limit).await?
         } else {
             let discovery_url = require_discovery_mcp_url(entry, "listing tools")?;
             let tools = list_mcp_tools(&discovery_url).await.with_context(|| {
@@ -120,6 +100,185 @@ async fn search_local_inner(
         "registry_dir": registry_dir,
         "query": request.query,
     }))
+}
+
+const CORE_META_TOOLS: &[&str] = &[
+    "list_roots",
+    "list_skills",
+    "get_skill_info",
+    "load_skill",
+    "unload_skill",
+    "search_skills",
+    "search_tools",
+    "activate_tool_group",
+    "deactivate_tool_group",
+    "list_tool_groups",
+    "register_tool",
+    "deregister_tool",
+    "list_dynamic_tools",
+];
+
+async fn search_entry_with_query(
+    entry: &ServiceEntry,
+    query: &str,
+    limit: usize,
+) -> anyhow::Result<Value> {
+    let target_url =
+        local_instance::discovery_mcp_url(entry).unwrap_or_else(|| local_instance::mcp_url(entry));
+    // Omit `dcc` here: `entries` is already filtered by `request.dcc_type`,
+    // and passing `entry.dcc_type` into `search_tools` causes the backend's
+    // `ToolRegistry::list_actions(dcc)` to drop loaded cross-DCC or untyped
+    // skills (for example skills whose SKILL.md omits `dcc`).
+    let search_call = mcp_call_tool(
+        &target_url,
+        "search_tools",
+        json!({
+            "query": query,
+            "limit": limit,
+        }),
+        None,
+    )
+    .await;
+
+    match search_call {
+        Ok(search_result) => {
+            let is_error = search_result
+                .get("isError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut payload = call_result_payload(&search_result).unwrap_or(search_result);
+            if !is_error && payload_has_tool_hits(&payload) {
+                return Ok(payload);
+            }
+            if let Some(discovery_url) = local_instance::discovery_mcp_url(entry)
+                && let Ok(tools) = list_mcp_tools(&discovery_url).await
+            {
+                let matched = filter_mcp_tools_by_query(tools, query, limit);
+                if !matched.is_empty() {
+                    if !is_error && let Some(obj) = payload.as_object_mut() {
+                        obj.insert("tools".to_string(), Value::Array(matched));
+                        return Ok(payload);
+                    }
+                    return Ok(json!({ "tools": matched }));
+                }
+            }
+            if is_error {
+                if local_instance::is_sidecar(entry)
+                    && local_instance::discovery_mcp_url(entry).is_none()
+                {
+                    return Err(require_discovery_mcp_url(entry, "searching tools").unwrap_err());
+                }
+                anyhow::bail!(
+                    "searching local {} instance {} failed: {}",
+                    entry.dcc_type,
+                    local_instance::instance_short(entry),
+                    payload
+                );
+            }
+            Ok(payload)
+        }
+        Err(err) => {
+            if is_method_not_found_mcp_error(&err) {
+                if let Some(discovery_url) = local_instance::discovery_mcp_url(entry) {
+                    let tools = list_mcp_tools(&discovery_url).await.with_context(|| {
+                        format!(
+                            "listing local {} instance {} tools",
+                            entry.dcc_type,
+                            local_instance::instance_short(entry)
+                        )
+                    })?;
+                    let matched = filter_mcp_tools_by_query(tools, query, limit);
+                    return Ok(json!({ "tools": matched }));
+                }
+                if local_instance::is_sidecar(entry) {
+                    return Err(require_discovery_mcp_url(entry, "searching tools").unwrap_err());
+                }
+            }
+            Err(err).with_context(|| {
+                format!(
+                    "searching local {} instance {}",
+                    entry.dcc_type,
+                    local_instance::instance_short(entry)
+                )
+            })
+        }
+    }
+}
+
+fn payload_has_tool_hits(payload: &Value) -> bool {
+    payload
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| !tools.is_empty())
+}
+
+fn is_method_not_found_mcp_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<dcc_mcp_client::McpClientError>()
+        .is_some_and(|mcp_err| {
+            matches!(
+                mcp_err,
+                dcc_mcp_client::McpClientError::JsonRpc { code: -32601, .. }
+            )
+        })
+}
+
+fn filter_mcp_tools_by_query(tools: Vec<Value>, query: &str, limit: usize) -> Vec<Value> {
+    let q_lower = query.trim().to_ascii_lowercase();
+    if q_lower.is_empty() {
+        return Vec::new();
+    }
+    let q_norm = q_lower.replace(['-', '_'], " ");
+    let words: Vec<&str> = q_norm
+        .split_whitespace()
+        .filter(|word| word.len() >= 2)
+        .collect();
+
+    let mut matched: Vec<Value> = tools
+        .into_iter()
+        .filter(|tool| {
+            let Some(name) = tool.get("name").and_then(Value::as_str) else {
+                return false;
+            };
+            if CORE_META_TOOLS.contains(&name)
+                || name.starts_with("__skill__")
+                || name.starts_with("__group__")
+            {
+                return false;
+            }
+            let description = tool
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let skill_name = tool
+                .pointer("/_meta/dcc/skill_name")
+                .or_else(|| tool.pointer("/_meta/skill_name"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let prop_names = tool
+                .pointer("/inputSchema/properties")
+                .and_then(Value::as_object)
+                .map(|props| props.keys().cloned().collect::<Vec<_>>().join(" "))
+                .unwrap_or_default();
+            let haystack_raw =
+                format!("{name} {description} {skill_name} {prop_names}").to_ascii_lowercase();
+            let haystack_norm = haystack_raw.replace(['-', '_'], " ");
+            if words.len() >= 2 {
+                words
+                    .iter()
+                    .all(|word| haystack_raw.contains(word) || haystack_norm.contains(word))
+            } else {
+                haystack_raw.contains(&q_lower) || haystack_norm.contains(q_norm.trim())
+            }
+        })
+        .collect();
+
+    matched.sort_by(|left, right| {
+        left.get("name")
+            .and_then(Value::as_str)
+            .cmp(&right.get("name").and_then(Value::as_str))
+    });
+    matched.truncate(limit);
+    matched
 }
 
 pub async fn describe_local(registry_dir: PathBuf, tool_slug: String) -> anyhow::Result<Value> {
@@ -750,7 +909,10 @@ fn is_legacy_bare_tool_envelope(value: &Value) -> bool {
 }
 
 pub(crate) fn call_result_payload(result: &Value) -> Option<Value> {
-    if let Some(value) = result.get("structuredContent") {
+    if let Some(value) = result
+        .get("structuredContent")
+        .filter(|value| !value.is_null())
+    {
         return Some(value.clone());
     }
     result
@@ -1044,5 +1206,380 @@ mod tests {
             require_discovery_mcp_url(&entry, "listing tools").unwrap(),
             "http://127.0.0.1:18081/mcp"
         );
+    }
+
+    #[test]
+    fn call_result_payload_ignores_null_structured_content() {
+        let payload = call_result_payload(&json!({
+            "structuredContent": null,
+            "content": [{"type": "text", "text": r#"{"total":1,"tools":[{"name":"echo"}]}"#}],
+            "isError": false
+        }))
+        .expect("payload from content text");
+        assert_eq!(payload["total"], 1);
+        assert_eq!(payload["tools"][0]["name"], "echo");
+    }
+
+    #[tokio::test]
+    async fn local_search_omits_dcc_filter_so_untyped_loaded_skills_are_found() {
+        use std::sync::{Arc, Mutex};
+
+        use axum::Json;
+        use axum::Router;
+        use axum::extract::State;
+        use axum::http::{HeaderMap, StatusCode, header};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::post;
+        use dcc_mcp_transport::discovery::file_registry::FileRegistry;
+        use tempfile::TempDir;
+
+        #[derive(Clone, Default)]
+        struct Capture {
+            search_args: Arc<Mutex<Vec<Value>>>,
+        }
+
+        async fn mcp_handler(
+            State(state): State<Capture>,
+            headers: HeaderMap,
+            Json(body): Json<Value>,
+        ) -> Response {
+            let accept = headers
+                .get(header::ACCEPT)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default();
+            if !(accept.contains("application/json") && accept.contains("text/event-stream")) {
+                return StatusCode::NOT_ACCEPTABLE.into_response();
+            }
+            match body
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+            {
+                "initialize" => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": body.get("id").cloned().unwrap_or(Value::Null),
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {"tools": {"listChanged": true}},
+                        "serverInfo": {"name": "mock-dcc", "version": "0.1.0"}
+                    }
+                }))
+                .into_response(),
+                "notifications/initialized" => {
+                    (StatusCode::ACCEPTED, Json(json!({}))).into_response()
+                }
+                "tools/call" => {
+                    let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
+                    let arguments = params
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    state
+                        .search_args
+                        .lock()
+                        .expect("search_args")
+                        .push(arguments.clone());
+                    // Mirror `dcc-mcp-http-server`'s `ToolRegistry::list_actions(dcc)`:
+                    // an untyped/cross-DCC loaded skill has `meta.dcc = ""` and is
+                    // dropped whenever `arguments["dcc"]` is set to `"mock"`.
+                    let dcc_filter = arguments.get("dcc").and_then(Value::as_str);
+                    let tools = if dcc_filter.is_some_and(|dcc| !dcc.is_empty()) {
+                        vec![]
+                    } else {
+                        vec![json!({
+                            "kind": "tool",
+                            "name": "test_echo__echo",
+                            "description": "Echo input text",
+                            "dcc": "",
+                            "skill_name": "test-echo",
+                            "enabled": true
+                        })]
+                    };
+                    let payload = json!({
+                        "total": tools.len(),
+                        "tools": tools,
+                        "skill_candidates": []
+                    });
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": body.get("id").cloned().unwrap_or(Value::Null),
+                        "result": {
+                            "isError": false,
+                            "content": [{"type": "text", "text": payload.to_string()}]
+                        }
+                    }))
+                    .into_response()
+                }
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+
+        let state = Capture::default();
+        let app = Router::new()
+            .route("/mcp", post(mcp_handler))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let registry_dir = TempDir::new().unwrap();
+        let file_registry = FileRegistry::new(registry_dir.path()).unwrap();
+        let mut entry = ServiceEntry::new("mock", "127.0.0.1", 0);
+        entry
+            .metadata
+            .insert("mcp_url".to_string(), format!("http://{addr}/mcp"));
+        file_registry.register(entry).unwrap();
+
+        let result = search_local(
+            registry_dir.path().to_path_buf(),
+            SearchRequest {
+                query: Some("echo".to_string()),
+                dcc_type: None,
+                instance_id: None,
+                limit: Some(25),
+                gateway_only: None,
+            },
+        )
+        .await
+        .expect("local search succeeds");
+
+        let recorded_args = state.search_args.lock().expect("recorded args");
+        assert_eq!(recorded_args.len(), 1);
+        assert!(
+            recorded_args[0].get("dcc").is_none(),
+            "search_tools on a selected instance must not pass dcc filter: {}",
+            recorded_args[0]
+        );
+        assert_eq!(result["source"], "local_mcp");
+        assert_eq!(result["total"], 1);
+        assert_eq!(result["hits"][0]["backend_tool"], "test_echo__echo");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn local_search_falls_back_to_tools_list_when_search_tools_returns_empty() {
+        use axum::Json;
+        use axum::Router;
+        use axum::http::{HeaderMap, StatusCode, header};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::post;
+        use dcc_mcp_transport::discovery::file_registry::FileRegistry;
+        use tempfile::TempDir;
+
+        async fn mcp_handler(headers: HeaderMap, Json(body): Json<Value>) -> Response {
+            let accept = headers
+                .get(header::ACCEPT)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default();
+            if !(accept.contains("application/json") && accept.contains("text/event-stream")) {
+                return StatusCode::NOT_ACCEPTABLE.into_response();
+            }
+            match body
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+            {
+                "initialize" => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": body.get("id").cloned().unwrap_or(Value::Null),
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {"tools": {"listChanged": true}},
+                        "serverInfo": {"name": "mock-dcc", "version": "0.1.0"}
+                    }
+                }))
+                .into_response(),
+                "notifications/initialized" => {
+                    (StatusCode::ACCEPTED, Json(json!({}))).into_response()
+                }
+                "tools/list" => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": body.get("id").cloned().unwrap_or(Value::Null),
+                    "result": {
+                        "tools": [
+                            {
+                                "name": "search_tools",
+                                "description": "Search tools",
+                                "inputSchema": {"type": "object"}
+                            },
+                            {
+                                "name": "load_skill",
+                                "description": "Load a skill",
+                                "inputSchema": {"type": "object"}
+                            },
+                            {
+                                "name": "test_echo__echo",
+                                "description": "Echo input payload",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {"message": {"type": "string"}}
+                                }
+                            }
+                        ]
+                    }
+                }))
+                .into_response(),
+                "tools/call" => {
+                    let payload = json!({
+                        "total": 0,
+                        "tools": [],
+                        "skill_candidates": []
+                    });
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": body.get("id").cloned().unwrap_or(Value::Null),
+                        "result": {
+                            "isError": false,
+                            "content": [{"type": "text", "text": payload.to_string()}]
+                        }
+                    }))
+                    .into_response()
+                }
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+
+        let app = Router::new().route("/mcp", post(mcp_handler));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let registry_dir = TempDir::new().unwrap();
+        let file_registry = FileRegistry::new(registry_dir.path()).unwrap();
+        let mut entry = ServiceEntry::new("mock", "127.0.0.1", 0);
+        entry
+            .metadata
+            .insert("mcp_url".to_string(), format!("http://{addr}/mcp"));
+        file_registry.register(entry).unwrap();
+
+        let by_hyphenated_skill = search_local(
+            registry_dir.path().to_path_buf(),
+            SearchRequest {
+                query: Some("test-echo".to_string()),
+                dcc_type: None,
+                instance_id: None,
+                limit: Some(25),
+                gateway_only: None,
+            },
+        )
+        .await
+        .expect("fallback search finds hyphenated skill tool");
+        assert_eq!(by_hyphenated_skill["total"], 1);
+        assert_eq!(
+            by_hyphenated_skill["hits"][0]["backend_tool"],
+            "test_echo__echo"
+        );
+
+        let meta_query = search_local(
+            registry_dir.path().to_path_buf(),
+            SearchRequest {
+                query: Some("load_skill".to_string()),
+                dcc_type: None,
+                instance_id: None,
+                limit: Some(25),
+                gateway_only: None,
+            },
+        )
+        .await
+        .expect("meta query succeeds");
+        assert_eq!(
+            meta_query["total"], 0,
+            "fallback must exclude core server meta-tools: {meta_query}"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn local_search_falls_back_to_tools_list_on_method_not_found() {
+        use axum::Json;
+        use axum::Router;
+        use axum::http::{HeaderMap, StatusCode, header};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::post;
+        use dcc_mcp_transport::discovery::file_registry::FileRegistry;
+        use tempfile::TempDir;
+
+        async fn mcp_handler(headers: HeaderMap, Json(body): Json<Value>) -> Response {
+            let accept = headers
+                .get(header::ACCEPT)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default();
+            if !(accept.contains("application/json") && accept.contains("text/event-stream")) {
+                return StatusCode::NOT_ACCEPTABLE.into_response();
+            }
+            match body
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+            {
+                "initialize" => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": body.get("id").cloned().unwrap_or(Value::Null),
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {"tools": {"listChanged": true}},
+                        "serverInfo": {"name": "minimal-mcp", "version": "0.1.0"}
+                    }
+                }))
+                .into_response(),
+                "notifications/initialized" => {
+                    (StatusCode::ACCEPTED, Json(json!({}))).into_response()
+                }
+                "tools/list" => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": body.get("id").cloned().unwrap_or(Value::Null),
+                    "result": {
+                        "tools": [{
+                            "name": "test_echo__echo",
+                            "description": "Echo input payload",
+                            "inputSchema": {"type": "object"}
+                        }]
+                    }
+                }))
+                .into_response(),
+                "tools/call" => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": body.get("id").cloned().unwrap_or(Value::Null),
+                    "error": {
+                        "code": -32601,
+                        "message": "search_tools not supported"
+                    }
+                }))
+                .into_response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+
+        let app = Router::new().route("/mcp", post(mcp_handler));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let registry_dir = TempDir::new().unwrap();
+        let file_registry = FileRegistry::new(registry_dir.path()).unwrap();
+        let mut entry = ServiceEntry::new("mock", "127.0.0.1", 0);
+        entry
+            .metadata
+            .insert("mcp_url".to_string(), format!("http://{addr}/mcp"));
+        file_registry.register(entry).unwrap();
+
+        let result = search_local(
+            registry_dir.path().to_path_buf(),
+            SearchRequest {
+                query: Some("echo".to_string()),
+                dcc_type: None,
+                instance_id: None,
+                limit: Some(25),
+                gateway_only: None,
+            },
+        )
+        .await
+        .expect("fallback on -32601 succeeds");
+        assert_eq!(result["total"], 1);
+        assert_eq!(result["hits"][0]["backend_tool"], "test_echo__echo");
+
+        server.abort();
     }
 }
