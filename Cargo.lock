@@ -820,7 +820,7 @@ dependencies = [
  "parking_lot",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "thiserror",
  "tracing",
  "uuid",
@@ -832,7 +832,7 @@ name = "dcc-mcp-attestation"
 version = "0.22.2"
 source = "git+https://github.com/dcc-mcp/dcc-mcp-core.git?tag=v0.22.2#696e96494ecb779b6052f0dd4bf5e90dd6bf324b"
 dependencies = [
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "sigstore-verify",
  "thiserror",
  "workspace-hack",
@@ -905,7 +905,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tar",
  "tempfile",
  "thiserror",
@@ -1225,7 +1225,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "thiserror",
  "tokio",
  "workspace-hack",
@@ -1241,7 +1241,7 @@ dependencies = [
  "rmp-serde",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "thiserror",
  "uuid",
  "workspace-hack",
@@ -1359,7 +1359,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "thiserror",
  "tracing",
  "uuid",
@@ -1399,7 +1399,7 @@ dependencies = [
  "reqwest 0.13.5",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1437,7 +1437,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "thiserror",
  "tokio",
  "tokio-util",
@@ -3909,7 +3909,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "sse-stream",
  "thiserror",
  "tokio",
@@ -4323,9 +4323,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
