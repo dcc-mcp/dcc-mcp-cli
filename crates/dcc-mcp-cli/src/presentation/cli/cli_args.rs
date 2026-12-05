@@ -54,6 +54,11 @@ pub(crate) enum Command {
         #[arg(long = "path")]
         paths: Vec<PathBuf>,
     },
+    /// First-run onboarding: inspect (default) or install (`--yes`) the
+    /// server, dcc-cua, optional dcc-buddy and confirmed DCC adapters.
+    Setup(crate::presentation::setup_cmd::SetupArgs),
+    /// Stream gateway lifecycle hook events (`/v1/events`) as NDJSON for automation.
+    Events(crate::presentation::setup_cmd::EventsArgs),
 
     /// Run health + MCP + REST smoke checks against a service.
     Smoke {
