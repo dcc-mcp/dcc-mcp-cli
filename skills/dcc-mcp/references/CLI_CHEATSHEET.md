@@ -21,16 +21,26 @@ dccmcp mcp prompts list --url http://127.0.0.1:9765/mcp
 
 ## CLI setup
 
+`pip install dcc-mcp-core` does **not** provide `dccmcp`. Install the CLI
+separately via PyPI (`dcc-mcp-cli`; there is no `dccmcp` package on PyPI) or a
+standalone installer. `dcc-mcp-cli` versions independently from `dcc-mcp-core`
+(`0.23.4` pairs with `dcc-mcp-core==0.22.5`; there is no
+`dcc-mcp-cli==0.22.5`).
+
 If `dccmcp` is missing, obtain user consent before installing the latest
 official release:
 
 ```bash
-# Linux/macOS
+# Python / PyPI (installs both `dccmcp` and `dcc-mcp-cli`)
+pip install dcc-mcp-cli
+# or: uv tool install dcc-mcp-cli
+
+# Linux/macOS standalone installer
 curl -fL https://raw.githubusercontent.com/dcc-mcp/dcc-mcp-cli/main/scripts/install-cli.sh -o install-cli.sh
 cat install-cli.sh
 sh ./install-cli.sh
 
-# Windows PowerShell
+# Windows PowerShell standalone installer
 Invoke-WebRequest https://raw.githubusercontent.com/dcc-mcp/dcc-mcp-cli/main/scripts/install-cli.ps1 -OutFile .\install-cli.ps1
 Get-Content -Raw .\install-cli.ps1
 & .\install-cli.ps1
@@ -86,6 +96,9 @@ vx python scripts/dcc_gateway.py --ensure-cli list
 | `dccmcp gateway daemon restart` | Stop the pidfile-tracked daemon, then start it again with the same persistent default |
 | `dccmcp gateway daemon stop` | Stop the pidfile-tracked local daemon |
 | `dccmcp gateway daemon status` | Explicit local daemon lifecycle check with registry dir, PID file, health URL, and CLI version |
+| `dccmcp components status dcc-buddy` | Check installed `dcc-buddy-daemon` / `dcc-buddy` companion component status (parallel to `dcc-cua`) |
+| `dccmcp components ensure dcc-buddy` | Install or repair `dcc-buddy-daemon` on demand (consent-gated; connects gateway/CLI/adapters to **DCC Buddy**) |
+| `dcc-buddy status --json` | Query the running `dcc-buddy-daemon` Protocol v2 state (`\\.\pipe\dcc-buddy-v1` / `~/.dcc-mcp/buddy.sock`; `< 2 ns` no-op on producers when absent or `DCC_BUDDY_DISABLE=1`) |
 | `dccmcp list --pretty` (or `python scripts/dcc_gateway.py --pretty list`) | Human-readable JSON |
 
 ## Capability workflow
@@ -94,8 +107,9 @@ vx python scripts/dcc_gateway.py --ensure-cli list
 |---------|---------|
 | `dccmcp search --query sphere --dcc-type maya --limit 20` | Find tools |
 | `dccmcp describe <slug>` | Inspect schema |
-| `dccmcp call <slug> --json '{"radius":2}' --meta-json '{"agent_context":{"session_id":"task-42"}}'` | Invoke one tool with a stable task-scoped stats identifier |
-| `dccmcp call <slug> --json '{"radius":2}' --meta-json '{"lease_owner":"workflow-42","agent_context":{"session_id":"task-42"}}'` | Invoke a tool on an instance leased by this workflow |
+| `dccmcp call <slug> --agent-session-id task-42 --json '{"radius":2}'` | Invoke one tool through the local gateway by default with a stable task-scoped stats identifier |
+| `dccmcp call <slug> --require-gateway --agent-session-id task-42 --json '{"radius":2}'` | Require gateway routing without falling back to `local_mcp_direct` |
+| `dccmcp call <slug> --agent-session-id task-42 --json '{"radius":2}' --meta-json '{"lease_owner":"workflow-42"}'` | Invoke a tool on an instance leased by this workflow |
 
 `discover` reports host installations, while `dcc-types` reports the release
 catalog. Entries include
@@ -111,8 +125,13 @@ After acceptance, query only the task scope:
 dccmcp stats --range 24h --dcc-type maya --session-id task-42
 ```
 
-Gateway stats are aggregate evidence and may not include direct local calls. A
-`total_calls` value of `0` means there is no telemetry evidence. Feed the JSON
+Default `dccmcp call` routes through the local gateway when auto-gateway is enabled
+(`control_route="gateway"`, `gateway_stats_recorded=true`). Direct local MCP
+calls (`local_mcp_direct`, e.g. under `--no-auto-gateway` or fallback) emit a
+stderr warning, set `gateway_stats_recorded=false`, and are listed under
+`stats_coverage.excluded_control_routes`. Add `--require-gateway` when a workflow
+must fail closed rather than fall back. A `total_calls` value of `0` means there
+is no telemetry evidence. Feed the JSON
 plus bounded task and validation summaries to the `review_skill_improvement`
 prompt in `dcc-mcp-skills-creator`; do not include raw prompts, secrets, private
 paths, or full tool payloads.
