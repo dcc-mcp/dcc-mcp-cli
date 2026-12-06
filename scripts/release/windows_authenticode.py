@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -33,6 +34,20 @@ import zipfile
 PE_EXTENSIONS = (".exe", ".dll", ".pyd")
 DEFAULT_TIMESTAMP_URL = "http://timestamp.digicert.com"
 AZURE_TIMESTAMP_URL = "http://timestamp.acs.microsoft.com"
+PAYLOAD_MANIFEST = "payload.json"
+PAYLOAD_DIR_NAME = "_payload"
+RFC3161_PROTOCOL = "RFC3161"
+LEGACY_TIMESTAMP_PROTOCOL = "Authenticode"
+UNKNOWN_TIMESTAMP_PROTOCOL = "unknown"
+NO_TIMESTAMP_PROTOCOL = "none"
+_RFC3161_RE = re.compile(
+    r"timestamp\s+protocol\s*:\s*rfc\s*3161|1\.3\.6\.1\.4\.1\.311\.3\.3\.1",
+    re.IGNORECASE,
+)
+_LEGACY_TIMESTAMP_RE = re.compile(
+    r"timestamp\s+protocol\s*:\s*authenticode|1\.3\.6\.1\.4\.1\.311\.3\.2\.1",
+    re.IGNORECASE,
+)
 
 
 class AuthenticodeError(RuntimeError):
@@ -72,6 +87,7 @@ class PeSignatureStatus:
     signer_subject: str | None
     signer_thumbprint: str | None
     has_timestamp: bool
+    timestamp_protocol: str = UNKNOWN_TIMESTAMP_PROTOCOL
 
 
 def _is_pe_filename(name: str) -> bool:
@@ -242,6 +258,46 @@ def find_signtool() -> Path:
     raise AuthenticodeError("signtool.exe not found on PATH or under Windows Kits 10")
 
 
+def classify_timestamp_protocol(timestamp_text: str | None) -> str:
+    """Classify the timestamp protocol reported by ``signtool verify``.
+
+    ``Get-AuthenticodeSignature.TimeStamperCertificate`` only proves that a
+    timestamp token exists; it does not distinguish RFC 3161 from the legacy
+    Authenticode protocol. ``signtool verify /v`` reports the protocol in its
+    verbose output, which is the source used here.
+
+    Args:
+        timestamp_text: Verbose ``signtool verify`` output, or ``None`` when no
+            output was produced.
+
+    Returns:
+        ``RFC3161``, ``Authenticode``, ``unknown`` or ``none`` (no token).
+
+    """
+    if not timestamp_text:
+        return NO_TIMESTAMP_PROTOCOL
+    if _RFC3161_RE.search(timestamp_text):
+        return RFC3161_PROTOCOL
+    if _LEGACY_TIMESTAMP_RE.search(timestamp_text):
+        return LEGACY_TIMESTAMP_PROTOCOL
+    return UNKNOWN_TIMESTAMP_PROTOCOL
+
+
+def _signtool_timestamp_output(path: Path) -> str:
+    """Return verbose ``signtool verify`` output for timestamp protocol checks."""
+    try:
+        signtool = find_signtool()
+    except AuthenticodeError:
+        return ""
+    proc = subprocess.run(
+        [str(signtool), "verify", "/v", "/pa", str(path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return f"{proc.stdout}\n{proc.stderr}"
+
+
 def _run_powershell_json(script: str) -> object:
     pwsh = shutil.which("pwsh") or shutil.which("powershell")
     if not pwsh:
@@ -289,13 +345,20 @@ def verify_pe_signature(
     if not isinstance(data, dict):
         raise SignatureVerificationError(f"Unexpected verification payload for {path}")
 
+    has_timestamp = bool(data.get("HasTimestamp"))
+    timestamp_protocol = (
+        classify_timestamp_protocol(_signtool_timestamp_output(path))
+        if has_timestamp
+        else NO_TIMESTAMP_PROTOCOL
+    )
     status = PeSignatureStatus(
         path=str(path),
         status=str(data.get("Status") or ""),
         status_message=str(data.get("StatusMessage") or ""),
         signer_subject=data.get("SignerSubject"),
         signer_thumbprint=data.get("SignerThumbprint"),
-        has_timestamp=bool(data.get("HasTimestamp")),
+        has_timestamp=has_timestamp,
+        timestamp_protocol=timestamp_protocol,
     )
     if status.status != "Valid":
         raise SignatureVerificationError(
@@ -303,7 +366,12 @@ def verify_pe_signature(
         )
     if require_timestamp and not status.has_timestamp:
         raise SignatureVerificationError(
-            f"{path.name}: Authenticode signature is missing an RFC 3161 timestamp"
+            f"{path.name}: Authenticode signature is missing a timestamp"
+        )
+    if require_timestamp and status.timestamp_protocol != RFC3161_PROTOCOL:
+        raise SignatureVerificationError(
+            f"{path.name}: timestamp protocol is {status.timestamp_protocol!r}, "
+            f"RFC 3161 is required"
         )
     if expected_publisher and expected_publisher not in (status.signer_subject or ""):
         raise SignatureVerificationError(
@@ -536,6 +604,92 @@ def verify_wheel_record(wheel_path: Path) -> list[str]:
     return errors
 
 
+def _wheel_pe_members(unpack_dir: Path, extract_dir: Path) -> list[tuple[str, Path]]:
+    """Return signed PE members of a wheel, following staged payload archives.
+
+    The CLI wrapper wheel embeds a release ZIP under ``_payload`` and records
+    the executable member name in ``payload.json``. A flat scan of the unpacked
+    wheel finds no PE file because the executable only exists inside that ZIP;
+    verifying the wrong layer would let an unsigned binary pass a release gate.
+    The referenced member is extracted to ``extract_dir`` (outside the wheel
+    tree) so it can be checked like a standalone binary without contaminating
+    RECORD recomputation or wheel repacking.
+
+    Args:
+        unpack_dir: Directory holding the unpacked wheel.
+        extract_dir: Directory to receive PEs extracted from payload archives.
+
+    Returns:
+        Sorted ``(member_name, path)`` pairs for each PE that must be signed.
+
+    """
+    members: dict[str, Path] = {
+        pe.relative_to(unpack_dir).as_posix(): pe
+        for pe in discover_pe_files(unpack_dir)
+    }
+    payload = _wheel_payload_archive(unpack_dir)
+    if payload is not None:
+        archive, member_name = payload
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        target = extract_dir / Path(member_name).name
+        with zipfile.ZipFile(str(archive), "r") as zf:
+            try:
+                with zf.open(member_name) as source, target.open("wb") as out:
+                    shutil.copyfileobj(source, out)
+            except KeyError as exc:
+                raise SignatureVerificationError(
+                    f"wheel payload archive {archive.name!r} does not contain "
+                    f"member {member_name!r}"
+                ) from exc
+        members[member_name] = target
+    return sorted(members.items())
+
+
+def _wheel_payload_archive(unpack_dir: Path) -> tuple[Path, str] | None:
+    """Return ``(archive_path, member_name)`` for an embedded wheel payload."""
+    manifests = sorted(
+        p for p in unpack_dir.rglob(PAYLOAD_MANIFEST) if p.parent.name == PAYLOAD_DIR_NAME
+    )
+    for manifest in manifests:
+        try:
+            payload = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise SignatureVerificationError(
+                f"cannot read wheel payload manifest {manifest.name}: {exc}"
+            ) from exc
+        archive_name = payload.get("archive")
+        member_name = payload.get("member")
+        if not isinstance(archive_name, str) or not isinstance(member_name, str):
+            continue
+        if not _is_pe_filename(member_name):
+            continue
+        archive = manifest.parent / archive_name
+        if not archive.is_file():
+            raise SignatureVerificationError(
+                f"wheel payload archive {archive_name!r} referenced by "
+                f"{manifest.name} is missing"
+            )
+        return archive, member_name
+    return None
+
+
+def _replace_zip_member(archive: Path, member: str, data: bytes) -> None:
+    """Replace one member of a ZIP archive while preserving the others."""
+    tmp_archive = archive.with_suffix(archive.suffix + ".tmp")
+    with zipfile.ZipFile(str(archive), "r") as src:
+        infos = src.infolist()
+        payload = {info.filename: src.read(info.filename) for info in infos}
+    if member not in payload:
+        raise SignatureVerificationError(
+            f"wheel payload archive {archive.name!r} does not contain member {member!r}"
+        )
+    payload[member] = data
+    with zipfile.ZipFile(str(tmp_archive), "w", zipfile.ZIP_DEFLATED) as dst:
+        for info in infos:
+            dst.writestr(info, payload[info.filename])
+    tmp_archive.replace(archive)
+
+
 def _repack_zip_from_dir(source_dir: Path, archive_path: Path) -> None:
     tmp_archive = archive_path.with_suffix(archive_path.suffix + ".tmp")
     with zipfile.ZipFile(str(tmp_archive), "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -571,20 +725,27 @@ def sign_and_verify_wheel(
         unpack_dir = Path(tmp) / "wheel"
         with zipfile.ZipFile(str(wheel_path), "r") as zf:
             zf.extractall(str(unpack_dir))
-        pe_files = discover_pe_files(unpack_dir)
-        if expect_pe and not pe_files:
+        pe_members = _wheel_pe_members(unpack_dir, Path(tmp) / "embedded")
+        if expect_pe and not pe_members:
             raise SignatureVerificationError(
                 f"{wheel_path.name}: expected at least one Windows PE file, found none"
             )
 
-        if pe_files:
+        if pe_members:
             if config is None:
                 if require_signing:
                     raise MissingSigningIdentityError(
                         _missing_identity_message(wheel_path.name)
                     )
             else:
-                sign_pe_files(pe_files, config)
+                pe_paths = [path for _member, path in pe_members]
+                sign_pe_files(pe_paths, config)
+                payload = _wheel_payload_archive(unpack_dir)
+                if payload is not None:
+                    archive, member_name = payload
+                    for member, path in pe_members:
+                        if member == member_name:
+                            _replace_zip_member(archive, member, path.read_bytes())
                 recompute_wheel_record(unpack_dir)
                 _repack_zip_from_dir(unpack_dir, wheel_path)
 
@@ -616,13 +777,13 @@ def verify_wheel(
         unpack_dir = Path(tmp) / "wheel"
         with zipfile.ZipFile(str(wheel_path), "r") as zf:
             zf.extractall(str(unpack_dir))
-        pe_files = discover_pe_files(unpack_dir)
-        if expect_pe and not pe_files:
+        pe_members = _wheel_pe_members(unpack_dir, Path(tmp) / "embedded")
+        if expect_pe and not pe_members:
             raise SignatureVerificationError(
                 f"{wheel_path.name}: expected at least one Windows PE file, found none"
             )
         if require_signing:
-            for pe in pe_files:
+            for member, pe in pe_members:
                 status = verify_pe_signature(
                     pe,
                     expected_publisher=expected_publisher,
@@ -631,16 +792,17 @@ def verify_wheel(
                 )
                 verified.append(
                     {
-                        "member": pe.relative_to(unpack_dir).as_posix(),
+                        "member": member,
                         "status": status.status,
                         "signer_subject": status.signer_subject,
                         "signer_thumbprint": status.signer_thumbprint,
                         "has_timestamp": status.has_timestamp,
+                        "timestamp_protocol": status.timestamp_protocol,
                     }
                 )
     return {
         "artifact": wheel_path.name,
-        "pe_count": len(pe_files),
+        "pe_count": len(pe_members),
         "signed_verified": require_signing,
         "verified_pes": verified,
     }
@@ -675,6 +837,7 @@ def sign_and_verify_pe(
         "signer_subject": status.signer_subject,
         "signer_thumbprint": status.signer_thumbprint,
         "has_timestamp": status.has_timestamp,
+        "timestamp_protocol": status.timestamp_protocol,
     }
 
 
@@ -714,6 +877,7 @@ def verify_zip_pes(
                         "signer_subject": status.signer_subject,
                         "signer_thumbprint": status.signer_thumbprint,
                         "has_timestamp": status.has_timestamp,
+                        "timestamp_protocol": status.timestamp_protocol,
                     }
                 )
     return {
@@ -802,6 +966,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "artifact": target.name,
                             "status": status.status,
                             "has_timestamp": status.has_timestamp,
+                            "timestamp_protocol": status.timestamp_protocol,
                         }
                     )
                 else:

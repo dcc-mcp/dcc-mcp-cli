@@ -96,13 +96,31 @@ jobs:
           cp "$output_dir/dcc-mcp-cli${{ matrix.executable_suffix }}" "dcc-mcp-cli-${{ matrix.platform }}${{ matrix.executable_suffix }}"
       - name: Sign Windows CLI binaries
         if: runner.os == 'Windows'
+        env:
+          WINDOWS_SIGNING_PROVIDER: ${{ vars.WINDOWS_SIGNING_PROVIDER }}
+          WINDOWS_SIGNING_PUBLISHER: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
+          WINDOWS_SIGNING_THUMBPRINT: ${{ vars.WINDOWS_SIGNING_THUMBPRINT }}
+          WINDOWS_SIGNING_TIMESTAMP_URL: ${{ vars.WINDOWS_SIGNING_TIMESTAMP_URL }}
+          WINDOWS_SIGNING_PFX_BASE64: ${{ secrets.WINDOWS_SIGNING_PFX_BASE64 }}
+          WINDOWS_SIGNING_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PFX_PASSWORD }}
+          WINDOWS_SIGNING_CERT_THUMBPRINT: ${{ secrets.WINDOWS_SIGNING_CERT_THUMBPRINT }}
+          WINDOWS_SIGNING_MACHINE_STORE: ${{ vars.WINDOWS_SIGNING_MACHINE_STORE }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+          AZURE_SIGNING_DLIB: ${{ vars.AZURE_SIGNING_DLIB }}
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
         shell: bash
         run: |
           set -euo pipefail
           python scripts/release/windows_authenticode.py sign-pe \
             "dccmcp-${{ matrix.platform }}${{ matrix.executable_suffix }}" \
             "dcc-mcp-cli-${{ matrix.platform }}${{ matrix.executable_suffix }}" \
-            --require-signing
+            --require-signing \
+            --publisher "${WINDOWS_SIGNING_PUBLISHER:-}"
       - name: Verify both CLI names start on Ubuntu 22.04
         if: runner.os == 'Linux'
         run: |
@@ -189,19 +207,43 @@ jobs:
         if: runner.os == 'Windows'
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          WINDOWS_SIGNING_PROVIDER: ${{ vars.WINDOWS_SIGNING_PROVIDER }}
+          WINDOWS_SIGNING_PUBLISHER: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
+          WINDOWS_SIGNING_THUMBPRINT: ${{ vars.WINDOWS_SIGNING_THUMBPRINT }}
+          WINDOWS_SIGNING_TIMESTAMP_URL: ${{ vars.WINDOWS_SIGNING_TIMESTAMP_URL }}
+          WINDOWS_SIGNING_PFX_BASE64: ${{ secrets.WINDOWS_SIGNING_PFX_BASE64 }}
+          WINDOWS_SIGNING_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PFX_PASSWORD }}
+          WINDOWS_SIGNING_CERT_THUMBPRINT: ${{ secrets.WINDOWS_SIGNING_CERT_THUMBPRINT }}
+          WINDOWS_SIGNING_MACHINE_STORE: ${{ vars.WINDOWS_SIGNING_MACHINE_STORE }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+          AZURE_SIGNING_DLIB: ${{ vars.AZURE_SIGNING_DLIB }}
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
         shell: bash
         run: |
           set -euo pipefail
           version="${RELEASE_TAG#v}"
+          verify_args=()
+          if [ -n "${WINDOWS_SIGNING_PUBLISHER:-}" ]; then
+            verify_args+=(--publisher "$WINDOWS_SIGNING_PUBLISHER")
+          fi
+          if [ -n "${WINDOWS_SIGNING_THUMBPRINT:-}" ]; then
+            verify_args+=(--thumbprint "$WINDOWS_SIGNING_THUMBPRINT")
+          fi
           python scripts/release/windows_authenticode.py verify-pe \
             "dccmcp-${{ matrix.platform }}${{ matrix.executable_suffix }}" \
             "dcc-mcp-cli-${{ matrix.platform }}${{ matrix.executable_suffix }}" \
-            --require-signing
+            --require-signing "${verify_args[@]}"
           python scripts/release/windows_authenticode.py verify-zip \
             "dccmcp-${version}-${{ matrix.platform }}.zip" \
             "dcc-mcp-cli-${version}-${{ matrix.platform }}.zip" \
-            --require-signing
-          python scripts/release/windows_authenticode.py verify-wheel dist/*.whl --require-signing
+            --require-signing "${verify_args[@]}"
+          python scripts/release/windows_authenticode.py verify-wheel dist/*.whl \
+            --require-signing "${verify_args[@]}"
       - uses: actions/upload-artifact@v4
         with:
           name: cli-wheel-${{ matrix.platform }}
