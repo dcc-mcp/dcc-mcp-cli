@@ -2,12 +2,14 @@
 //!
 //! Wraps `gateway_ensure` for `start` and adds PID-based stop/status.
 
+use std::fs::OpenOptions;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Context;
 use dcc_mcp_transport::discovery::file_registry::FileRegistry;
 use dcc_mcp_transport::discovery::types::{GATEWAY_SENTINEL_DCC_TYPE, ServiceEntry};
+use fs4::{FileExt, TryLockError};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -176,12 +178,10 @@ pub async fn gateway_status(args: &GatewayCtrlArgs) -> GatewayStatus {
     gateway_status_with(args, resolve_gateway_pid).await
 }
 
-/// Doctor must not enter registry pruning while recovering a missing gateway pidfile.
+/// Doctor must not enter registry pruning while recovering a missing gateway pidfile,
+/// and must not attribute a shared `gateway.pid` written by another port to this endpoint.
 pub(crate) async fn gateway_status_readonly(args: &GatewayCtrlArgs) -> GatewayStatus {
-    gateway_status_with(args, |args, _| {
-        gateway_ensure::read_pid_from_pidfile(Some(&args.pidfile))
-    })
-    .await
+    gateway_status_with(args, resolve_gateway_pid_readonly).await
 }
 
 async fn gateway_status_with(
@@ -207,6 +207,58 @@ async fn gateway_status_with(
 
 fn resolve_gateway_pid(args: &GatewayCtrlArgs, healthy: bool) -> Option<u32> {
     resolve_gateway_pid_with(args, healthy, gateway_ensure::is_process_alive)
+}
+
+fn resolve_gateway_pid_readonly(args: &GatewayCtrlArgs, healthy: bool) -> Option<u32> {
+    resolve_gateway_pid_readonly_with(args, healthy, gateway_ensure::is_process_alive)
+}
+
+fn resolve_gateway_pid_readonly_with(
+    args: &GatewayCtrlArgs,
+    healthy: bool,
+    is_alive: impl Fn(u32) -> bool,
+) -> Option<u32> {
+    if !healthy {
+        return gateway_ensure::read_pid_from_pidfile(Some(&args.pidfile));
+    }
+
+    let entries = FileRegistry::read_snapshot(&args.registry_dir).ok()?;
+    let mut matching_pids = entries
+        .into_iter()
+        .filter(|entry| entry.dcc_type == GATEWAY_SENTINEL_DCC_TYPE)
+        .filter(|entry| gateway_sentinel_targets(entry, &args.host, args.port))
+        // A snapshot row is unverified: after a crash the OS releases the
+        // sentinel lease while the recorded PID may be reused by another
+        // process. Only a live lease proves the row still belongs to its owner.
+        .filter(gateway_sentinel_lease_held)
+        .filter_map(|entry| gateway_sentinel_pid(&entry))
+        .filter(|pid| is_alive(*pid))
+        .collect::<Vec<_>>();
+    matching_pids.sort_unstable();
+    matching_pids.dedup();
+    (matching_pids.len() == 1).then(|| matching_pids[0])
+}
+
+/// A `__gateway__` row owns its endpoint only while the owner process holds
+/// the exclusive OS lease on the sentinel file recorded in the registry.
+/// Mirrors Core's `read_alive_read_only` liveness rule (which skips gateway
+/// sentinels): a shared lock succeeds only once the exclusive owner is gone.
+/// No recorded path, or any lock error, means ownership cannot be confirmed.
+fn gateway_sentinel_lease_held(entry: &ServiceEntry) -> bool {
+    let Some(path) = entry.sentinel_path.as_deref() else {
+        return false;
+    };
+    let Ok(file) = OpenOptions::new().read(true).open(path) else {
+        return false;
+    };
+    match FileExt::try_lock_shared(&file) {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(TryLockError::WouldBlock) => true,
+        Err(TryLockError::Error(_)) => false,
+    }
 }
 
 fn resolve_gateway_pid_with(
@@ -680,6 +732,150 @@ mod tests {
         assert_eq!(
             resolve_gateway_pid_with(&args, true, |candidate| candidate == std::process::id()),
             Some(stale_pid)
+        );
+    }
+
+    #[test]
+    fn readonly_pid_prefers_matching_sentinel_and_rejects_other_port_pidfile() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_a = 10001;
+        let pid_b = 10002;
+        std::fs::write(default_pidfile(dir.path()), pid_b.to_string()).unwrap();
+
+        let registry = FileRegistry::new(dir.path()).unwrap();
+        let mut sentinel_a = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", 19765);
+        sentinel_a.metadata.insert(
+            "gateway_health_url".to_string(),
+            "http://127.0.0.1:19765/health".to_string(),
+        );
+        sentinel_a
+            .metadata
+            .insert("gateway_process_pid".to_string(), pid_a.to_string());
+        registry.register(sentinel_a).unwrap();
+
+        let mut sentinel_b = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", 19766);
+        sentinel_b.metadata.insert(
+            "gateway_health_url".to_string(),
+            "http://127.0.0.1:19766/health".to_string(),
+        );
+        sentinel_b
+            .metadata
+            .insert("gateway_process_pid".to_string(), pid_b.to_string());
+        registry.register(sentinel_b).unwrap();
+
+        let args_a = gateway_ctrl_args(
+            "127.0.0.1".to_string(),
+            19765,
+            Some(dir.path().to_path_buf()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_gateway_pid_readonly_with(&args_a, true, |pid| pid == pid_a || pid == pid_b),
+            Some(pid_a)
+        );
+
+        let args_c = gateway_ctrl_args(
+            "127.0.0.1".to_string(),
+            19767,
+            Some(dir.path().to_path_buf()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_gateway_pid_readonly_with(&args_c, true, |pid| pid == pid_a || pid == pid_b),
+            None
+        );
+    }
+
+    #[test]
+    fn readonly_pid_rejects_shared_pidfile_when_snapshot_missing_empty_or_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_other = 10002;
+        std::fs::write(default_pidfile(dir.path()), pid_other.to_string()).unwrap();
+
+        let args = gateway_ctrl_args(
+            "127.0.0.1".to_string(),
+            19765,
+            Some(dir.path().to_path_buf()),
+            None,
+        )
+        .unwrap();
+
+        // Missing services.json -> FileRegistry::read_snapshot returns Ok(vec![]).
+        assert_eq!(
+            resolve_gateway_pid_readonly_with(&args, true, |pid| pid == pid_other),
+            None
+        );
+
+        // Non-sentinel entries only -> no __gateway__ sentinel confirms port ownership.
+        let registry = FileRegistry::new(dir.path()).unwrap();
+        let dcc_entry = ServiceEntry::new("maya", "127.0.0.1", 19765);
+        registry.register(dcc_entry).unwrap();
+        assert_eq!(
+            resolve_gateway_pid_readonly_with(&args, true, |pid| pid == pid_other),
+            None
+        );
+
+        // Unreadable/corrupt services.json -> FileRegistry::read_snapshot returns Err.
+        std::fs::write(dir.path().join("services.json"), "{invalid-json").unwrap();
+        assert_eq!(
+            resolve_gateway_pid_readonly_with(&args, true, |pid| pid == pid_other),
+            None
+        );
+    }
+
+    #[test]
+    fn readonly_pid_rejects_reused_pid_when_gateway_lease_is_released() {
+        use fs4::FileExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let args = gateway_ctrl_args(
+            "127.0.0.1".to_string(),
+            19765,
+            Some(dir.path().to_path_buf()),
+            None,
+        )
+        .unwrap();
+
+        // A crashed gateway leaves a snapshot row whose PID is now reused by
+        // another dccmcp process. A health probe at the port succeeds, and the
+        // recorded PID is alive, but the crashed owner no longer holds the
+        // sentinel lease: doctor must not claim that process as the gateway.
+        let reused_pid = 10002_u32;
+        let mut sentinel = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", 19765);
+        sentinel.metadata.insert(
+            "gateway_health_url".to_string(),
+            "http://127.0.0.1:19765/health".to_string(),
+        );
+        sentinel
+            .metadata
+            .insert("gateway_process_pid".to_string(), reused_pid.to_string());
+
+        // Registering creates the lock file and records its path on the row,
+        // then dropping the registry releases the exclusive lease.
+        let registry = FileRegistry::new(dir.path()).unwrap();
+        registry.register(sentinel).unwrap();
+        drop(registry);
+
+        let registered = FileRegistry::read_snapshot(dir.path())
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.dcc_type == GATEWAY_SENTINEL_DCC_TYPE)
+            .unwrap();
+
+        // Prove the lease is free: a shared lock now succeeds (the same check
+        // `gateway_sentinel_lease_held` uses to reject the row).
+        let lease_path = registered.sentinel_path.as_ref().unwrap();
+        let lease = std::fs::OpenOptions::new()
+            .read(true)
+            .open(lease_path)
+            .unwrap();
+        assert!(FileExt::try_lock_shared(&lease).is_ok());
+
+        assert_eq!(
+            resolve_gateway_pid_readonly_with(&args, true, |pid| pid == reused_pid),
+            None
         );
     }
 }

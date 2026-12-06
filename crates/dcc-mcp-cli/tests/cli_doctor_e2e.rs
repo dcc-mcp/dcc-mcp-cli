@@ -559,3 +559,345 @@ fn doctor_reports_capabilities_from_live_gateway_inventory() {
     assert_eq!(capabilities["total_tool_count"], 7);
     assert_eq!(capabilities["unknown_instances"], serde_json::json!([]));
 }
+
+#[test]
+fn doctor_cold_start_reports_download_on_start_with_cli_fallback() {
+    let port = unused_loopback_port();
+    let registry = TempDir::new().unwrap();
+    let registry_s = registry.path().to_string_lossy().to_string();
+    let profiles = NamedTempFile::new().unwrap();
+    let profiles_s = profiles.path().to_string_lossy().to_string();
+    let cache_dir = TempDir::new().unwrap();
+    let cache_s = cache_dir.path().to_string_lossy().to_string();
+
+    let doctor = run_json_with_env(
+        &["doctor", "--gateway-port", &port.to_string()],
+        &[
+            ("DCC_MCP_REGISTRY_DIR", registry_s.as_str()),
+            ("DCC_MCP_GATEWAY_PROFILES_FILE", profiles_s.as_str()),
+            ("LOCALAPPDATA", cache_s.as_str()),
+            ("XDG_CACHE_HOME", cache_s.as_str()),
+            ("HOME", cache_s.as_str()),
+            ("DCC_MCP_PYTHON_EXECUTABLE", ""),
+        ],
+    );
+
+    assert_eq!(doctor["server_binary"]["status"], "ok");
+    assert!(
+        matches!(
+            doctor["server_binary"]["source"].as_str(),
+            Some("download_on_start" | "same_dir")
+        ),
+        "unexpected server_binary: {}",
+        doctor["server_binary"]
+    );
+    if doctor["server_binary"]["source"] == "download_on_start" {
+        assert_eq!(doctor["server_binary"]["provider"], "dcc-mcp-server");
+        assert_eq!(doctor["server_binary"]["would_download_if_started"], true);
+        assert_eq!(doctor["server_binary"]["path"], serde_json::Value::Null);
+        assert_eq!(
+            doctor["server_binary"]["fallback_provider"],
+            doctor["cli"]["name"]
+        );
+        assert!(doctor["server_binary"]["fallback_path"].is_string());
+        assert_eq!(doctor["gateway"]["provider"], "download_on_start");
+    }
+}
+
+#[test]
+fn doctor_cold_start_then_list_fallback_reports_running_cli_builtin() {
+    let port = unused_loopback_port();
+    let download_port = unused_loopback_port();
+    let registry = TempDir::new().unwrap();
+    let registry_s = registry.path().to_string_lossy().to_string();
+    let profiles = NamedTempFile::new().unwrap();
+    let profiles_s = profiles.path().to_string_lossy().to_string();
+    let cache_dir = TempDir::new().unwrap();
+    let cache_s = cache_dir.path().to_string_lossy().to_string();
+    let download_base = format!("http://127.0.0.1:{download_port}");
+    let port_s = port.to_string();
+    let envs = [
+        ("DCC_MCP_REGISTRY_DIR", registry_s.as_str()),
+        ("DCC_MCP_GATEWAY_PROFILES_FILE", profiles_s.as_str()),
+        ("LOCALAPPDATA", cache_s.as_str()),
+        ("XDG_CACHE_HOME", cache_s.as_str()),
+        ("HOME", cache_s.as_str()),
+        ("DCC_MCP_GATEWAY_DOWNLOAD_BASE", download_base.as_str()),
+        ("DCC_MCP_PYTHON_EXECUTABLE", ""),
+    ];
+
+    let cold_doctor = run_json_with_env(&["doctor", "--gateway-port", &port_s], &envs);
+    if cold_doctor["server_binary"]["source"] == "same_dir" {
+        return;
+    }
+    assert_eq!(cold_doctor["gateway"]["status"]["healthy"], false);
+    assert_eq!(cold_doctor["gateway"]["provider"], "download_on_start");
+    assert_eq!(cold_doctor["server_binary"]["source"], "download_on_start");
+    assert_eq!(
+        cold_doctor["server_binary"]["fallback_provider"],
+        cold_doctor["cli"]["name"]
+    );
+
+    let gateway_url = format!("http://127.0.0.1:{port_s}");
+    let list_payload = run_json_with_env(&["--base-url", &gateway_url, "list"], &envs);
+    assert_eq!(list_payload["total"], 0);
+
+    let running_doctor = run_json_with_env(&["doctor", "--gateway-port", &port_s], &envs);
+    assert_eq!(running_doctor["gateway"]["status"]["healthy"], true);
+    assert!(running_doctor["gateway"]["status"]["pid"].is_number());
+    assert_eq!(
+        running_doctor["gateway"]["provider"],
+        running_doctor["cli"]["name"]
+    );
+    assert_eq!(running_doctor["server_binary"]["source"], "cli_builtin");
+    assert_eq!(
+        running_doctor["server_binary"]["provider"],
+        running_doctor["cli"]["name"]
+    );
+    assert_eq!(
+        running_doctor["server_binary"]["would_download_if_started"],
+        false
+    );
+    assert!(running_doctor["server_binary"]["path"].is_string());
+
+    let _ = run_json_with_env(&["gateway", "stop", "--port", &port_s], &envs);
+}
+
+#[test]
+fn doctor_running_cli_builtin_ignores_newly_cached_standalone_binary() {
+    let port = unused_loopback_port();
+    let download_port = unused_loopback_port();
+    let registry = TempDir::new().unwrap();
+    let registry_s = registry.path().to_string_lossy().to_string();
+    let profiles = NamedTempFile::new().unwrap();
+    let profiles_s = profiles.path().to_string_lossy().to_string();
+    let cache_dir = TempDir::new().unwrap();
+    let cache_s = cache_dir.path().to_string_lossy().to_string();
+    let download_base = format!("http://127.0.0.1:{download_port}");
+    let port_s = port.to_string();
+    let envs = [
+        ("DCC_MCP_REGISTRY_DIR", registry_s.as_str()),
+        ("DCC_MCP_GATEWAY_PROFILES_FILE", profiles_s.as_str()),
+        ("LOCALAPPDATA", cache_s.as_str()),
+        ("XDG_CACHE_HOME", cache_s.as_str()),
+        ("HOME", cache_s.as_str()),
+        ("DCC_MCP_GATEWAY_DOWNLOAD_BASE", download_base.as_str()),
+        ("DCC_MCP_PYTHON_EXECUTABLE", ""),
+    ];
+
+    let cold_doctor = run_json_with_env(&["doctor", "--gateway-port", &port_s], &envs);
+    if cold_doctor["server_binary"]["source"] == "same_dir" {
+        return;
+    }
+
+    let gateway_url = format!("http://127.0.0.1:{port_s}");
+    let list_payload = run_json_with_env(&["--base-url", &gateway_url, "list"], &envs);
+    assert_eq!(list_payload["total"], 0);
+
+    #[cfg(target_os = "macos")]
+    let cache_root = cache_dir.path().join("Library").join("Caches");
+    #[cfg(not(target_os = "macos"))]
+    let cache_root = cache_dir.path().to_path_buf();
+
+    let cached_dir = cache_root
+        .join("dcc-mcp")
+        .join("gateway")
+        .join(env!("DCC_MCP_BUNDLED_CORE_VERSION"));
+    std::fs::create_dir_all(&cached_dir).unwrap();
+    #[cfg(windows)]
+    let cached_name = "dcc-mcp-server.exe";
+    #[cfg(not(windows))]
+    let cached_name = "dcc-mcp-server";
+    let cached_bin = cached_dir.join(cached_name);
+    std::fs::write(&cached_bin, b"standalone").unwrap();
+
+    let running_doctor = run_json_with_env(&["doctor", "--gateway-port", &port_s], &envs);
+    assert_eq!(running_doctor["gateway"]["status"]["healthy"], true);
+    assert_eq!(
+        running_doctor["gateway"]["provider"],
+        running_doctor["cli"]["name"]
+    );
+    assert_eq!(running_doctor["server_binary"]["source"], "cli_builtin");
+    assert_eq!(
+        running_doctor["server_binary"]["provider"],
+        running_doctor["cli"]["name"]
+    );
+    assert_ne!(
+        running_doctor["server_binary"]["path"].as_str(),
+        Some(cached_bin.to_string_lossy().as_ref())
+    );
+
+    let _ = run_json_with_env(&["gateway", "stop", "--port", &port_s], &envs);
+
+    let stopped_doctor = run_json_with_env(&["doctor", "--gateway-port", &port_s], &envs);
+    assert_eq!(stopped_doctor["gateway"]["status"]["healthy"], false);
+    assert_eq!(stopped_doctor["server_binary"]["source"], "cache");
+    assert_eq!(
+        stopped_doctor["server_binary"]["path"].as_str(),
+        Some(cached_bin.to_string_lossy().as_ref())
+    );
+}
+
+#[test]
+fn doctor_dual_port_shared_registry_attributes_each_port_to_its_own_gateway() {
+    use dcc_mcp_transport::discovery::{
+        file_registry::FileRegistry,
+        types::{GATEWAY_SENTINEL_DCC_TYPE, ServiceEntry},
+    };
+
+    let fixture1 = spawn_gateway_fixture();
+    let fixture2 = spawn_gateway_fixture();
+    let port1_s = fixture1.base_url.rsplit(':').next().unwrap().to_string();
+    let port2_s = fixture2.base_url.rsplit(':').next().unwrap().to_string();
+    let port1 = port1_s.parse::<u16>().unwrap();
+    let port2 = port2_s.parse::<u16>().unwrap();
+
+    let registry = TempDir::new().unwrap();
+    let registry_s = registry.path().to_string_lossy().to_string();
+    let profiles = NamedTempFile::new().unwrap();
+    let profiles_s = profiles.path().to_string_lossy().to_string();
+    let cache_dir = TempDir::new().unwrap();
+    let cache_s = cache_dir.path().to_string_lossy().to_string();
+    let envs = [
+        ("DCC_MCP_REGISTRY_DIR", registry_s.as_str()),
+        ("DCC_MCP_GATEWAY_PROFILES_FILE", profiles_s.as_str()),
+        ("LOCALAPPDATA", cache_s.as_str()),
+        ("XDG_CACHE_HOME", cache_s.as_str()),
+        ("HOME", cache_s.as_str()),
+        ("DCC_MCP_PYTHON_EXECUTABLE", ""),
+    ];
+
+    // Port 2 overwrites the shared gateway.pid with its own live PID and registers its sentinel,
+    // while Port 1 has no matching sentinel in the shared registry.
+    let pid2 = std::process::id();
+    std::fs::write(registry.path().join("gateway.pid"), pid2.to_string()).unwrap();
+    let registry_handle = FileRegistry::new(registry.path()).unwrap();
+    let mut sentinel2 = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", port2);
+    sentinel2.metadata.insert(
+        "gateway_health_url".to_string(),
+        format!("http://127.0.0.1:{port2}/health"),
+    );
+    sentinel2
+        .metadata
+        .insert("gateway_process_pid".to_string(), pid2.to_string());
+    registry_handle.register(sentinel2).unwrap();
+
+    let doctor1_unattributed = run_json_with_env(
+        &[
+            "--no-update-maintenance",
+            "doctor",
+            "--gateway-port",
+            &port1_s,
+        ],
+        &envs,
+    );
+    assert_eq!(doctor1_unattributed["gateway"]["status"]["healthy"], true);
+    assert_eq!(
+        doctor1_unattributed["gateway"]["status"]["pid"],
+        serde_json::Value::Null
+    );
+    assert_eq!(doctor1_unattributed["gateway"]["status"]["alive"], false);
+    assert_eq!(doctor1_unattributed["gateway"]["provider"], "unknown");
+
+    // Once Port 1 also has its own __gateway__ sentinel, doctor resolves Port 1's sentinel PID
+    // and Port 2's sentinel PID independently despite the shared gateway.pid.
+    let mut sentinel1 = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", port1);
+    sentinel1.metadata.insert(
+        "gateway_health_url".to_string(),
+        format!("http://127.0.0.1:{port1}/health"),
+    );
+    sentinel1
+        .metadata
+        .insert("gateway_process_pid".to_string(), pid2.to_string());
+    registry_handle.register(sentinel1).unwrap();
+
+    let doctor1 = run_json_with_env(
+        &[
+            "--no-update-maintenance",
+            "doctor",
+            "--gateway-port",
+            &port1_s,
+        ],
+        &envs,
+    );
+    let doctor2 = run_json_with_env(
+        &[
+            "--no-update-maintenance",
+            "doctor",
+            "--gateway-port",
+            &port2_s,
+        ],
+        &envs,
+    );
+
+    assert_eq!(doctor1["gateway"]["status"]["healthy"], true);
+    assert_eq!(doctor1["gateway"]["status"]["pid"], pid2);
+    assert_eq!(doctor1["gateway"]["status"]["alive"], true);
+
+    assert_eq!(doctor2["gateway"]["status"]["healthy"], true);
+    assert_eq!(doctor2["gateway"]["status"]["pid"], pid2);
+    assert_eq!(doctor2["gateway"]["status"]["alive"], true);
+}
+
+#[test]
+fn doctor_independent_gateway_does_not_report_cli_builtin() {
+    use dcc_mcp_transport::discovery::{
+        file_registry::FileRegistry,
+        types::{GATEWAY_SENTINEL_DCC_TYPE, ServiceEntry},
+    };
+
+    let fixture = spawn_gateway_fixture();
+    let port_s = fixture.base_url.rsplit(':').next().unwrap().to_string();
+    let port = port_s.parse::<u16>().unwrap();
+
+    let registry = TempDir::new().unwrap();
+    let registry_s = registry.path().to_string_lossy().to_string();
+    let profiles = NamedTempFile::new().unwrap();
+    let profiles_s = profiles.path().to_string_lossy().to_string();
+    let cache_dir = TempDir::new().unwrap();
+    let cache_s = cache_dir.path().to_string_lossy().to_string();
+    let envs = [
+        ("DCC_MCP_REGISTRY_DIR", registry_s.as_str()),
+        ("DCC_MCP_GATEWAY_PROFILES_FILE", profiles_s.as_str()),
+        ("LOCALAPPDATA", cache_s.as_str()),
+        ("XDG_CACHE_HOME", cache_s.as_str()),
+        ("HOME", cache_s.as_str()),
+        ("DCC_MCP_PYTHON_EXECUTABLE", ""),
+    ];
+
+    let mut sentinel = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", port);
+    sentinel.metadata.insert(
+        "gateway_health_url".to_string(),
+        format!("http://127.0.0.1:{port}/health"),
+    );
+    sentinel.metadata.insert(
+        "gateway_process_pid".to_string(),
+        std::process::id().to_string(),
+    );
+    FileRegistry::new(registry.path())
+        .unwrap()
+        .register(sentinel)
+        .unwrap();
+
+    let doctor = run_json_with_env(
+        &[
+            "--no-update-maintenance",
+            "doctor",
+            "--gateway-port",
+            &port_s,
+        ],
+        &envs,
+    );
+    if doctor["server_binary"]["source"] == "same_dir" {
+        return;
+    }
+
+    assert_eq!(doctor["gateway"]["status"]["healthy"], true);
+    assert_eq!(doctor["gateway"]["provider"], "unknown");
+    assert_ne!(doctor["server_binary"]["source"], "cli_builtin");
+    assert_eq!(doctor["server_binary"]["source"], "unknown");
+    assert_eq!(doctor["server_binary"]["status"], "unknown");
+    assert_eq!(doctor["server_binary"]["provider"], serde_json::Value::Null);
+    assert_eq!(doctor["server_binary"]["path"], serde_json::Value::Null);
+    assert_eq!(doctor["server_binary"]["would_download_if_started"], false);
+}
