@@ -172,15 +172,16 @@ fn doctor_reads_registry_diagnostics_written_by_parent() {
         .open(registry.path().join("services.lock"))
         .unwrap();
     fs4::FileExt::try_lock(&holder).unwrap();
-    let error = registry_handle.heartbeat(&maya.key()).unwrap_err();
-    assert!(error.to_string().contains("registry lock file"));
+    // Heartbeats live in per-instance `.hb` files, so a held services.lock
+    // must not block them or record a heartbeat lock timeout.
+    registry_handle.heartbeat(&maya.key()).unwrap();
     let _ = registry_handle
         .update_status(&maya.key(), ServiceStatus::Busy)
         .unwrap_err();
     drop(holder);
     registry_handle.heartbeat(&maya.key()).unwrap();
     let expected = registry_write_diagnostics(registry.path());
-    assert!(expected.heartbeat_lock_timeouts >= 1);
+    assert_eq!(expected.heartbeat_lock_timeouts, 0);
     assert!(expected.other_write_lock_timeouts >= 1);
     assert!(expected.last_heartbeat_write_ms.is_some());
 
@@ -200,11 +201,7 @@ fn doctor_reads_registry_diagnostics_written_by_parent() {
     );
 
     let diagnostics = &doctor["local"]["registry_write_diagnostics"];
-    assert!(
-        diagnostics["heartbeat_lock_timeouts"]
-            .as_u64()
-            .is_some_and(|count| count >= 1)
-    );
+    assert_eq!(diagnostics["heartbeat_lock_timeouts"].as_u64(), Some(0));
     assert!(
         diagnostics["other_write_lock_timeouts"]
             .as_u64()
