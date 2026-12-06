@@ -216,30 +216,21 @@ fn resolve_gateway_pid_readonly_with(
     healthy: bool,
     is_alive: impl Fn(u32) -> bool,
 ) -> Option<u32> {
-    let pidfile_pid = gateway_ensure::read_pid_from_pidfile(Some(&args.pidfile));
     if !healthy {
-        return pidfile_pid;
+        return gateway_ensure::read_pid_from_pidfile(Some(&args.pidfile));
     }
 
-    if let Ok(entries) = FileRegistry::read_snapshot(&args.registry_dir) {
-        let sentinels: Vec<_> = entries
-            .into_iter()
-            .filter(|entry| entry.dcc_type == GATEWAY_SENTINEL_DCC_TYPE)
-            .collect();
-        if !sentinels.is_empty() {
-            let mut matching_pids = sentinels
-                .iter()
-                .filter(|entry| gateway_sentinel_targets(entry, &args.host, args.port))
-                .filter_map(gateway_sentinel_pid)
-                .filter(|pid| is_alive(*pid))
-                .collect::<Vec<_>>();
-            matching_pids.sort_unstable();
-            matching_pids.dedup();
-            return (matching_pids.len() == 1).then(|| matching_pids[0]);
-        }
-    }
-
-    pidfile_pid
+    let entries = FileRegistry::read_snapshot(&args.registry_dir).ok()?;
+    let mut matching_pids = entries
+        .into_iter()
+        .filter(|entry| entry.dcc_type == GATEWAY_SENTINEL_DCC_TYPE)
+        .filter(|entry| gateway_sentinel_targets(entry, &args.host, args.port))
+        .filter_map(|entry| gateway_sentinel_pid(&entry))
+        .filter(|pid| is_alive(*pid))
+        .collect::<Vec<_>>();
+    matching_pids.sort_unstable();
+    matching_pids.dedup();
+    (matching_pids.len() == 1).then(|| matching_pids[0])
 }
 
 fn resolve_gateway_pid_with(
@@ -765,6 +756,43 @@ mod tests {
         .unwrap();
         assert_eq!(
             resolve_gateway_pid_readonly_with(&args_c, true, |pid| pid == pid_a || pid == pid_b),
+            None
+        );
+    }
+
+    #[test]
+    fn readonly_pid_rejects_shared_pidfile_when_snapshot_missing_empty_or_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_other = 10002;
+        std::fs::write(default_pidfile(dir.path()), pid_other.to_string()).unwrap();
+
+        let args = gateway_ctrl_args(
+            "127.0.0.1".to_string(),
+            19765,
+            Some(dir.path().to_path_buf()),
+            None,
+        )
+        .unwrap();
+
+        // Missing services.json -> FileRegistry::read_snapshot returns Ok(vec![]).
+        assert_eq!(
+            resolve_gateway_pid_readonly_with(&args, true, |pid| pid == pid_other),
+            None
+        );
+
+        // Non-sentinel entries only -> no __gateway__ sentinel confirms port ownership.
+        let registry = FileRegistry::new(dir.path()).unwrap();
+        let dcc_entry = ServiceEntry::new("maya", "127.0.0.1", 19765);
+        registry.register(dcc_entry).unwrap();
+        assert_eq!(
+            resolve_gateway_pid_readonly_with(&args, true, |pid| pid == pid_other),
+            None
+        );
+
+        // Unreadable/corrupt services.json -> FileRegistry::read_snapshot returns Err.
+        std::fs::write(dir.path().join("services.json"), "{invalid-json").unwrap();
+        assert_eq!(
+            resolve_gateway_pid_readonly_with(&args, true, |pid| pid == pid_other),
             None
         );
     }

@@ -773,4 +773,51 @@ mod diagnostic_tests {
         assert_eq!(report_a["gateway"]["status"]["alive"], false);
         assert_eq!(report_a["gateway"]["provider"], "unknown");
     }
+
+    #[tokio::test]
+    async fn run_doctor_reports_unknown_provider_when_snapshot_missing_or_corrupt_with_pidfile() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/health",
+                axum::routing::get(|| async { axum::Json(json!({"status": "ok"})) }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        for corrupt_snapshot in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let profiles = dir.path().join("profiles.json");
+            std::fs::write(
+                dir.path().join("gateway.pid"),
+                std::process::id().to_string(),
+            )
+            .unwrap();
+            if corrupt_snapshot {
+                std::fs::write(dir.path().join("services.json"), "{invalid-json").unwrap();
+            }
+
+            let mut request = DoctorContext::new(
+                profiles.clone(),
+                GatewayProfileStore::load(&profiles).unwrap(),
+                GatewayTarget::Local,
+                None,
+                true,
+                false,
+                &Endpoint::new(format!("http://127.0.0.1:{port}")),
+            )
+            .unwrap()
+            .request(Some(dir.path().to_path_buf()), None, None);
+            request.gateway_instances = Some(json!({"instances": []}));
+
+            let report = run_doctor(request).await.unwrap();
+            assert_eq!(report["gateway"]["status"]["healthy"], true);
+            assert_eq!(report["gateway"]["status"]["pid"], Value::Null);
+            assert_eq!(report["gateway"]["status"]["alive"], false);
+            assert_eq!(report["gateway"]["provider"], "unknown");
+        }
+
+        server.abort();
+    }
 }
