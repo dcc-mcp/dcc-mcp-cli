@@ -152,6 +152,11 @@ pub(crate) async fn search_local_inner(
     }))
 }
 
+/// Core truncates `search_tools` candidates to the requested page before
+/// returning. Query the full supported page so DCC compatibility can be
+/// applied client-side before the CLI's own (possibly smaller) limit.
+const CANDIDATE_QUERY_LIMIT: usize = 100;
+
 const CORE_META_TOOLS: &[&str] = &[
     "list_roots",
     "list_skills",
@@ -179,23 +184,30 @@ async fn search_entry_with_query(
     // category, tags, schema properties and loaded-skill hints). Core applies
     // its `dcc` filter to `list_actions(dcc)`, which drops loaded untyped
     // (`""`) and cross-DCC tools, so this call deliberately omits `dcc`.
+    // Request a full page: Core caps results before returning, and a small
+    // caller limit can otherwise hide compatible generic skills behind
+    // earlier, incompatible candidates.
     let search_call = mcp_call_tool(
         &target_url,
         "search_tools",
-        json!({ "query": query, "limit": limit }),
+        json!({ "query": query, "limit": CANDIDATE_QUERY_LIMIT }),
         None,
     )
     .await;
 
     match search_call {
         Ok(search_result) => {
-            // Unloaded skill candidates still need Core's DCC filter applied
-            // *before* it truncates to `limit`; filtering them client-side
-            // after truncation would silently lose valid later-page hits.
+            // Core sorts candidates by name and truncates to `limit` before
+            // returning. A small page can be entirely consumed by skills for
+            // another DCC, hiding a compatible generic skill. Query a full
+            // candidate page so DCC compatibility is applied before the CLI's
+            // own page budget, then union the exact-DCC shard (which omits
+            // `any`/empty-DCC skills). A failed scoped lookup is reported
+            // rather than silently returning an incomplete result.
             let candidate_call = mcp_call_tool(
                 &target_url,
                 "search_tools",
-                json!({ "query": query, "dcc": entry.dcc_type, "limit": limit }),
+                json!({ "query": query, "dcc": entry.dcc_type, "limit": CANDIDATE_QUERY_LIMIT }),
                 None,
             )
             .await;
@@ -204,13 +216,28 @@ async fn search_entry_with_query(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let mut payload = call_result_payload(&search_result).unwrap_or(search_result);
-            if let Ok(candidate_result) = candidate_call {
-                let candidates = call_result_payload(&candidate_result).unwrap_or(candidate_result);
-                // Core's `search_skills(dcc)` scans only the exact-DCC shard,
-                // so it omits `any`/empty-DCC skills. Union both result sets;
-                // DCC compatibility is applied later, before truncation.
-                merge_skill_candidates(&mut payload, &candidates);
+            let candidate_result = candidate_call.map_err(|err| {
+                anyhow::anyhow!(
+                    "searching local {} instance {} skill candidates: {err}",
+                    entry.dcc_type,
+                    local_instance::instance_short(entry)
+                )
+            })?;
+            let candidate_payload =
+                call_result_payload(&candidate_result).unwrap_or(candidate_result);
+            if candidate_payload
+                .get("isError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return Err(anyhow::anyhow!(
+                    "searching local {} instance {} skill candidates failed: {}",
+                    entry.dcc_type,
+                    local_instance::instance_short(entry),
+                    candidate_payload
+                ));
             }
+            merge_skill_candidates(&mut payload, &candidate_payload);
             if let Some(discovery_url) = local_instance::discovery_mcp_url(entry)
                 && let Ok(tools) = list_mcp_tools(&discovery_url).await
             {
@@ -313,13 +340,33 @@ fn registered_bare_name(tool: &Value) -> Option<String> {
     full.strip_prefix(&prefix).map(str::to_string)
 }
 
+/// Skill binding of a tool, read from the hit itself. Core's `tools/list`
+/// does not attach `skill_name`, so an absent binding must be treated as a
+/// distinct standalone action, not as an alias of a skill-bound tool.
+fn tool_skill_binding(tool: &Value) -> Option<String> {
+    let skill = tool
+        .get("skill_name")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            tool.pointer("/_meta/dcc/skill_name")
+                .and_then(Value::as_str)
+        })
+        .or_else(|| tool.pointer("/_meta/skill_name").and_then(Value::as_str))
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .replace('-', "_");
+    (!skill.is_empty()).then_some(skill)
+}
+
 /// Whether a `tools/list` hit duplicates an already-registered tool hit.
 ///
 /// Registered names are authoritative: an exact normalized-name match is a
-/// duplicate. A bare `tools/list` name additionally matches a registered tool
-/// only when that tool has a verifiable skill binding and its derived bare
-/// name is identical *and unambiguous* among the registered set. A bare name
-/// that is itself a registered action is never collapsed into a prefixed one.
+/// duplicate. A bare `tools/list` name is an alias only when BOTH sides carry
+/// a verifiable skill binding and the registered tool's derived bare name is
+/// identical and unambiguous. A bare name without its own binding — including
+/// one only matched by `tools/list`'s looser rules — is a standalone action
+/// and is never collapsed into a prefixed, skill-bound tool.
 fn is_duplicate_tool(list_tool: &Value, registered: &[Value]) -> bool {
     let name = normalized_name(list_tool);
     if name.is_empty() {
@@ -328,7 +375,7 @@ fn is_duplicate_tool(list_tool: &Value, registered: &[Value]) -> bool {
     if registered.iter().any(|tool| normalized_name(tool) == name) {
         return true;
     }
-    if name.contains("__") {
+    if name.contains("__") || tool_skill_binding(list_tool).is_none() {
         return false;
     }
     let mut alias_matches = registered
@@ -2463,9 +2510,15 @@ mod tests {
             .iter()
             .filter_map(|hit| hit["backend_tool"].as_str())
             .collect();
+        // Core publishes these skill actions under bare names on `tools/list`.
+        // Both distinct tools must survive the tight limit, whether the CLI
+        // keeps the registered or the bare form; no alias may consume a slot.
+        let has = |bare: &str, registered: &str| {
+            hit_names.contains(&bare) || hit_names.contains(&registered)
+        };
         assert!(
-            hit_names.contains(&"probe_skill__alpha_probe")
-                && hit_names.contains(&"probe_skill__beta_probe"),
+            has("alpha_probe", "probe_skill__alpha_probe")
+                && has("beta_probe", "probe_skill__beta_probe"),
             "bare aliases squeezed out a distinct tool under limit=2: {result}"
         );
 
@@ -2671,6 +2724,272 @@ mod tests {
             "generic any-DCC skill lost by dcc-scoped overwrite: {result}"
         );
         assert!(skills.contains(&"maya-toolkit"));
+
+        server.abort();
+    }
+
+    /// Core truncates candidates by name before returning. With `limit=1`, an
+    /// earlier Blender skill fills the page and the Maya-scoped query sees no
+    /// skill (its shard lacks `any`). The CLI must fetch a full candidate page
+    /// and apply DCC compatibility before its own budget.
+    #[tokio::test]
+    async fn local_search_recovers_generic_skill_after_upstream_truncation() {
+        use axum::Json;
+        use axum::Router;
+        use axum::http::{HeaderMap, StatusCode, header};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::post;
+        use dcc_mcp_transport::discovery::file_registry::FileRegistry;
+        use tempfile::TempDir;
+
+        async fn mcp_handler(headers: HeaderMap, Json(body): Json<Value>) -> Response {
+            let accept = headers
+                .get(header::ACCEPT)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default();
+            if !(accept.contains("application/json") && accept.contains("text/event-stream")) {
+                return StatusCode::NOT_ACCEPTABLE.into_response();
+            }
+            let id = body.get("id").cloned().unwrap_or(Value::Null);
+            match body
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+            {
+                "initialize" => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {"tools": {"listChanged": true}},
+                        "serverInfo": {"name": "mock-dcc", "version": "0.1.0"}
+                    }
+                }))
+                .into_response(),
+                "notifications/initialized" => {
+                    (StatusCode::ACCEPTED, Json(json!({}))).into_response()
+                }
+                "tools/call" => {
+                    let args = body
+                        .get("params")
+                        .and_then(|p| p.get("arguments"))
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    let dcc = args.get("dcc").and_then(Value::as_str).unwrap_or_default();
+                    let page = args.get("limit").and_then(Value::as_u64).unwrap_or(25) as usize;
+                    // Core sorts by skill name then truncates to `page`.
+                    let all = [
+                        json!({
+                            "kind": "skill_candidate",
+                            "skill_name": "a-blender-toolkit",
+                            "dcc": "blender",
+                            "description": "Blender toolkit",
+                            "matching_tools": [],
+                            "requires_load_skill": true
+                        }),
+                        json!({
+                            "kind": "skill_candidate",
+                            "skill_name": "z-shared-toolkit",
+                            "dcc": "any",
+                            "description": "Shared toolkit",
+                            "matching_tools": [],
+                            "requires_load_skill": true
+                        }),
+                    ];
+                    // DCC-scoped query reads only the exact-DCC shard (neither
+                    // skill is in the blender shard for a maya query).
+                    let candidates: Vec<Value> = if dcc.eq_ignore_ascii_case("maya") {
+                        Vec::new()
+                    } else {
+                        let mut kept = all.to_vec();
+                        kept.truncate(page);
+                        kept
+                    };
+                    let tools: Vec<Value> = Vec::new();
+                    let payload = json!({ "tools": tools, "skill_candidates": candidates });
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "isError": false,
+                            "content": [{"type": "text", "text": payload.to_string()}]
+                        }
+                    }))
+                    .into_response()
+                }
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+
+        let app = Router::new().route("/mcp", post(mcp_handler));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let registry_dir = TempDir::new().unwrap();
+        let file_registry = FileRegistry::new(registry_dir.path()).unwrap();
+        let mut entry = ServiceEntry::new("maya", "127.0.0.1", 0);
+        entry
+            .metadata
+            .insert("mcp_url".to_string(), format!("http://{addr}/mcp"));
+        file_registry.register(entry).unwrap();
+
+        let result = search_local(
+            registry_dir.path().to_path_buf(),
+            SearchRequest {
+                query: Some("toolkit".to_string()),
+                dcc_type: Some("maya".to_string()),
+                instance_id: None,
+                limit: Some(1),
+                gateway_only: None,
+            },
+        )
+        .await
+        .expect("local search succeeds");
+
+        let skills: Vec<&str> = result["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["skill_name"].as_str())
+            .collect();
+        assert!(
+            skills.contains(&"z-shared-toolkit"),
+            "compatible generic skill lost to upstream truncation: {result}"
+        );
+
+        server.abort();
+    }
+
+    /// A bare `tools/list` action without its own skill binding is a distinct
+    /// standalone tool even when a skill-bound registered action shares its
+    /// bare name. Core's `tools/list` omits `skill_name`, so the binding must
+    /// be checked on the list item itself.
+    #[test]
+    fn dedup_requires_skill_binding_on_the_list_item() {
+        let registered = json!({
+            "name": "custom__paint_layer",
+            "description": "Custom paint layer",
+            "skill_name": "custom"
+        });
+        let list_item = json!({
+            "name": "paint_layer",
+            "description": "Standalone paint layer"
+        });
+        assert!(
+            !is_duplicate_tool(&list_item, std::slice::from_ref(&registered)),
+            "unbound bare action must not collapse into skill-bound action"
+        );
+
+        let bound_list_item = json!({
+            "name": "paint_layer",
+            "description": "Custom paint layer",
+            "_meta": {"dcc": {"skill_name": "custom"}}
+        });
+        assert!(
+            is_duplicate_tool(&bound_list_item, std::slice::from_ref(&registered)),
+            "bound bare alias must still collapse"
+        );
+    }
+
+    /// A failed DCC-scoped `search_tools` call must not be silently ignored.
+    #[tokio::test]
+    async fn local_search_errors_when_scoped_candidate_query_fails() {
+        use axum::Json;
+        use axum::Router;
+        use axum::http::{HeaderMap, StatusCode, header};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::post;
+        use dcc_mcp_transport::discovery::file_registry::FileRegistry;
+        use tempfile::TempDir;
+
+        async fn mcp_handler(headers: HeaderMap, Json(body): Json<Value>) -> Response {
+            let accept = headers
+                .get(header::ACCEPT)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default();
+            if !(accept.contains("application/json") && accept.contains("text/event-stream")) {
+                return StatusCode::NOT_ACCEPTABLE.into_response();
+            }
+            let id = body.get("id").cloned().unwrap_or(Value::Null);
+            match body
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+            {
+                "initialize" => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {"tools": {"listChanged": true}},
+                        "serverInfo": {"name": "mock-dcc", "version": "0.1.0"}
+                    }
+                }))
+                .into_response(),
+                "notifications/initialized" => {
+                    (StatusCode::ACCEPTED, Json(json!({}))).into_response()
+                }
+                "tools/call" => {
+                    let args = body
+                        .get("params")
+                        .and_then(|p| p.get("arguments"))
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    if args.get("dcc").is_some() {
+                        // Scoped candidate query fails on the wire.
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {"code": -32603, "message": "shard unavailable"}
+                        }))
+                        .into_response()
+                    } else {
+                        let payload = json!({ "tools": [], "skill_candidates": [] });
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "isError": false,
+                                "content": [{"type": "text", "text": payload.to_string()}]
+                            }
+                        }))
+                        .into_response()
+                    }
+                }
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+
+        let app = Router::new().route("/mcp", post(mcp_handler));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let registry_dir = TempDir::new().unwrap();
+        let file_registry = FileRegistry::new(registry_dir.path()).unwrap();
+        let mut entry = ServiceEntry::new("maya", "127.0.0.1", 0);
+        entry
+            .metadata
+            .insert("mcp_url".to_string(), format!("http://{addr}/mcp"));
+        file_registry.register(entry).unwrap();
+
+        let err = search_local(
+            registry_dir.path().to_path_buf(),
+            SearchRequest {
+                query: Some("toolkit".to_string()),
+                dcc_type: Some("maya".to_string()),
+                instance_id: None,
+                limit: Some(5),
+                gateway_only: None,
+            },
+        )
+        .await
+        .expect_err("scoped candidate query failure must not be swallowed");
+        assert!(
+            err.to_string().contains("skill candidates"),
+            "unexpected error: {err}"
+        );
 
         server.abort();
     }
