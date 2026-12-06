@@ -1878,3 +1878,48 @@ async fn gateway_describe_error_includes_working_slug_example() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn gateway_describe_preserves_non_slug_400_and_404_errors() {
+    async fn describe_404() -> (StatusCode, Json<Value>) {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "kind": "instance-not-found",
+                "message": "instance 'maya-1' is not registered"
+            })),
+        )
+    }
+
+    let app = Router::new().route("/v1/describe", post(describe_404));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let control = DccControlPlane::new(
+        GatewayTarget::Remote {
+            name: "pcA".to_string(),
+            endpoint: Endpoint::new(format!("http://{addr}")),
+        },
+        Endpoint::new(format!("http://{addr}")),
+        None,
+        false,
+    );
+
+    let err = control
+        .describe("maya.abcd1234.modeling__create_cube".to_string())
+        .await
+        .unwrap_err();
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("instance-not-found")
+            && message.contains("instance 'maya-1' is not registered"),
+        "non-slug 404 must preserve server kind and message: {message}"
+    );
+    assert!(
+        !message.contains("Run `dccmcp search` to copy a valid slug"),
+        "non-slug 404 must not be rewritten into slug guidance: {message}"
+    );
+
+    server.abort();
+}

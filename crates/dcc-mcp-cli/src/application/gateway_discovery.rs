@@ -203,20 +203,99 @@ pub fn diagnose_gateway_bin_with_gateway_state(
     }
 }
 
-fn explicit_provider(path: &std::path::Path) -> &'static str {
+pub(crate) fn running_gateway_provider(pid: u32) -> Option<&'static str> {
+    let exe = process_executable_path(pid)?;
+    known_provider_for_executable(&exe)
+}
+
+fn known_provider_for_executable(path: &std::path::Path) -> Option<&'static str> {
     let stem = path
         .file_stem()
         .and_then(|value| value.to_str())
         .unwrap_or_default();
     if stem.starts_with(GATEWAY_BINARY_NAME) {
-        GATEWAY_BINARY_NAME
+        Some(GATEWAY_BINARY_NAME)
     } else if matches!(stem, "dcc-mcp-cli" | "dcc-mcp-cli-bin") {
-        "dcc-mcp-cli"
+        Some("dcc-mcp-cli")
     } else if stem == "dccmcp" {
-        "dccmcp"
+        Some("dccmcp")
     } else {
-        "explicit"
+        None
     }
+}
+
+fn explicit_provider(path: &std::path::Path) -> &'static str {
+    known_provider_for_executable(path).unwrap_or("explicit")
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn process_executable_path(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn process_executable_path(pid: u32) -> Option<PathBuf> {
+    unsafe extern "C" {
+        fn proc_pidpath(
+            pid: libc::c_int,
+            buffer: *mut libc::c_void,
+            buffersize: u32,
+        ) -> libc::c_int;
+    }
+
+    let mut buf = vec![0u8; 4096];
+    let len = unsafe {
+        proc_pidpath(
+            pid as libc::c_int,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            buf.len() as u32,
+        )
+    };
+    if len <= 0 {
+        return None;
+    }
+    let path_str = std::str::from_utf8(&buf[..len as usize]).ok()?;
+    Some(PathBuf::from(path_str))
+}
+
+#[cfg(windows)]
+fn process_executable_path(pid: u32) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut buf = vec![0u16; 32768];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len)
+    };
+    unsafe {
+        CloseHandle(handle);
+    }
+    if ok != 0 && len > 0 {
+        Some(PathBuf::from(OsString::from_wide(&buf[..len as usize])))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+)))]
+fn process_executable_path(_pid: u32) -> Option<PathBuf> {
+    None
 }
 
 fn binary_diagnostic(

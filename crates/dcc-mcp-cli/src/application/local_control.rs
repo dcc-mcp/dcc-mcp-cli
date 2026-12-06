@@ -298,10 +298,10 @@ pub(crate) fn is_describe_slug_http_error(status: reqwest::StatusCode, body: &st
     matches!(
         status,
         reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::NOT_FOUND
-    ) || body.contains("invalid tool slug")
+    ) && (body.contains("invalid tool slug")
         || body.contains("unknown-slug")
         || body.contains("<dcc>.<skill>.<action>")
-        || body.contains("<dcc>.<instance-id-prefix>.<tool>")
+        || body.contains("<dcc>.<instance-id-prefix>.<tool>"))
 }
 
 pub async fn describe_local(registry_dir: PathBuf, tool_slug: String) -> anyhow::Result<Value> {
@@ -1628,6 +1628,84 @@ mod tests {
         .expect("fallback on -32601 succeeds");
         assert_eq!(result["total"], 1);
         assert_eq!(result["hits"][0]["backend_tool"], "test_echo__echo");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn describe_local_preserves_non_slug_404_error_on_rest_fallback() {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use dcc_mcp_transport::discovery::file_registry::FileRegistry;
+        use tempfile::TempDir;
+
+        async fn mcp_handler(Json(body): Json<Value>) -> impl IntoResponse {
+            match body.get("method").and_then(Value::as_str) {
+                Some("initialize") => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": body.get("id").cloned().unwrap_or(json!(1)),
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "mock", "version": "0.1.0"}
+                    }
+                }))
+                .into_response(),
+                Some("notifications/initialized") => StatusCode::ACCEPTED.into_response(),
+                Some("tools/list") => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": body.get("id").cloned().unwrap_or(json!(2)),
+                    "result": {"tools": []}
+                }))
+                .into_response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+
+        async fn rest_describe_404() -> impl IntoResponse {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({
+                    "kind": "instance-not-found",
+                    "message": "instance 'py-1' is no longer available"
+                })),
+            )
+        }
+
+        let app = Router::new()
+            .route("/mcp", post(mcp_handler))
+            .route("/v1/describe", post(rest_describe_404));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let registry_dir = TempDir::new().unwrap();
+        let file_registry = FileRegistry::new(registry_dir.path()).unwrap();
+        let mut entry = ServiceEntry::new("python", "127.0.0.1", addr.port());
+        entry
+            .metadata
+            .insert("mcp_url".to_string(), format!("http://{addr}/mcp"));
+        let short_id = local_instance::instance_short(&entry);
+        file_registry.register(entry).unwrap();
+
+        let err = describe_local(
+            registry_dir.path().to_path_buf(),
+            format!("python.{short_id}.test_echo__echo_sphere"),
+        )
+        .await
+        .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("instance-not-found")
+                && message.contains("instance 'py-1' is no longer available"),
+            "non-slug 404 fallback must preserve server kind and message: {message}"
+        );
+        assert!(
+            !message.contains("Run `dccmcp search` to copy a valid slug"),
+            "non-slug 404 fallback must not be rewritten into slug guidance: {message}"
+        );
 
         server.abort();
     }

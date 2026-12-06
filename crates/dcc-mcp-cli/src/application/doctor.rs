@@ -196,15 +196,20 @@ pub async fn run_doctor(request: DoctorRequest) -> anyhow::Result<Value> {
         gateway_status.healthy,
     );
     let gateway_provider = if gateway_status.healthy {
-        if gateway_status.pid.is_some() {
-            server_binary.provider.unwrap_or("managed")
+        if gateway_status.alive {
+            gateway_status
+                .pid
+                .and_then(gateway_discovery::running_gateway_provider)
+                .unwrap_or("unknown")
         } else {
-            "external_or_running"
+            "unknown"
         }
     } else if request.auto_gateway_enabled {
-        match server_binary.source {
-            "download_on_start" => "download_on_start",
-            _ => server_binary.provider.unwrap_or("download_on_start"),
+        match (server_binary.status, server_binary.source) {
+            ("missing", "explicit") => "explicit_missing",
+            ("missing", _) if !server_binary.would_download_if_started => "missing",
+            (_, "download_on_start") => "download_on_start",
+            _ => server_binary.provider.unwrap_or("unknown"),
         }
     } else {
         "disabled"
@@ -627,5 +632,76 @@ mod diagnostic_tests {
         let rest_report = run_doctor(rest_request).await.unwrap();
         assert_eq!(rest_report["control"]["route"], "gateway");
         assert_eq!(rest_report["control"]["gateway_stats_recorded"], true);
+    }
+
+    #[tokio::test]
+    async fn run_doctor_does_not_report_download_for_missing_explicit_server_bin() {
+        let dir = tempfile::tempdir().unwrap();
+        let profiles = dir.path().join("profiles.json");
+        let missing_bin = dir.path().join("missing-dcc-mcp-server");
+        let mut request = DoctorContext::new(
+            profiles.clone(),
+            GatewayProfileStore::load(&profiles).unwrap(),
+            GatewayTarget::Local,
+            Some(missing_bin),
+            true,
+            false,
+            &Endpoint::new("http://127.0.0.1:9"),
+        )
+        .unwrap()
+        .request(Some(dir.path().to_path_buf()), None, None);
+        request.gateway_instances = Some(json!({"instances": []}));
+
+        let report = run_doctor(request).await.unwrap();
+
+        assert_eq!(report["server_binary"]["status"], "missing");
+        assert_eq!(report["server_binary"]["source"], "explicit");
+        assert_eq!(report["server_binary"]["would_download_if_started"], false);
+        assert_eq!(report["gateway"]["provider"], "explicit_missing");
+    }
+
+    #[tokio::test]
+    async fn run_doctor_reports_unknown_provider_for_healthy_gateway_with_unidentifiable_pid() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/health",
+                axum::routing::get(|| async { axum::Json(json!({"status": "ok"})) }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let profiles = dir.path().join("profiles.json");
+        // Write current test runner PID (not dccmcp/dcc-mcp-server) to pidfile and pass an
+        // existing explicit server_bin. Doctor must not attribute the running gateway to server_bin.
+        std::fs::write(
+            dir.path().join("gateway.pid"),
+            std::process::id().to_string(),
+        )
+        .unwrap();
+        let fake_server_bin = dir.path().join("dcc-mcp-server");
+        std::fs::write(&fake_server_bin, b"").unwrap();
+
+        let mut request = DoctorContext::new(
+            profiles.clone(),
+            GatewayProfileStore::load(&profiles).unwrap(),
+            GatewayTarget::Local,
+            Some(fake_server_bin),
+            true,
+            false,
+            &Endpoint::new(format!("http://127.0.0.1:{port}")),
+        )
+        .unwrap()
+        .request(Some(dir.path().to_path_buf()), None, None);
+        request.gateway_instances = Some(json!({"instances": []}));
+
+        let report = run_doctor(request).await.unwrap();
+        server.abort();
+
+        assert_eq!(report["gateway"]["status"]["healthy"], true);
+        assert_eq!(report["gateway"]["provider"], "unknown");
+        assert_eq!(report["server_binary"]["provider"], "dcc-mcp-server");
     }
 }

@@ -577,6 +577,7 @@ fn doctor_cold_start_reports_download_on_start_with_cli_fallback() {
             ("DCC_MCP_GATEWAY_PROFILES_FILE", profiles_s.as_str()),
             ("LOCALAPPDATA", cache_s.as_str()),
             ("XDG_CACHE_HOME", cache_s.as_str()),
+            ("HOME", cache_s.as_str()),
             ("DCC_MCP_PYTHON_EXECUTABLE", ""),
         ],
     );
@@ -620,6 +621,7 @@ fn doctor_cold_start_then_list_fallback_reports_running_cli_builtin() {
         ("DCC_MCP_GATEWAY_PROFILES_FILE", profiles_s.as_str()),
         ("LOCALAPPDATA", cache_s.as_str()),
         ("XDG_CACHE_HOME", cache_s.as_str()),
+        ("HOME", cache_s.as_str()),
         ("DCC_MCP_GATEWAY_DOWNLOAD_BASE", download_base.as_str()),
         ("DCC_MCP_PYTHON_EXECUTABLE", ""),
     ];
