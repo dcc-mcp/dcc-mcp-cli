@@ -58,7 +58,7 @@ pub async fn resolve_gateway_bin(gateway_bin: Option<&PathBuf>) -> anyhow::Resul
     }
 
     // Layer 3: GitHub Releases download
-    let version = env!("CARGO_PKG_VERSION");
+    let version = env!("DCC_MCP_BUNDLED_CORE_VERSION");
     if let Ok(downloaded) = download_from_github_releases(version).await {
         return Ok(downloaded);
     }
@@ -74,6 +74,8 @@ pub struct GatewayBinaryDiagnostic {
     pub status: &'static str,
     pub source: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub configured_path: Option<PathBuf>,
@@ -81,16 +83,31 @@ pub struct GatewayBinaryDiagnostic {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_provider: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
 /// Diagnose the gateway/server binary path without downloading or launching it.
 pub fn diagnose_gateway_bin(gateway_bin: Option<&PathBuf>) -> GatewayBinaryDiagnostic {
+    diagnose_gateway_bin_with_gateway_state(gateway_bin, false)
+}
+
+/// Diagnose the gateway/server binary path, accounting for whether a gateway is already running.
+pub fn diagnose_gateway_bin_with_gateway_state(
+    gateway_bin: Option<&PathBuf>,
+    gateway_running: bool,
+) -> GatewayBinaryDiagnostic {
     if let Some(explicit) = gateway_bin {
         if explicit.exists() {
             return binary_diagnostic(
                 "ok",
                 "explicit",
+                Some(explicit_provider(explicit)),
                 Some(explicit.clone()),
                 Some(explicit.clone()),
                 false,
@@ -99,10 +116,14 @@ pub fn diagnose_gateway_bin(gateway_bin: Option<&PathBuf>) -> GatewayBinaryDiagn
         return GatewayBinaryDiagnostic {
             status: "missing",
             source: "explicit",
+            provider: None,
             path: None,
             configured_path: Some(explicit.clone()),
             would_download_if_started: false,
             version: None,
+            fallback_provider: None,
+            fallback_path: None,
+            fallback_version: None,
             error: Some(format!(
                 "explicit gateway binary not found: {}",
                 explicit.display()
@@ -111,29 +132,97 @@ pub fn diagnose_gateway_bin(gateway_bin: Option<&PathBuf>) -> GatewayBinaryDiagn
     }
 
     if let Some(found) = find_in_same_dir() {
-        return binary_diagnostic("ok", "same_dir", Some(found), None, false);
+        return binary_diagnostic(
+            "ok",
+            "same_dir",
+            Some(GATEWAY_BINARY_NAME),
+            Some(found),
+            None,
+            false,
+        );
     }
 
     if let Some(cached) = find_cached_binary() {
-        return binary_diagnostic("ok", "cache", Some(cached), None, false);
+        return binary_diagnostic(
+            "ok",
+            "cache",
+            Some(GATEWAY_BINARY_NAME),
+            Some(cached),
+            None,
+            false,
+        );
+    }
+
+    if let Ok(cli_path) = crate::application::current_exe::current_exe() {
+        let cli_provider = crate::application::update::runtime_cli_name();
+        let cli_version = format!("{cli_provider} {}", env!("CARGO_PKG_VERSION"));
+        if gateway_running {
+            return GatewayBinaryDiagnostic {
+                status: "ok",
+                source: "cli_builtin",
+                provider: Some(cli_provider),
+                path: Some(cli_path),
+                configured_path: None,
+                would_download_if_started: false,
+                version: Some(cli_version),
+                fallback_provider: None,
+                fallback_path: None,
+                fallback_version: None,
+                error: None,
+            };
+        }
+        return GatewayBinaryDiagnostic {
+            status: "ok",
+            source: "download_on_start",
+            provider: Some(GATEWAY_BINARY_NAME),
+            path: None,
+            configured_path: None,
+            would_download_if_started: true,
+            version: None,
+            fallback_provider: Some(cli_provider),
+            fallback_path: Some(cli_path),
+            fallback_version: Some(cli_version),
+            error: None,
+        };
     }
 
     GatewayBinaryDiagnostic {
         status: "missing",
         source: "download_on_start",
+        provider: Some(GATEWAY_BINARY_NAME),
         path: None,
         configured_path: None,
-        would_download_if_started: true,
+        would_download_if_started: !gateway_running,
         version: None,
+        fallback_provider: None,
+        fallback_path: None,
+        fallback_version: None,
         error: Some(format!(
             "{GATEWAY_BINARY_NAME_WITH_EXT} was not found beside the CLI or in the gateway cache"
         )),
     }
 }
 
+fn explicit_provider(path: &std::path::Path) -> &'static str {
+    let stem = path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    if stem.starts_with(GATEWAY_BINARY_NAME) {
+        GATEWAY_BINARY_NAME
+    } else if matches!(stem, "dcc-mcp-cli" | "dcc-mcp-cli-bin") {
+        "dcc-mcp-cli"
+    } else if stem == "dccmcp" {
+        "dccmcp"
+    } else {
+        "explicit"
+    }
+}
+
 fn binary_diagnostic(
     status: &'static str,
     source: &'static str,
+    provider: Option<&'static str>,
     path: Option<PathBuf>,
     configured_path: Option<PathBuf>,
     would_download_if_started: bool,
@@ -145,10 +234,14 @@ fn binary_diagnostic(
     GatewayBinaryDiagnostic {
         status,
         source,
+        provider,
         path,
         configured_path,
         would_download_if_started,
         version,
+        fallback_provider: None,
+        fallback_path: None,
+        fallback_version: None,
         error,
     }
 }
@@ -202,7 +295,7 @@ fn find_in_same_dir() -> Option<PathBuf> {
 /// Look for a previously downloaded gateway binary in the cache directory.
 fn find_cached_binary() -> Option<PathBuf> {
     let cache_dir = gateway_cache_dir()?;
-    let version = env!("CARGO_PKG_VERSION");
+    let version = env!("DCC_MCP_BUNDLED_CORE_VERSION");
     let cached = cache_dir.join(version).join(GATEWAY_BINARY_NAME_WITH_EXT);
     if cached.is_file() { Some(cached) } else { None }
 }
@@ -429,5 +522,37 @@ mod tests {
         assert!(GATEWAY_BINARY_NAME_WITH_EXT.ends_with(".exe"));
         #[cfg(not(windows))]
         assert!(!GATEWAY_BINARY_NAME_WITH_EXT.ends_with(".exe"));
+    }
+
+    #[test]
+    fn diagnose_distinguishes_cold_start_download_fallback_and_running_cli_builtin() {
+        if find_in_same_dir().is_some() || find_cached_binary().is_some() {
+            return;
+        }
+        let stopped = diagnose_gateway_bin_with_gateway_state(None, false);
+        assert_eq!(stopped.status, "ok");
+        assert_eq!(stopped.source, "download_on_start");
+        assert_eq!(stopped.provider, Some(GATEWAY_BINARY_NAME));
+        assert!(stopped.path.is_none());
+        assert!(stopped.would_download_if_started);
+        assert_eq!(
+            stopped.fallback_provider,
+            Some(crate::application::update::runtime_cli_name())
+        );
+        assert!(stopped.fallback_path.is_some());
+        assert!(stopped.fallback_version.is_some());
+        assert!(stopped.error.is_none());
+
+        let running = diagnose_gateway_bin_with_gateway_state(None, true);
+        assert_eq!(running.status, "ok");
+        assert_eq!(running.source, "cli_builtin");
+        assert_eq!(
+            running.provider,
+            Some(crate::application::update::runtime_cli_name())
+        );
+        assert!(running.path.is_some());
+        assert!(running.fallback_provider.is_none());
+        assert!(running.fallback_path.is_none());
+        assert!(!running.would_download_if_started);
     }
 }
