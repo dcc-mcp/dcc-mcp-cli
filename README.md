@@ -213,6 +213,56 @@ resolves it from `DCC_MCP_CUA_BINARY`, beside the current CLI, the standard
 installation directories, versioned installs, and then `PATH`. The structured
 `ui-control` command remains the DCC-MCP route for scoped DCC calls.
 
+## Quickstart (CLI and Gateway REST)
+
+Use the CLI for shell workflows:
+
+```bash
+dccmcp list
+dccmcp search --query echo --dcc-type python
+dccmcp describe python.a1b2c3d4.test_echo__echo_sphere
+dccmcp call python.a1b2c3d4.test_echo__echo_sphere --json '{"message":"hello"}'
+```
+
+Tool slugs use `<dcc>.<instance-short-id>.<skill>__<action>` (hyphens `-` in
+skill names become `_`, for example `test-echo` -> `test_echo__echo_sphere`).
+Copy exact slugs from `dccmcp search` instead of constructing them by hand.
+
+### Gateway REST quickstart (`curl`)
+
+> **Default REST output is compact TOON (not YAML, not JSON):**
+> `POST /v1/search`, `POST /v1/describe`, `POST /v1/call`, and
+> `POST /v1/call_batch` return compact **TOON** (`Content-Type: application/toon`)
+> by default to save agent tokens. In `curl`, TOON text looks like YAML.
+>
+> Opt out to standard JSON with any of:
+> - Request header: `-H "Accept: application/json"`
+> - Request body field: `"response_format": "json"`
+> - Gateway environment variable: `DCC_MCP_GATEWAY_RESPONSE_FORMAT=json`
+
+```bash
+# Default compact TOON response (application/toon)
+curl -sS -X POST http://127.0.0.1:9765/v1/search \
+  -H "Content-Type: application/json" \
+  -d '{"query":"echo","limit":10}'
+
+# Request standard JSON instead of compact TOON
+curl -sS -X POST http://127.0.0.1:9765/v1/search \
+  -H "Accept: application/json" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"echo","limit":10}'
+
+curl -sS -X POST http://127.0.0.1:9765/v1/describe \
+  -H "Accept: application/json" \
+  -H "Content-Type: application/json" \
+  -d '{"tool_slug":"python.a1b2c3d4.test_echo__echo_sphere"}'
+
+curl -sS -X POST http://127.0.0.1:9765/v1/call \
+  -H "Accept: application/json" \
+  -H "Content-Type: application/json" \
+  -d '{"tool_slug":"python.a1b2c3d4.test_echo__echo_sphere","arguments":{"message":"hello"}}'
+```
+
 ## MCP calls
 
 ```bash

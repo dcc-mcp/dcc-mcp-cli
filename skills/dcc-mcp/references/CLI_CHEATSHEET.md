@@ -208,10 +208,30 @@ python scripts/dcc_gateway.py call maya.a1b2c3d4.maya_primitives__create_sphere 
   --json '{"radius":2.0}'
 ```
 
+## Gateway REST quickstart (TOON default vs JSON)
+
+> **Gateway REST returns compact TOON by default:** `POST /v1/search`,
+> `POST /v1/describe`, `POST /v1/call`, and `POST /v1/call_batch` return
+> `application/toon` by default to reduce agent token usage, which looks like
+> YAML when inspected with `curl`.
+>
+> To opt out to standard JSON:
+> - Send `-H "Accept: application/json"` on the HTTP request,
+> - Include `"response_format": "json"` in the JSON request body, or
+> - Start the gateway with `DCC_MCP_GATEWAY_RESPONSE_FORMAT=json`.
+
+```bash
+curl -sS -X POST http://127.0.0.1:9765/v1/search \
+  -H "Accept: application/json" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"sphere","dcc_type":"maya","limit":10}'
+```
+
 ## Slug rules
 
 - Slugs are returned by `search`; local and remote modes use the same
-  `dcc.instance.tool` shape.
+  `<dcc>.<instance-short-id>.<skill>__<action>` shape (where `-` in skill names
+  becomes `_`, for example `python.a1b2c3d4.test_echo__echo_sphere`).
 - Do not invent slugs from DCC names or tool names.
 - Re-run `list` and `search` after a DCC restart.
 

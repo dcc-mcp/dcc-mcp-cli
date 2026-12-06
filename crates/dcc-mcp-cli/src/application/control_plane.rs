@@ -219,10 +219,24 @@ impl DccControlPlane {
         if self.uses_direct_local() {
             local_control::describe_local(self.registry_dir()?, tool_slug).await
         } else {
-            self.gateway_client()
-                .describe(DescribeRequest { tool_slug })
+            match self
+                .gateway_client()
+                .describe(DescribeRequest {
+                    tool_slug: tool_slug.clone(),
+                })
                 .await
-                .map_err(Into::into)
+            {
+                Ok(value) => Ok(value),
+                Err(ClientError::Http(HttpError::Status { status, ref body }))
+                    if local_control::is_describe_slug_http_error(status, body) =>
+                {
+                    anyhow::bail!(
+                        "describe failed for slug '{tool_slug}' (HTTP {status}) — {}",
+                        local_control::describe_slug_guidance(&tool_slug),
+                    )
+                }
+                Err(err) => Err(err.into()),
+            }
         }
     }
 
