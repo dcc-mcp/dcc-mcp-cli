@@ -167,12 +167,25 @@ impl DccControlPlane {
     pub async fn search(&self, request: SearchRequest) -> anyhow::Result<Value> {
         let buddy_client = &self.buddy.as_client();
         if self.uses_direct_local() {
-            return local_control::search_local_with_buddy(
+            match local_control::search_local_with_buddy(
                 self.registry_dir()?,
-                request,
+                request.clone(),
                 buddy_client,
             )
-            .await;
+            .await
+            {
+                Ok(value) => return Ok(value),
+                Err(local_err)
+                    if self.auto_gateway_enabled
+                        && local_control::is_direct_discovery_unsupported(&local_err) =>
+                {
+                    if let Ok(value) = self.gateway_client().search(request).await {
+                        return Ok(value);
+                    }
+                    return Err(local_err);
+                }
+                Err(local_err) => return Err(local_err),
+            }
         }
         if request.gateway_only.is_some() {
             // `--gateway-only` compares the local `tools/list` inventory
@@ -220,7 +233,23 @@ impl DccControlPlane {
 
     pub async fn describe(&self, tool_slug: String) -> anyhow::Result<Value> {
         if self.uses_direct_local() {
-            local_control::describe_local(self.registry_dir()?, tool_slug).await
+            match local_control::describe_local(self.registry_dir()?, tool_slug.clone()).await {
+                Ok(value) => Ok(value),
+                Err(local_err)
+                    if self.auto_gateway_enabled
+                        && local_control::is_direct_discovery_unsupported(&local_err) =>
+                {
+                    match self
+                        .gateway_client()
+                        .describe(DescribeRequest { tool_slug })
+                        .await
+                    {
+                        Ok(value) => Ok(value),
+                        Err(_) => Err(local_err),
+                    }
+                }
+                Err(local_err) => Err(local_err),
+            }
         } else {
             match self
                 .gateway_client()
