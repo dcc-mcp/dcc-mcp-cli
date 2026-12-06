@@ -694,8 +694,12 @@ fn doctor_running_cli_builtin_ignores_newly_cached_standalone_binary() {
     let list_payload = run_json_with_env(&["--base-url", &gateway_url, "list"], &envs);
     assert_eq!(list_payload["total"], 0);
 
-    let cached_dir = cache_dir
-        .path()
+    #[cfg(target_os = "macos")]
+    let cache_root = cache_dir.path().join("Library").join("Caches");
+    #[cfg(not(target_os = "macos"))]
+    let cache_root = cache_dir.path().to_path_buf();
+
+    let cached_dir = cache_root
         .join("dcc-mcp")
         .join("gateway")
         .join(env!("DCC_MCP_BUNDLED_CORE_VERSION"));
@@ -724,6 +728,14 @@ fn doctor_running_cli_builtin_ignores_newly_cached_standalone_binary() {
     );
 
     let _ = run_json_with_env(&["gateway", "stop", "--port", &port_s], &envs);
+
+    let stopped_doctor = run_json_with_env(&["doctor", "--gateway-port", &port_s], &envs);
+    assert_eq!(stopped_doctor["gateway"]["status"]["healthy"], false);
+    assert_eq!(stopped_doctor["server_binary"]["source"], "cache");
+    assert_eq!(
+        stopped_doctor["server_binary"]["path"].as_str(),
+        Some(cached_bin.to_string_lossy().as_ref())
+    );
 }
 
 #[test]

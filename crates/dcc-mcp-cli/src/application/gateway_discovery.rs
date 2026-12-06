@@ -120,7 +120,6 @@ pub fn diagnose_gateway_bin_with_running_process(
 ) -> GatewayBinaryDiagnostic {
     if gateway_running && let Some(process) = running_process {
         if is_cli_provider(process.provider) {
-            let (version, _) = probe_binary_version(&process.path);
             return GatewayBinaryDiagnostic {
                 status: "ok",
                 source: "cli_builtin",
@@ -128,7 +127,7 @@ pub fn diagnose_gateway_bin_with_running_process(
                 path: Some(process.path.clone()),
                 configured_path: None,
                 would_download_if_started: false,
-                version,
+                version: None,
                 fallback_provider: None,
                 fallback_path: None,
                 fallback_version: None,
@@ -136,14 +135,19 @@ pub fn diagnose_gateway_bin_with_running_process(
             };
         }
         if process.provider == GATEWAY_BINARY_NAME {
-            return binary_diagnostic(
-                "ok",
-                "running_process",
-                Some(process.provider),
-                Some(process.path.clone()),
-                None,
-                false,
-            );
+            return GatewayBinaryDiagnostic {
+                status: "ok",
+                source: "running_process",
+                provider: Some(process.provider),
+                path: Some(process.path.clone()),
+                configured_path: None,
+                would_download_if_started: false,
+                version: None,
+                fallback_provider: None,
+                fallback_path: None,
+                fallback_version: None,
+                error: None,
+            };
         }
     }
 
@@ -599,7 +603,15 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// - macOS:   `~/Library/Caches/dcc-mcp/gateway`
 /// - Linux:   `~/.cache/dcc-mcp/gateway` (respects `$XDG_CACHE_HOME`)
 fn gateway_cache_dir() -> Option<PathBuf> {
-    dirs::cache_dir().map(|d| d.join("dcc-mcp").join("gateway"))
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::cache_dir);
+    #[cfg(not(windows))]
+    let base = dirs::cache_dir();
+
+    base.map(|d| d.join("dcc-mcp").join("gateway"))
 }
 
 #[cfg(test)]
@@ -752,6 +764,27 @@ mod tests {
         assert_eq!(standalone_diag.provider, Some(GATEWAY_BINARY_NAME));
         assert_eq!(standalone_diag.path, Some(running_standalone.path));
         assert!(standalone_diag.configured_path.is_none());
+        assert!(standalone_diag.version.is_none());
+        assert!(standalone_diag.error.is_none());
         assert!(!standalone_diag.would_download_if_started);
+
+        // Even when the running process path exists on disk, doctor must not spawn `--version`
+        // against it because disk state can diverge from the live process or hang indefinitely.
+        let existing_exe = std::env::current_exe().unwrap();
+        for (provider, expected_source) in [
+            (cli_name, "cli_builtin"),
+            (GATEWAY_BINARY_NAME, "running_process"),
+        ] {
+            let live_process = RunningGatewayProcess {
+                provider,
+                path: existing_exe.clone(),
+            };
+            let live_diag =
+                diagnose_gateway_bin_with_running_process(None, true, Some(&live_process));
+            assert_eq!(live_diag.source, expected_source);
+            assert_eq!(live_diag.path, Some(existing_exe.clone()));
+            assert!(live_diag.version.is_none());
+            assert!(live_diag.error.is_none());
+        }
     }
 }
