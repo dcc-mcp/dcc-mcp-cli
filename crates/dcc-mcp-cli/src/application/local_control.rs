@@ -204,17 +204,12 @@ async fn search_entry_with_query(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let mut payload = call_result_payload(&search_result).unwrap_or(search_result);
-            if let Ok(candidate_result) = candidate_call
-                && let Some(obj) = payload.as_object_mut()
-            {
+            if let Ok(candidate_result) = candidate_call {
                 let candidates = call_result_payload(&candidate_result).unwrap_or(candidate_result);
-                obj.insert(
-                    "skill_candidates".to_string(),
-                    candidates
-                        .get("skill_candidates")
-                        .cloned()
-                        .unwrap_or_else(|| json!([])),
-                );
+                // Core's `search_skills(dcc)` scans only the exact-DCC shard,
+                // so it omits `any`/empty-DCC skills. Union both result sets;
+                // DCC compatibility is applied later, before truncation.
+                merge_skill_candidates(&mut payload, &candidates);
             }
             if let Some(discovery_url) = local_instance::discovery_mcp_url(entry)
                 && let Ok(tools) = list_mcp_tools(&discovery_url).await
@@ -222,17 +217,17 @@ async fn search_entry_with_query(
                 let matched = filter_mcp_tools_by_query(tools, query, limit);
                 if !is_error {
                     merge_tool_hits_into_payload(&mut payload, matched, limit);
-                    finalize_search_payload(&mut payload, limit);
+                    finalize_search_payload(&mut payload, limit, &entry.dcc_type);
                     return Ok(payload);
                 }
                 if !matched.is_empty() {
                     let mut fallback = json!({ "tools": matched });
-                    finalize_search_payload(&mut fallback, limit);
+                    finalize_search_payload(&mut fallback, limit, &entry.dcc_type);
                     return Ok(fallback);
                 }
             }
             if !is_error {
-                finalize_search_payload(&mut payload, limit);
+                finalize_search_payload(&mut payload, limit, &entry.dcc_type);
                 return Ok(payload);
             }
             if local_instance::is_sidecar(entry)
@@ -281,21 +276,23 @@ async fn search_entry_with_query(
     }
 }
 
-/// Normalized names of a discovered tool for alias-aware identity comparison.
-///
-/// Mirrors Core's `extract_bare_tool_name` (`dcc-mcp-gateway-core` capability
-/// naming): a name of the form `<skill>__<action>` may also be published as
-/// just `<action>` on `tools/list` when that bare name is unique on the
-/// instance. `full` is the wire name, `bare` strips one skill prefix, and
-/// `namespaced` records whether a prefix was present.
-fn tool_names(tool: &Value) -> (String, String, bool) {
-    let full = tool
-        .get("name")
+/// Normalize a tool name for comparison (case/separator insensitive).
+fn normalized_name(tool: &Value) -> String {
+    tool.get("name")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase()
-        .replace('-', "_");
+        .replace('-', "_")
+}
+
+/// Bare action name of a registered tool, derived only when the owning skill
+/// is explicitly reported. Mirrors Core's `extract_bare_tool_name`: a skill
+/// action registered as `<skill>__<action>` may be published on `tools/list`
+/// as just `<action>` when that bare name is unique. Without a verifiable
+/// `skill_name` binding we never guess a prefix — `custom__paint_layer` and
+/// `paint_layer` are distinct registered actions, not aliases.
+fn registered_bare_name(tool: &Value) -> Option<String> {
     let skill = tool
         .get("skill_name")
         .and_then(Value::as_str)
@@ -308,30 +305,36 @@ fn tool_names(tool: &Value) -> (String, String, bool) {
         .trim()
         .to_ascii_lowercase()
         .replace('-', "_");
-    if !skill.is_empty() {
-        let prefix = format!("{skill}__");
-        if full.starts_with(&prefix) {
-            let bare = full[prefix.len()..].to_string();
-            return (full, bare, true);
-        }
+    if skill.is_empty() {
+        return None;
     }
-    match full.split_once("__") {
-        Some((_, bare)) if !bare.is_empty() => (full.clone(), bare.to_string(), true),
-        _ => (full.clone(), full, false),
-    }
+    let full = normalized_name(tool);
+    let prefix = format!("{skill}__");
+    full.strip_prefix(&prefix).map(str::to_string)
 }
 
-/// Two hits describe the same tool when their bare action names match and at
-/// least one wire form is bare, or both full names match. This merges
-/// `search_tools` registered names with `tools/list` bare/prefixed names while
-/// keeping distinct tools that merely share a trailing action name.
-fn same_tool(left: &Value, right: &Value) -> bool {
-    let (left_full, left_bare, left_prefixed) = tool_names(left);
-    let (right_full, right_bare, right_prefixed) = tool_names(right);
-    if left_bare.is_empty() || right_bare.is_empty() {
+/// Whether a `tools/list` hit duplicates an already-registered tool hit.
+///
+/// Registered names are authoritative: an exact normalized-name match is a
+/// duplicate. A bare `tools/list` name additionally matches a registered tool
+/// only when that tool has a verifiable skill binding and its derived bare
+/// name is identical *and unambiguous* among the registered set. A bare name
+/// that is itself a registered action is never collapsed into a prefixed one.
+fn is_duplicate_tool(list_tool: &Value, registered: &[Value]) -> bool {
+    let name = normalized_name(list_tool);
+    if name.is_empty() {
+        return true;
+    }
+    if registered.iter().any(|tool| normalized_name(tool) == name) {
+        return true;
+    }
+    if name.contains("__") {
         return false;
     }
-    left_bare == right_bare && (!left_prefixed || !right_prefixed || left_full == right_full)
+    let mut alias_matches = registered
+        .iter()
+        .filter(|tool| registered_bare_name(tool).as_deref() == Some(name.as_str()));
+    alias_matches.next().is_some() && alias_matches.next().is_none()
 }
 
 fn merge_tool_hits_into_payload(payload: &mut Value, matched_from_list: Vec<Value>, limit: usize) {
@@ -344,15 +347,14 @@ fn merge_tool_hits_into_payload(payload: &mut Value, matched_from_list: Vec<Valu
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    // Snapshot the authoritative `search_tools` hits (registered names) before
+    // adding any `tools/list` rows so alias matching cannot cascade.
+    let registered = merged.clone();
     for tool in matched_from_list {
-        if tool
-            .get("name")
-            .and_then(Value::as_str)
-            .is_none_or(str::is_empty)
-        {
+        if normalized_name(&tool).is_empty() {
             continue;
         }
-        if merged.iter().any(|existing| same_tool(existing, &tool)) {
+        if is_duplicate_tool(&tool, &registered) {
             continue;
         }
         merged.push(tool);
@@ -366,11 +368,64 @@ fn merge_tool_hits_into_payload(payload: &mut Value, matched_from_list: Vec<Valu
     obj.insert("tools".to_string(), Value::Array(merged));
 }
 
+/// Union unloaded skill candidates from the full (unscoped) and DCC-scoped
+/// `search_tools` calls, keyed by skill name. Core's DCC-scoped query reads
+/// only the exact-DCC shard and silently drops `any`/empty-DCC skills, so
+/// replacing the full result set loses those compatible candidates.
+fn merge_skill_candidates(payload: &mut Value, other: &Value) {
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    let mut merged = obj
+        .get("skill_candidates")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut seen: std::collections::HashSet<String> = merged
+        .iter()
+        .filter_map(|skill| {
+            skill
+                .get("skill_name")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+    for skill in other
+        .get("skill_candidates")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(name) = skill.get("skill_name").and_then(Value::as_str) else {
+            continue;
+        };
+        if seen.insert(name.to_string()) {
+            merged.push(skill.clone());
+        }
+    }
+    obj.insert("skill_candidates".to_string(), Value::Array(merged));
+}
+
+/// Keep only unloaded skill candidates compatible with the selected DCC.
+/// Empty DCC and `any` are universal; a concrete DCC must match exactly.
+fn dcc_compatible(skill: &Value, dcc_type: &str) -> bool {
+    let skill_dcc = skill
+        .get("dcc")
+        .or_else(|| skill.get("dcc_type"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    skill_dcc.is_empty()
+        || skill_dcc.eq_ignore_ascii_case("any")
+        || skill_dcc.eq_ignore_ascii_case(dcc_type)
+}
+
 /// Re-apply the shared page budget after merging separate result sources.
 ///
 /// Core lets `tools` claim the full budget before `skill_candidates` fill the
-/// remainder; keep the same wire contract when the CLI widens the tool set.
-fn finalize_search_payload(payload: &mut Value, limit: usize) {
+/// remainder. DCC compatibility is applied here — before truncation — so a
+/// compatible candidate from a later page is not lost to an incompatible one.
+fn finalize_search_payload(payload: &mut Value, limit: usize, dcc_type: &str) {
     let Some(obj) = payload.as_object_mut() else {
         return;
     };
@@ -386,6 +441,7 @@ fn finalize_search_payload(payload: &mut Value, limit: usize) {
         .get_mut("skill_candidates")
         .and_then(Value::as_array_mut)
     {
+        candidates.retain(|skill| dcc_compatible(skill, dcc_type));
         candidates.truncate(limit.saturating_sub(tools_kept));
     }
     let returned = obj
@@ -2414,5 +2470,208 @@ mod tests {
         );
 
         handle.shutdown().await;
+    }
+
+    /// Distinct registered actions sharing a `__` suffix must never collapse:
+    /// only a verifiable skill binding authorizes stripping a skill prefix.
+    #[test]
+    fn merge_tool_hits_keeps_distinct_registered_actions_with_same_suffix() {
+        let mut payload = json!({
+            "tools": [
+                {
+                    "name": "custom__paint_layer",
+                    "description": "Custom paint layer action"
+                },
+                {
+                    "name": "paint_layer",
+                    "description": "Standalone paint layer action"
+                }
+            ]
+        });
+        let from_list = vec![json!({
+            "name": "paint_layer",
+            "description": "Standalone paint layer action"
+        })];
+        merge_tool_hits_into_payload(&mut payload, from_list, 10);
+        let names: Vec<&str> = payload["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert!(names.contains(&"custom__paint_layer"));
+        assert!(names.contains(&"paint_layer"));
+        assert_eq!(names.len(), 2, "distinct actions must survive: {payload}");
+    }
+
+    /// Core's DCC-scoped `search_skills` scans only the exact-DCC shard; the
+    /// union of both calls must keep `any`/empty-DCC candidates, and the CLI
+    /// must drop incompatible ones before applying the result limit.
+    #[test]
+    fn finalize_search_payload_unions_candidates_and_filters_dcc_before_limit() {
+        let mut payload = json!({
+            "tools": [],
+            "skill_candidates": [
+                {"skill_name": "blender-only", "dcc": "blender"},
+                {"skill_name": "maya-only", "dcc": "maya"},
+                {"skill_name": "generic-any", "dcc": "any"},
+                {"skill_name": "untyped", "dcc": ""}
+            ]
+        });
+        let dcc_scoped = json!({
+            "skill_candidates": [
+                {"skill_name": "blender-only", "dcc": "blender"},
+                {"skill_name": "maya-only", "dcc": "maya"}
+            ]
+        });
+        // The DCC-scoped result is a strict subset here; merging must not
+        // overwrite the full result (which carries generic-any/untyped rows).
+        assert_eq!(dcc_scoped["skill_candidates"].as_array().unwrap().len(), 2);
+        merge_skill_candidates(&mut payload, &dcc_scoped);
+        assert!(
+            payload["skill_candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["skill_name"] == "generic-any"),
+            "full result's any-DCC candidate was overwritten: {payload}"
+        );
+        // The incompatible blender row sorts first; if truncation happened
+        // before the DCC filter it would steal a slot from generic-any.
+        finalize_search_payload(&mut payload, 2, "maya");
+        let names: Vec<&str> = payload["skill_candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["skill_name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["maya-only", "generic-any"],
+            "compatible any/empty-DCC candidates must survive the limit: {payload}"
+        );
+        assert_eq!(payload["total"], 2);
+    }
+
+    /// End-to-end: Core's DCC-scoped query only returns exact-DCC candidates.
+    /// A generic (`dcc: any`) unloaded skill must still surface in `search_local`.
+    #[tokio::test]
+    async fn local_search_keeps_generic_unloaded_skill_from_full_result() {
+        use axum::Json;
+        use axum::Router;
+        use axum::http::{HeaderMap, StatusCode, header};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::post;
+        use dcc_mcp_transport::discovery::file_registry::FileRegistry;
+        use tempfile::TempDir;
+
+        async fn mcp_handler(headers: HeaderMap, Json(body): Json<Value>) -> Response {
+            let accept = headers
+                .get(header::ACCEPT)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default();
+            if !(accept.contains("application/json") && accept.contains("text/event-stream")) {
+                return StatusCode::NOT_ACCEPTABLE.into_response();
+            }
+            let id = body.get("id").cloned().unwrap_or(Value::Null);
+            match body
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+            {
+                "initialize" => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {"tools": {"listChanged": true}},
+                        "serverInfo": {"name": "mock-dcc", "version": "0.1.0"}
+                    }
+                }))
+                .into_response(),
+                "notifications/initialized" => {
+                    (StatusCode::ACCEPTED, Json(json!({}))).into_response()
+                }
+                "tools/call" => {
+                    let args = body
+                        .get("params")
+                        .and_then(|p| p.get("arguments"))
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    // Mimic Core's dcc-shard fast path: the scoped query sees
+                    // only exact-DCC skills; the unscoped query sees all.
+                    let dcc = args.get("dcc").and_then(Value::as_str).unwrap_or_default();
+                    let mut candidates = vec![json!({
+                        "kind": "skill_candidate",
+                        "skill_name": "generic-toolkit",
+                        "dcc": "any",
+                        "description": "Generic toolkit",
+                        "matching_tools": [],
+                        "requires_load_skill": true
+                    })];
+                    if dcc.eq_ignore_ascii_case("maya") {
+                        candidates.push(json!({
+                            "kind": "skill_candidate",
+                            "skill_name": "maya-toolkit",
+                            "dcc": "maya",
+                            "description": "Maya toolkit",
+                            "matching_tools": [],
+                            "requires_load_skill": true
+                        }));
+                    }
+                    let payload = json!({ "tools": [], "skill_candidates": candidates });
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "isError": false,
+                            "content": [{"type": "text", "text": payload.to_string()}]
+                        }
+                    }))
+                    .into_response()
+                }
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+
+        let app = Router::new().route("/mcp", post(mcp_handler));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let registry_dir = TempDir::new().unwrap();
+        let file_registry = FileRegistry::new(registry_dir.path()).unwrap();
+        let mut entry = ServiceEntry::new("maya", "127.0.0.1", 0);
+        entry
+            .metadata
+            .insert("mcp_url".to_string(), format!("http://{addr}/mcp"));
+        file_registry.register(entry).unwrap();
+
+        let result = search_local(
+            registry_dir.path().to_path_buf(),
+            SearchRequest {
+                query: Some("toolkit".to_string()),
+                dcc_type: Some("maya".to_string()),
+                instance_id: None,
+                limit: Some(10),
+                gateway_only: None,
+            },
+        )
+        .await
+        .expect("local search succeeds");
+
+        let skills: Vec<&str> = result["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["skill_name"].as_str())
+            .collect();
+        assert!(
+            skills.contains(&"generic-toolkit"),
+            "generic any-DCC skill lost by dcc-scoped overwrite: {result}"
+        );
+        assert!(skills.contains(&"maya-toolkit"));
+
+        server.abort();
     }
 }
