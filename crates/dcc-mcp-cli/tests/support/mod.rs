@@ -783,6 +783,12 @@ pub(crate) fn spawn_local_mcp_fixture() -> LocalMcpFixture {
                                             "name": "workflow__run",
                                             "description": "Run workflow",
                                             "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}}
+                                        },
+                                        {
+                                            "name": "test_echo__echo",
+                                            "description": "Echo input payload",
+                                            "inputSchema": {"type": "object", "properties": {}},
+                                            "_meta": {"dcc": {"skill_name": "test-echo"}}
                                         }
                                     ]
                                 }
@@ -841,13 +847,17 @@ pub(crate) fn spawn_local_mcp_fixture() -> LocalMcpFixture {
                                         "skill_candidates": []
                                     })
                                 } else if query == "echo" {
-                                    // Untyped loaded skill tool (`dcc == ""`) is dropped if
-                                    // the caller sends a `dcc` filter to `search_tools`.
+                                    // Reproduce Core v0.22.5 `ToolRegistry::list_actions(dcc)`:
+                                    // when a specific `dcc` is passed, `search_tools` only returns
+                                    // tools scoped to that `dcc` or `"any"`, omitting untyped
+                                    // (`dcc == ""`) loaded tools.
                                     let dcc_filter = arguments
                                         .get("dcc")
                                         .and_then(Value::as_str)
                                         .unwrap_or_default();
-                                    let tools = if dcc_filter.is_empty() {
+                                    let tools = if dcc_filter.is_empty()
+                                        || dcc_filter.eq_ignore_ascii_case("any")
+                                    {
                                         vec![json!({
                                             "kind": "tool",
                                             "name": "test_echo__echo",
@@ -860,7 +870,7 @@ pub(crate) fn spawn_local_mcp_fixture() -> LocalMcpFixture {
                                             "skill_name": "test-echo"
                                         })]
                                     } else {
-                                        vec![]
+                                        Vec::new()
                                     };
                                     json!({
                                         "total": tools.len(),
