@@ -191,19 +191,23 @@ pub async fn run_doctor(request: DoctorRequest) -> anyhow::Result<Value> {
         Err(err) => inventory_error(err, &registry_dir),
     };
 
-    let server_binary = gateway_discovery::diagnose_gateway_bin_with_gateway_state(
+    let running_gateway = if gateway_status.healthy && gateway_status.alive {
+        gateway_status
+            .pid
+            .and_then(gateway_discovery::running_gateway_process)
+    } else {
+        None
+    };
+    let server_binary = gateway_discovery::diagnose_gateway_bin_with_running_process(
         request.server_bin.as_ref(),
         gateway_status.healthy,
+        running_gateway.as_ref(),
     );
     let gateway_provider = if gateway_status.healthy {
-        if gateway_status.alive {
-            gateway_status
-                .pid
-                .and_then(gateway_discovery::running_gateway_provider)
-                .unwrap_or("unknown")
-        } else {
-            "unknown"
-        }
+        running_gateway
+            .as_ref()
+            .map(|process| process.provider)
+            .unwrap_or("unknown")
     } else if request.auto_gateway_enabled {
         match (server_binary.status, server_binary.source) {
             ("missing", "explicit") => "explicit_missing",
@@ -772,6 +776,7 @@ mod diagnostic_tests {
         assert_eq!(report_a["gateway"]["status"]["pid"], Value::Null);
         assert_eq!(report_a["gateway"]["status"]["alive"], false);
         assert_eq!(report_a["gateway"]["provider"], "unknown");
+        assert_ne!(report_a["server_binary"]["source"], "cli_builtin");
     }
 
     #[tokio::test]
@@ -816,6 +821,7 @@ mod diagnostic_tests {
             assert_eq!(report["gateway"]["status"]["pid"], Value::Null);
             assert_eq!(report["gateway"]["status"]["alive"], false);
             assert_eq!(report["gateway"]["provider"], "unknown");
+            assert_ne!(report["server_binary"]["source"], "cli_builtin");
         }
 
         server.abort();

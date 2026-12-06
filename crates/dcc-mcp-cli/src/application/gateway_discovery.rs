@@ -92,15 +92,31 @@ pub struct GatewayBinaryDiagnostic {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningGatewayProcess {
+    pub provider: &'static str,
+    pub path: PathBuf,
+}
+
 /// Diagnose the gateway/server binary path without downloading or launching it.
 pub fn diagnose_gateway_bin(gateway_bin: Option<&PathBuf>) -> GatewayBinaryDiagnostic {
-    diagnose_gateway_bin_with_gateway_state(gateway_bin, false)
+    diagnose_gateway_bin_with_running_process(gateway_bin, false, None)
 }
 
 /// Diagnose the gateway/server binary path, accounting for whether a gateway is already running.
 pub fn diagnose_gateway_bin_with_gateway_state(
     gateway_bin: Option<&PathBuf>,
     gateway_running: bool,
+) -> GatewayBinaryDiagnostic {
+    diagnose_gateway_bin_with_running_process(gateway_bin, gateway_running, None)
+}
+
+/// Diagnose the gateway/server binary path, accounting for whether a gateway is already running
+/// and the verified executable/provider of the running process when known.
+pub fn diagnose_gateway_bin_with_running_process(
+    gateway_bin: Option<&PathBuf>,
+    gateway_running: bool,
+    running_process: Option<&RunningGatewayProcess>,
 ) -> GatewayBinaryDiagnostic {
     if let Some(explicit) = gateway_bin {
         if explicit.exists() {
@@ -153,24 +169,53 @@ pub fn diagnose_gateway_bin_with_gateway_state(
         );
     }
 
+    if gateway_running {
+        if let Some(process) = running_process {
+            if is_cli_provider(process.provider) {
+                let cli_version = format!("{} {}", process.provider, env!("CARGO_PKG_VERSION"));
+                return GatewayBinaryDiagnostic {
+                    status: "ok",
+                    source: "cli_builtin",
+                    provider: Some(process.provider),
+                    path: Some(process.path.clone()),
+                    configured_path: None,
+                    would_download_if_started: false,
+                    version: Some(cli_version),
+                    fallback_provider: None,
+                    fallback_path: None,
+                    fallback_version: None,
+                    error: None,
+                };
+            }
+            if process.provider == GATEWAY_BINARY_NAME {
+                return binary_diagnostic(
+                    "ok",
+                    "running_process",
+                    Some(process.provider),
+                    Some(process.path.clone()),
+                    None,
+                    false,
+                );
+            }
+        }
+        return GatewayBinaryDiagnostic {
+            status: "unknown",
+            source: "unknown",
+            provider: None,
+            path: None,
+            configured_path: None,
+            would_download_if_started: false,
+            version: None,
+            fallback_provider: None,
+            fallback_path: None,
+            fallback_version: None,
+            error: None,
+        };
+    }
+
     if let Ok(cli_path) = crate::application::current_exe::current_exe() {
         let cli_provider = crate::application::update::runtime_cli_name();
         let cli_version = format!("{cli_provider} {}", env!("CARGO_PKG_VERSION"));
-        if gateway_running {
-            return GatewayBinaryDiagnostic {
-                status: "ok",
-                source: "cli_builtin",
-                provider: Some(cli_provider),
-                path: Some(cli_path),
-                configured_path: None,
-                would_download_if_started: false,
-                version: Some(cli_version),
-                fallback_provider: None,
-                fallback_path: None,
-                fallback_version: None,
-                error: None,
-            };
-        }
         return GatewayBinaryDiagnostic {
             status: "ok",
             source: "download_on_start",
@@ -192,7 +237,7 @@ pub fn diagnose_gateway_bin_with_gateway_state(
         provider: Some(GATEWAY_BINARY_NAME),
         path: None,
         configured_path: None,
-        would_download_if_started: !gateway_running,
+        would_download_if_started: true,
         version: None,
         fallback_provider: None,
         fallback_path: None,
@@ -203,9 +248,14 @@ pub fn diagnose_gateway_bin_with_gateway_state(
     }
 }
 
-pub(crate) fn running_gateway_provider(pid: u32) -> Option<&'static str> {
-    let exe = process_executable_path(pid)?;
-    known_provider_for_executable(&exe)
+pub(crate) fn running_gateway_process(pid: u32) -> Option<RunningGatewayProcess> {
+    let path = process_executable_path(pid)?;
+    let provider = known_provider_for_executable(&path)?;
+    Some(RunningGatewayProcess { provider, path })
+}
+
+fn is_cli_provider(provider: &str) -> bool {
+    matches!(provider, "dccmcp" | "dcc-mcp-cli")
 }
 
 fn known_provider_for_executable(path: &std::path::Path) -> Option<&'static str> {
@@ -622,16 +672,44 @@ mod tests {
         assert!(stopped.fallback_version.is_some());
         assert!(stopped.error.is_none());
 
-        let running = diagnose_gateway_bin_with_gateway_state(None, true);
-        assert_eq!(running.status, "ok");
-        assert_eq!(running.source, "cli_builtin");
+        let unknown_running = diagnose_gateway_bin_with_gateway_state(None, true);
+        assert_eq!(unknown_running.status, "unknown");
+        assert_eq!(unknown_running.source, "unknown");
+        assert!(unknown_running.provider.is_none());
+        assert!(unknown_running.path.is_none());
+        assert!(unknown_running.fallback_provider.is_none());
+        assert!(unknown_running.fallback_path.is_none());
+        assert!(!unknown_running.would_download_if_started);
+
+        let cli_name = crate::application::update::runtime_cli_name();
+        let cli_process = RunningGatewayProcess {
+            provider: cli_name,
+            path: PathBuf::from("/opt/bin/dccmcp"),
+        };
+        let running_cli = diagnose_gateway_bin_with_running_process(None, true, Some(&cli_process));
+        assert_eq!(running_cli.status, "ok");
+        assert_eq!(running_cli.source, "cli_builtin");
+        assert_eq!(running_cli.provider, Some(cli_name));
+        assert_eq!(running_cli.path, Some(cli_process.path.clone()));
+        assert!(running_cli.fallback_provider.is_none());
+        assert!(running_cli.fallback_path.is_none());
+        assert!(!running_cli.would_download_if_started);
+
+        let standalone_process = RunningGatewayProcess {
+            provider: GATEWAY_BINARY_NAME,
+            path: PathBuf::from("/opt/standalone/dcc-mcp-server"),
+        };
+        let running_standalone =
+            diagnose_gateway_bin_with_running_process(None, true, Some(&standalone_process));
+        assert_eq!(running_standalone.status, "ok");
+        assert_eq!(running_standalone.source, "running_process");
+        assert_eq!(running_standalone.provider, Some(GATEWAY_BINARY_NAME));
         assert_eq!(
-            running.provider,
-            Some(crate::application::update::runtime_cli_name())
+            running_standalone.path,
+            Some(standalone_process.path.clone())
         );
-        assert!(running.path.is_some());
-        assert!(running.fallback_provider.is_none());
-        assert!(running.fallback_path.is_none());
-        assert!(!running.would_download_if_started);
+        assert!(running_standalone.fallback_provider.is_none());
+        assert!(running_standalone.fallback_path.is_none());
+        assert!(!running_standalone.would_download_if_started);
     }
 }

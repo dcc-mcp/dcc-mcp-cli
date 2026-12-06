@@ -763,3 +763,66 @@ fn doctor_dual_port_shared_registry_attributes_each_port_to_its_own_gateway() {
     assert_eq!(doctor2["gateway"]["status"]["pid"], pid2);
     assert_eq!(doctor2["gateway"]["status"]["alive"], true);
 }
+
+#[test]
+fn doctor_independent_gateway_does_not_report_cli_builtin() {
+    use dcc_mcp_transport::discovery::{
+        file_registry::FileRegistry,
+        types::{GATEWAY_SENTINEL_DCC_TYPE, ServiceEntry},
+    };
+
+    let fixture = spawn_gateway_fixture();
+    let port_s = fixture.base_url.rsplit(':').next().unwrap().to_string();
+    let port = port_s.parse::<u16>().unwrap();
+
+    let registry = TempDir::new().unwrap();
+    let registry_s = registry.path().to_string_lossy().to_string();
+    let profiles = NamedTempFile::new().unwrap();
+    let profiles_s = profiles.path().to_string_lossy().to_string();
+    let cache_dir = TempDir::new().unwrap();
+    let cache_s = cache_dir.path().to_string_lossy().to_string();
+    let envs = [
+        ("DCC_MCP_REGISTRY_DIR", registry_s.as_str()),
+        ("DCC_MCP_GATEWAY_PROFILES_FILE", profiles_s.as_str()),
+        ("LOCALAPPDATA", cache_s.as_str()),
+        ("XDG_CACHE_HOME", cache_s.as_str()),
+        ("HOME", cache_s.as_str()),
+        ("DCC_MCP_PYTHON_EXECUTABLE", ""),
+    ];
+
+    let mut sentinel = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", port);
+    sentinel.metadata.insert(
+        "gateway_health_url".to_string(),
+        format!("http://127.0.0.1:{port}/health"),
+    );
+    sentinel.metadata.insert(
+        "gateway_process_pid".to_string(),
+        std::process::id().to_string(),
+    );
+    FileRegistry::new(registry.path())
+        .unwrap()
+        .register(sentinel)
+        .unwrap();
+
+    let doctor = run_json_with_env(
+        &[
+            "--no-update-maintenance",
+            "doctor",
+            "--gateway-port",
+            &port_s,
+        ],
+        &envs,
+    );
+    if doctor["server_binary"]["source"] == "same_dir" {
+        return;
+    }
+
+    assert_eq!(doctor["gateway"]["status"]["healthy"], true);
+    assert_eq!(doctor["gateway"]["provider"], "unknown");
+    assert_ne!(doctor["server_binary"]["source"], "cli_builtin");
+    assert_eq!(doctor["server_binary"]["source"], "unknown");
+    assert_eq!(doctor["server_binary"]["status"], "unknown");
+    assert_eq!(doctor["server_binary"]["provider"], serde_json::Value::Null);
+    assert_eq!(doctor["server_binary"]["path"], serde_json::Value::Null);
+    assert_eq!(doctor["server_binary"]["would_download_if_started"], false);
+}
