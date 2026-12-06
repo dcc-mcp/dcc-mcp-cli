@@ -175,43 +175,64 @@ async fn search_entry_with_query(
 ) -> anyhow::Result<Value> {
     let target_url =
         local_instance::discovery_mcp_url(entry).unwrap_or_else(|| local_instance::mcp_url(entry));
-    // Pass `dcc` so the server pre-filters unloaded skill candidates before
-    // applying `limit`. Core v0.22.5's `search_tools` scopes `list_actions(dcc)`
-    // to `dcc` + `any` and omits loaded untyped (`""`) or cross-DCC tools, so
-    // we also merge matching loaded tools from `tools/list` when a discovery
-    // endpoint is available.
+    // Loaded tools must keep Core's full matching semantics (name, description,
+    // category, tags, schema properties and loaded-skill hints). Core applies
+    // its `dcc` filter to `list_actions(dcc)`, which drops loaded untyped
+    // (`""`) and cross-DCC tools, so this call deliberately omits `dcc`.
     let search_call = mcp_call_tool(
         &target_url,
         "search_tools",
-        json!({
-            "query": query,
-            "dcc": entry.dcc_type,
-            "limit": limit,
-        }),
+        json!({ "query": query, "limit": limit }),
         None,
     )
     .await;
 
     match search_call {
         Ok(search_result) => {
+            // Unloaded skill candidates still need Core's DCC filter applied
+            // *before* it truncates to `limit`; filtering them client-side
+            // after truncation would silently lose valid later-page hits.
+            let candidate_call = mcp_call_tool(
+                &target_url,
+                "search_tools",
+                json!({ "query": query, "dcc": entry.dcc_type, "limit": limit }),
+                None,
+            )
+            .await;
             let is_error = search_result
                 .get("isError")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let mut payload = call_result_payload(&search_result).unwrap_or(search_result);
+            if let Ok(candidate_result) = candidate_call
+                && let Some(obj) = payload.as_object_mut()
+            {
+                let candidates = call_result_payload(&candidate_result).unwrap_or(candidate_result);
+                obj.insert(
+                    "skill_candidates".to_string(),
+                    candidates
+                        .get("skill_candidates")
+                        .cloned()
+                        .unwrap_or_else(|| json!([])),
+                );
+            }
             if let Some(discovery_url) = local_instance::discovery_mcp_url(entry)
                 && let Ok(tools) = list_mcp_tools(&discovery_url).await
             {
                 let matched = filter_mcp_tools_by_query(tools, query, limit);
                 if !is_error {
-                    merge_tool_hits_into_payload(&mut payload, matched);
+                    merge_tool_hits_into_payload(&mut payload, matched, limit);
+                    finalize_search_payload(&mut payload, limit);
                     return Ok(payload);
                 }
                 if !matched.is_empty() {
-                    return Ok(json!({ "tools": matched }));
+                    let mut fallback = json!({ "tools": matched });
+                    finalize_search_payload(&mut fallback, limit);
+                    return Ok(fallback);
                 }
             }
             if !is_error {
+                finalize_search_payload(&mut payload, limit);
                 return Ok(payload);
             }
             if local_instance::is_sidecar(entry)
@@ -260,10 +281,60 @@ async fn search_entry_with_query(
     }
 }
 
-fn merge_tool_hits_into_payload(payload: &mut Value, matched_from_list: Vec<Value>) {
-    if matched_from_list.is_empty() {
-        return;
+/// Normalized names of a discovered tool for alias-aware identity comparison.
+///
+/// Mirrors Core's `extract_bare_tool_name` (`dcc-mcp-gateway-core` capability
+/// naming): a name of the form `<skill>__<action>` may also be published as
+/// just `<action>` on `tools/list` when that bare name is unique on the
+/// instance. `full` is the wire name, `bare` strips one skill prefix, and
+/// `namespaced` records whether a prefix was present.
+fn tool_names(tool: &Value) -> (String, String, bool) {
+    let full = tool
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .replace('-', "_");
+    let skill = tool
+        .get("skill_name")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            tool.pointer("/_meta/dcc/skill_name")
+                .and_then(Value::as_str)
+        })
+        .or_else(|| tool.pointer("/_meta/skill_name").and_then(Value::as_str))
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .replace('-', "_");
+    if !skill.is_empty() {
+        let prefix = format!("{skill}__");
+        if full.starts_with(&prefix) {
+            let bare = full[prefix.len()..].to_string();
+            return (full, bare, true);
+        }
     }
+    match full.split_once("__") {
+        Some((_, bare)) if !bare.is_empty() => (full.clone(), bare.to_string(), true),
+        _ => (full.clone(), full, false),
+    }
+}
+
+/// Two hits describe the same tool when their bare action names match and at
+/// least one wire form is bare, or both full names match. This merges
+/// `search_tools` registered names with `tools/list` bare/prefixed names while
+/// keeping distinct tools that merely share a trailing action name.
+fn same_tool(left: &Value, right: &Value) -> bool {
+    let (left_full, left_bare, left_prefixed) = tool_names(left);
+    let (right_full, right_bare, right_prefixed) = tool_names(right);
+    if left_bare.is_empty() || right_bare.is_empty() {
+        return false;
+    }
+    left_bare == right_bare && (!left_prefixed || !right_prefixed || left_full == right_full)
+}
+
+fn merge_tool_hits_into_payload(payload: &mut Value, matched_from_list: Vec<Value>, limit: usize) {
     let Some(obj) = payload.as_object_mut() else {
         *payload = json!({ "tools": matched_from_list });
         return;
@@ -273,19 +344,60 @@ fn merge_tool_hits_into_payload(payload: &mut Value, matched_from_list: Vec<Valu
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let mut seen: std::collections::HashSet<String> = merged
-        .iter()
-        .filter_map(|tool| tool.get("name").and_then(Value::as_str).map(str::to_string))
-        .collect();
     for tool in matched_from_list {
-        let Some(name) = tool.get("name").and_then(Value::as_str) else {
+        if tool
+            .get("name")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
             continue;
-        };
-        if seen.insert(name.to_string()) {
-            merged.push(tool);
         }
+        if merged.iter().any(|existing| same_tool(existing, &tool)) {
+            continue;
+        }
+        merged.push(tool);
     }
+    merged.sort_by(|left, right| {
+        left.get("name")
+            .and_then(Value::as_str)
+            .cmp(&right.get("name").and_then(Value::as_str))
+    });
+    merged.truncate(limit);
     obj.insert("tools".to_string(), Value::Array(merged));
+}
+
+/// Re-apply the shared page budget after merging separate result sources.
+///
+/// Core lets `tools` claim the full budget before `skill_candidates` fill the
+/// remainder; keep the same wire contract when the CLI widens the tool set.
+fn finalize_search_payload(payload: &mut Value, limit: usize) {
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    let tools_kept = obj
+        .get("tools")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len)
+        .min(limit);
+    if let Some(tools) = obj.get_mut("tools").and_then(Value::as_array_mut) {
+        tools.truncate(tools_kept);
+    }
+    if let Some(candidates) = obj
+        .get_mut("skill_candidates")
+        .and_then(Value::as_array_mut)
+    {
+        candidates.truncate(limit.saturating_sub(tools_kept));
+    }
+    let returned = obj
+        .get("tools")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len)
+        + obj
+            .get("skill_candidates")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+    obj.insert("total".to_string(), json!(returned));
+    obj.insert("returned".to_string(), json!(returned));
 }
 
 fn is_method_not_found_mcp_error(err: &anyhow::Error) -> bool {
@@ -1433,12 +1545,18 @@ mod tests {
         .expect("local search succeeds");
 
         let recorded_args = state.search_args.lock().expect("recorded args");
-        assert_eq!(recorded_args.len(), 1);
+        assert_eq!(recorded_args.len(), 2);
         assert_eq!(
             recorded_args[0].get("dcc").and_then(Value::as_str),
-            Some("mock"),
-            "search_tools on a selected instance must pass dcc filter: {}",
+            None,
+            "loaded-tool query must keep Core's full matching semantics: {}",
             recorded_args[0]
+        );
+        assert_eq!(
+            recorded_args[1].get("dcc").and_then(Value::as_str),
+            Some("mock"),
+            "unloaded candidate query must pre-filter by dcc before truncation: {}",
+            recorded_args[1]
         );
         assert_eq!(result["source"], "local_mcp");
         assert_eq!(result["total"], 1);
@@ -1973,6 +2091,183 @@ mod tests {
         assert!(
             hit_names.contains(&"blender_mesh__echo_probe"),
             "missing cross-DCC loaded tool in {result}"
+        );
+
+        handle.shutdown().await;
+    }
+
+    /// A `search_tools` hit (registered name) and a `tools/list` hit (bare
+    /// skill-prefix-stripped alias) are one tool: the duplicate must not
+    /// consume a result slot that belongs to another match.
+    #[test]
+    fn merge_tool_hits_collapses_bare_alias_before_applying_limit() {
+        let mut payload = json!({
+            "tools": [
+                {
+                    "name": "maya_animation__set_keyframe",
+                    "description": "Set keyframe",
+                    "skill_name": "maya-animation"
+                }
+            ]
+        });
+        let from_list = vec![
+            json!({
+                "name": "set_keyframe",
+                "description": "Set keyframe",
+                "_meta": {"dcc": {"skill_name": "maya-animation"}}
+            }),
+            json!({
+                "name": "maya_animation__get_keyframe",
+                "description": "Get keyframe",
+                "skill_name": "maya-animation"
+            }),
+        ];
+        merge_tool_hits_into_payload(&mut payload, from_list, 2);
+        let names: Vec<&str> = payload["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(
+            names.len(),
+            2,
+            "duplicate alias must not steal a slot: {payload}"
+        );
+        assert!(names.contains(&"maya_animation__set_keyframe"));
+        assert!(
+            names.contains(&"maya_animation__get_keyframe"),
+            "distinct tool was squeezed out by the alias duplicate: {payload}"
+        );
+    }
+
+    /// A loaded tool that matches only via Core metadata (category / tag)
+    /// must survive even when its DCC is empty and the instance is filtered.
+    /// The CLI keeps Core's unfiltered loaded-tool search, then applies the
+    /// DCC pre-filter only to unloaded skill candidates.
+    #[tokio::test]
+    async fn local_search_with_real_core_server_keeps_metadata_only_loaded_tool() {
+        use dcc_mcp_actions::{ToolMeta, ToolRegistry};
+        use dcc_mcp_http::{McpHttpConfig, McpHttpServer};
+        use dcc_mcp_transport::discovery::file_registry::FileRegistry;
+        use std::sync::Arc;
+        use tempfile::TempDir;
+
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register_action(ToolMeta {
+            name: "utility__tagged_probe".to_string(),
+            description: "A generic utility".to_string(),
+            category: "widget".to_string(),
+            tags: vec!["sentinel-marker".to_string()],
+            dcc: String::new(),
+            ..ToolMeta::default()
+        });
+
+        let config = McpHttpConfig::default().with_port(0);
+        let server = McpHttpServer::new(registry, config);
+        let handle = server.start().await.expect("start real core MCP server");
+
+        let registry_dir = TempDir::new().unwrap();
+        let file_registry = FileRegistry::new(registry_dir.path()).unwrap();
+        let mut entry = ServiceEntry::new("maya", "127.0.0.1", handle.port);
+        entry.metadata.insert(
+            "mcp_url".to_string(),
+            format!("http://127.0.0.1:{}/mcp", handle.port),
+        );
+        file_registry.register(entry).unwrap();
+
+        // "sentinel-marker" only appears in the tool's tags; name and
+        // description do not contain it, and the tool has an empty DCC.
+        let result = search_local(
+            registry_dir.path().to_path_buf(),
+            SearchRequest {
+                query: Some("sentinel-marker".to_string()),
+                dcc_type: Some("maya".to_string()),
+                instance_id: None,
+                limit: Some(25),
+                gateway_only: None,
+            },
+        )
+        .await
+        .expect("metadata-only search against real core server succeeds");
+
+        let hit_names: Vec<&str> = result["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|hit| hit["backend_tool"].as_str())
+            .collect();
+        assert!(
+            hit_names.contains(&"utility__tagged_probe"),
+            "loaded tool matching only by tag/DCC was lost: {result}"
+        );
+
+        handle.shutdown().await;
+    }
+
+    /// Core may publish a skill action under a bare name on `tools/list`
+    /// while `search_tools` reports its registered `<skill>__<action>` name.
+    /// With a tight limit the duplicate must not squeeze out another match.
+    #[tokio::test]
+    async fn local_search_with_real_core_server_dedups_bare_alias_before_limit() {
+        use dcc_mcp_actions::{ToolMeta, ToolRegistry};
+        use dcc_mcp_http::{McpHttpConfig, McpHttpServer};
+        use dcc_mcp_transport::discovery::file_registry::FileRegistry;
+        use std::sync::Arc;
+        use tempfile::TempDir;
+
+        let registry = Arc::new(ToolRegistry::new());
+        // Two distinct actions in the same skill. Core publishes unique bare
+        // names on `tools/list`; `search_tools` uses the registered names.
+        registry.register_action(ToolMeta {
+            name: "probe_skill__alpha_probe".to_string(),
+            description: "Alpha probe".to_string(),
+            skill_name: Some("probe-skill".to_string()),
+            ..ToolMeta::default()
+        });
+        registry.register_action(ToolMeta {
+            name: "probe_skill__beta_probe".to_string(),
+            description: "Beta probe".to_string(),
+            skill_name: Some("probe-skill".to_string()),
+            ..ToolMeta::default()
+        });
+
+        let config = McpHttpConfig::default().with_port(0);
+        let server = McpHttpServer::new(registry, config);
+        let handle = server.start().await.expect("start real core MCP server");
+
+        let registry_dir = TempDir::new().unwrap();
+        let file_registry = FileRegistry::new(registry_dir.path()).unwrap();
+        let mut entry = ServiceEntry::new("maya", "127.0.0.1", handle.port);
+        entry.metadata.insert(
+            "mcp_url".to_string(),
+            format!("http://127.0.0.1:{}/mcp", handle.port),
+        );
+        file_registry.register(entry).unwrap();
+
+        let result = search_local(
+            registry_dir.path().to_path_buf(),
+            SearchRequest {
+                query: Some("probe".to_string()),
+                dcc_type: None,
+                instance_id: None,
+                limit: Some(2),
+                gateway_only: None,
+            },
+        )
+        .await
+        .expect("alias-dedup search against real core server succeeds");
+
+        let hit_names: Vec<&str> = result["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|hit| hit["backend_tool"].as_str())
+            .collect();
+        assert!(
+            hit_names.contains(&"probe_skill__alpha_probe")
+                && hit_names.contains(&"probe_skill__beta_probe"),
+            "bare aliases squeezed out a distinct tool under limit=2: {result}"
         );
 
         handle.shutdown().await;
