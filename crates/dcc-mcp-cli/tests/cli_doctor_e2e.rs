@@ -664,6 +664,69 @@ fn doctor_cold_start_then_list_fallback_reports_running_cli_builtin() {
 }
 
 #[test]
+fn doctor_running_cli_builtin_ignores_newly_cached_standalone_binary() {
+    let port = unused_loopback_port();
+    let download_port = unused_loopback_port();
+    let registry = TempDir::new().unwrap();
+    let registry_s = registry.path().to_string_lossy().to_string();
+    let profiles = NamedTempFile::new().unwrap();
+    let profiles_s = profiles.path().to_string_lossy().to_string();
+    let cache_dir = TempDir::new().unwrap();
+    let cache_s = cache_dir.path().to_string_lossy().to_string();
+    let download_base = format!("http://127.0.0.1:{download_port}");
+    let port_s = port.to_string();
+    let envs = [
+        ("DCC_MCP_REGISTRY_DIR", registry_s.as_str()),
+        ("DCC_MCP_GATEWAY_PROFILES_FILE", profiles_s.as_str()),
+        ("LOCALAPPDATA", cache_s.as_str()),
+        ("XDG_CACHE_HOME", cache_s.as_str()),
+        ("HOME", cache_s.as_str()),
+        ("DCC_MCP_GATEWAY_DOWNLOAD_BASE", download_base.as_str()),
+        ("DCC_MCP_PYTHON_EXECUTABLE", ""),
+    ];
+
+    let cold_doctor = run_json_with_env(&["doctor", "--gateway-port", &port_s], &envs);
+    if cold_doctor["server_binary"]["source"] == "same_dir" {
+        return;
+    }
+
+    let gateway_url = format!("http://127.0.0.1:{port_s}");
+    let list_payload = run_json_with_env(&["--base-url", &gateway_url, "list"], &envs);
+    assert_eq!(list_payload["total"], 0);
+
+    let cached_dir = cache_dir
+        .path()
+        .join("dcc-mcp")
+        .join("gateway")
+        .join(env!("DCC_MCP_BUNDLED_CORE_VERSION"));
+    std::fs::create_dir_all(&cached_dir).unwrap();
+    #[cfg(windows)]
+    let cached_name = "dcc-mcp-server.exe";
+    #[cfg(not(windows))]
+    let cached_name = "dcc-mcp-server";
+    let cached_bin = cached_dir.join(cached_name);
+    std::fs::write(&cached_bin, b"standalone").unwrap();
+
+    let running_doctor = run_json_with_env(&["doctor", "--gateway-port", &port_s], &envs);
+    assert_eq!(running_doctor["gateway"]["status"]["healthy"], true);
+    assert_eq!(
+        running_doctor["gateway"]["provider"],
+        running_doctor["cli"]["name"]
+    );
+    assert_eq!(running_doctor["server_binary"]["source"], "cli_builtin");
+    assert_eq!(
+        running_doctor["server_binary"]["provider"],
+        running_doctor["cli"]["name"]
+    );
+    assert_ne!(
+        running_doctor["server_binary"]["path"].as_str(),
+        Some(cached_bin.to_string_lossy().as_ref())
+    );
+
+    let _ = run_json_with_env(&["gateway", "stop", "--port", &port_s], &envs);
+}
+
+#[test]
 fn doctor_dual_port_shared_registry_attributes_each_port_to_its_own_gateway() {
     use dcc_mcp_transport::discovery::{
         file_registry::FileRegistry,
