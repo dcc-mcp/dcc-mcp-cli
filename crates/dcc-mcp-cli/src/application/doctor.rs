@@ -704,4 +704,73 @@ mod diagnostic_tests {
         assert_eq!(report["gateway"]["provider"], "unknown");
         assert_eq!(report["server_binary"]["provider"], "dcc-mcp-server");
     }
+
+    #[tokio::test]
+    async fn run_doctor_dual_port_shared_registry_ignores_other_port_pidfile() {
+        use dcc_mcp_transport::discovery::{
+            file_registry::FileRegistry,
+            types::{GATEWAY_SENTINEL_DCC_TYPE, ServiceEntry},
+        };
+
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_a = listener_a.local_addr().unwrap().port();
+        let server_a = tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/health",
+                axum::routing::get(|| async { axum::Json(json!({"status": "ok"})) }),
+            );
+            axum::serve(listener_a, app).await.unwrap();
+        });
+
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_b = listener_b.local_addr().unwrap().port();
+        let server_b = tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/health",
+                axum::routing::get(|| async { axum::Json(json!({"status": "ok"})) }),
+            );
+            axum::serve(listener_b, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let profiles = dir.path().join("profiles.json");
+        // Port B overwrites the shared gateway.pid and registers its __gateway__ sentinel,
+        // while Port A has no matching sentinel in the shared registry.
+        let pid_b = std::process::id();
+        std::fs::write(dir.path().join("gateway.pid"), pid_b.to_string()).unwrap();
+        let mut sentinel_b = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", port_b);
+        sentinel_b.metadata.insert(
+            "gateway_health_url".to_string(),
+            format!("http://127.0.0.1:{port_b}/health"),
+        );
+        sentinel_b
+            .metadata
+            .insert("gateway_process_pid".to_string(), pid_b.to_string());
+        FileRegistry::new(dir.path())
+            .unwrap()
+            .register(sentinel_b)
+            .unwrap();
+
+        let mut request_a = DoctorContext::new(
+            profiles.clone(),
+            GatewayProfileStore::load(&profiles).unwrap(),
+            GatewayTarget::Local,
+            None,
+            true,
+            false,
+            &Endpoint::new(format!("http://127.0.0.1:{port_a}")),
+        )
+        .unwrap()
+        .request(Some(dir.path().to_path_buf()), None, None);
+        request_a.gateway_instances = Some(json!({"instances": []}));
+
+        let report_a = run_doctor(request_a).await.unwrap();
+        server_a.abort();
+        server_b.abort();
+
+        assert_eq!(report_a["gateway"]["status"]["healthy"], true);
+        assert_eq!(report_a["gateway"]["status"]["pid"], Value::Null);
+        assert_eq!(report_a["gateway"]["status"]["alive"], false);
+        assert_eq!(report_a["gateway"]["provider"], "unknown");
+    }
 }

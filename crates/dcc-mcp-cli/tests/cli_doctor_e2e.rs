@@ -662,3 +662,104 @@ fn doctor_cold_start_then_list_fallback_reports_running_cli_builtin() {
 
     let _ = run_json_with_env(&["gateway", "stop", "--port", &port_s], &envs);
 }
+
+#[test]
+fn doctor_dual_port_shared_registry_attributes_each_port_to_its_own_gateway() {
+    use dcc_mcp_transport::discovery::{
+        file_registry::FileRegistry,
+        types::{GATEWAY_SENTINEL_DCC_TYPE, ServiceEntry},
+    };
+
+    let fixture1 = spawn_gateway_fixture();
+    let fixture2 = spawn_gateway_fixture();
+    let port1_s = fixture1.base_url.rsplit(':').next().unwrap().to_string();
+    let port2_s = fixture2.base_url.rsplit(':').next().unwrap().to_string();
+    let port1 = port1_s.parse::<u16>().unwrap();
+    let port2 = port2_s.parse::<u16>().unwrap();
+
+    let registry = TempDir::new().unwrap();
+    let registry_s = registry.path().to_string_lossy().to_string();
+    let profiles = NamedTempFile::new().unwrap();
+    let profiles_s = profiles.path().to_string_lossy().to_string();
+    let cache_dir = TempDir::new().unwrap();
+    let cache_s = cache_dir.path().to_string_lossy().to_string();
+    let envs = [
+        ("DCC_MCP_REGISTRY_DIR", registry_s.as_str()),
+        ("DCC_MCP_GATEWAY_PROFILES_FILE", profiles_s.as_str()),
+        ("LOCALAPPDATA", cache_s.as_str()),
+        ("XDG_CACHE_HOME", cache_s.as_str()),
+        ("HOME", cache_s.as_str()),
+        ("DCC_MCP_PYTHON_EXECUTABLE", ""),
+    ];
+
+    // Port 2 overwrites the shared gateway.pid with its own live PID and registers its sentinel,
+    // while Port 1 has no matching sentinel in the shared registry.
+    let pid2 = std::process::id();
+    std::fs::write(registry.path().join("gateway.pid"), pid2.to_string()).unwrap();
+    let registry_handle = FileRegistry::new(registry.path()).unwrap();
+    let mut sentinel2 = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", port2);
+    sentinel2.metadata.insert(
+        "gateway_health_url".to_string(),
+        format!("http://127.0.0.1:{port2}/health"),
+    );
+    sentinel2
+        .metadata
+        .insert("gateway_process_pid".to_string(), pid2.to_string());
+    registry_handle.register(sentinel2).unwrap();
+
+    let doctor1_unattributed = run_json_with_env(
+        &[
+            "--no-update-maintenance",
+            "doctor",
+            "--gateway-port",
+            &port1_s,
+        ],
+        &envs,
+    );
+    assert_eq!(doctor1_unattributed["gateway"]["status"]["healthy"], true);
+    assert_eq!(
+        doctor1_unattributed["gateway"]["status"]["pid"],
+        serde_json::Value::Null
+    );
+    assert_eq!(doctor1_unattributed["gateway"]["status"]["alive"], false);
+    assert_eq!(doctor1_unattributed["gateway"]["provider"], "unknown");
+
+    // Once Port 1 also has its own __gateway__ sentinel, doctor resolves Port 1's sentinel PID
+    // and Port 2's sentinel PID independently despite the shared gateway.pid.
+    let mut sentinel1 = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", port1);
+    sentinel1.metadata.insert(
+        "gateway_health_url".to_string(),
+        format!("http://127.0.0.1:{port1}/health"),
+    );
+    sentinel1
+        .metadata
+        .insert("gateway_process_pid".to_string(), pid2.to_string());
+    registry_handle.register(sentinel1).unwrap();
+
+    let doctor1 = run_json_with_env(
+        &[
+            "--no-update-maintenance",
+            "doctor",
+            "--gateway-port",
+            &port1_s,
+        ],
+        &envs,
+    );
+    let doctor2 = run_json_with_env(
+        &[
+            "--no-update-maintenance",
+            "doctor",
+            "--gateway-port",
+            &port2_s,
+        ],
+        &envs,
+    );
+
+    assert_eq!(doctor1["gateway"]["status"]["healthy"], true);
+    assert_eq!(doctor1["gateway"]["status"]["pid"], pid2);
+    assert_eq!(doctor1["gateway"]["status"]["alive"], true);
+
+    assert_eq!(doctor2["gateway"]["status"]["healthy"], true);
+    assert_eq!(doctor2["gateway"]["status"]["pid"], pid2);
+    assert_eq!(doctor2["gateway"]["status"]["alive"], true);
+}
