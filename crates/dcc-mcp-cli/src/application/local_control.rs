@@ -103,7 +103,7 @@ pub(crate) async fn search_local_with_buddy(
     result
 }
 
-async fn search_local_inner(
+pub(crate) async fn search_local_inner(
     registry_dir: PathBuf,
     request: SearchRequest,
 ) -> anyhow::Result<Value> {
@@ -176,7 +176,10 @@ async fn search_entry_with_query(
     let target_url =
         local_instance::discovery_mcp_url(entry).unwrap_or_else(|| local_instance::mcp_url(entry));
     // Pass `dcc` so the server pre-filters unloaded skill candidates before
-    // applying `limit` while still keeping loaded cross-DCC/untyped tools.
+    // applying `limit`. Core v0.22.5's `search_tools` scopes `list_actions(dcc)`
+    // to `dcc` + `any` and omits loaded untyped (`""`) or cross-DCC tools, so
+    // we also merge matching loaded tools from `tools/list` when a discovery
+    // endpoint is available.
     let search_call = mcp_call_tool(
         &target_url,
         "search_tools",
@@ -196,35 +199,32 @@ async fn search_entry_with_query(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let mut payload = call_result_payload(&search_result).unwrap_or(search_result);
-            if !is_error && payload_has_tool_hits(&payload) {
-                return Ok(payload);
-            }
             if let Some(discovery_url) = local_instance::discovery_mcp_url(entry)
                 && let Ok(tools) = list_mcp_tools(&discovery_url).await
             {
                 let matched = filter_mcp_tools_by_query(tools, query, limit);
+                if !is_error {
+                    merge_tool_hits_into_payload(&mut payload, matched);
+                    return Ok(payload);
+                }
                 if !matched.is_empty() {
-                    if !is_error && let Some(obj) = payload.as_object_mut() {
-                        obj.insert("tools".to_string(), Value::Array(matched));
-                        return Ok(payload);
-                    }
                     return Ok(json!({ "tools": matched }));
                 }
             }
-            if is_error {
-                if local_instance::is_sidecar(entry)
-                    && local_instance::discovery_mcp_url(entry).is_none()
-                {
-                    return Err(require_discovery_mcp_url(entry, "searching tools").unwrap_err());
-                }
-                return Err(LocalDiscoveryError::ToolCallError {
-                    dcc_type: entry.dcc_type.clone(),
-                    instance_short: local_instance::instance_short(entry),
-                    detail: payload.to_string(),
-                }
-                .into());
+            if !is_error {
+                return Ok(payload);
             }
-            Ok(payload)
+            if local_instance::is_sidecar(entry)
+                && local_instance::discovery_mcp_url(entry).is_none()
+            {
+                return Err(require_discovery_mcp_url(entry, "searching tools").unwrap_err());
+            }
+            Err(LocalDiscoveryError::ToolCallError {
+                dcc_type: entry.dcc_type.clone(),
+                instance_short: local_instance::instance_short(entry),
+                detail: payload.to_string(),
+            }
+            .into())
         }
         Err(err) => {
             if is_method_not_found_mcp_error(&err) {
@@ -260,11 +260,32 @@ async fn search_entry_with_query(
     }
 }
 
-fn payload_has_tool_hits(payload: &Value) -> bool {
-    payload
+fn merge_tool_hits_into_payload(payload: &mut Value, matched_from_list: Vec<Value>) {
+    if matched_from_list.is_empty() {
+        return;
+    }
+    let Some(obj) = payload.as_object_mut() else {
+        *payload = json!({ "tools": matched_from_list });
+        return;
+    };
+    let mut merged = obj
         .get("tools")
         .and_then(Value::as_array)
-        .is_some_and(|tools| !tools.is_empty())
+        .cloned()
+        .unwrap_or_default();
+    let mut seen: std::collections::HashSet<String> = merged
+        .iter()
+        .filter_map(|tool| tool.get("name").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    for tool in matched_from_list {
+        let Some(name) = tool.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if seen.insert(name.to_string()) {
+            merged.push(tool);
+        }
+    }
+    obj.insert("tools".to_string(), Value::Array(merged));
 }
 
 fn is_method_not_found_mcp_error(err: &anyhow::Error) -> bool {
@@ -1879,5 +1900,81 @@ mod tests {
 
         sidecar_task.abort();
         disc_task.abort();
+    }
+
+    #[tokio::test]
+    async fn local_search_with_real_core_server_keeps_untyped_and_cross_dcc_tools_on_mixed_hit() {
+        use dcc_mcp_actions::{ToolMeta, ToolRegistry};
+        use dcc_mcp_http::{McpHttpConfig, McpHttpServer};
+        use dcc_mcp_transport::discovery::file_registry::FileRegistry;
+        use std::sync::Arc;
+        use tempfile::TempDir;
+
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register_action(ToolMeta {
+            name: "maya_scene__echo_probe".to_string(),
+            description: "Maya echo probe".to_string(),
+            dcc: "maya".to_string(),
+            ..ToolMeta::default()
+        });
+        registry.register_action(ToolMeta {
+            name: "untyped_echo__echo_probe".to_string(),
+            description: "Untyped echo probe".to_string(),
+            dcc: String::new(),
+            ..ToolMeta::default()
+        });
+        registry.register_action(ToolMeta {
+            name: "blender_mesh__echo_probe".to_string(),
+            description: "Blender echo probe".to_string(),
+            dcc: "blender".to_string(),
+            ..ToolMeta::default()
+        });
+
+        let config = McpHttpConfig::default().with_port(0);
+        let server = McpHttpServer::new(registry, config);
+        let handle = server.start().await.expect("start real core MCP server");
+
+        let registry_dir = TempDir::new().unwrap();
+        let file_registry = FileRegistry::new(registry_dir.path()).unwrap();
+        let mut entry = ServiceEntry::new("maya", "127.0.0.1", handle.port);
+        entry.metadata.insert(
+            "mcp_url".to_string(),
+            format!("http://127.0.0.1:{}/mcp", handle.port),
+        );
+        file_registry.register(entry).unwrap();
+
+        let result = search_local(
+            registry_dir.path().to_path_buf(),
+            SearchRequest {
+                query: Some("echo_probe".to_string()),
+                dcc_type: Some("maya".to_string()),
+                instance_id: None,
+                limit: Some(25),
+                gateway_only: None,
+            },
+        )
+        .await
+        .expect("mixed-hit local search against real core server succeeds");
+
+        let hit_names: Vec<&str> = result["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|hit| hit["backend_tool"].as_str())
+            .collect();
+        assert!(
+            hit_names.contains(&"maya_scene__echo_probe"),
+            "missing Maya tool in {result}"
+        );
+        assert!(
+            hit_names.contains(&"untyped_echo__echo_probe"),
+            "missing untyped loaded tool in {result}"
+        );
+        assert!(
+            hit_names.contains(&"blender_mesh__echo_probe"),
+            "missing cross-DCC loaded tool in {result}"
+        );
+
+        handle.shutdown().await;
     }
 }

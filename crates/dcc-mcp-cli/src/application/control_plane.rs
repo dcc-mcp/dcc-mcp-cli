@@ -162,29 +162,8 @@ impl DccControlPlane {
     }
 
     pub async fn search(&self, request: SearchRequest) -> anyhow::Result<Value> {
-        let buddy_client = self.buddy.as_client();
-        if self.uses_direct_local() {
-            match local_control::search_local_with_buddy(
-                self.registry_dir()?,
-                request.clone(),
-                buddy_client,
-            )
-            .await
-            {
-                Ok(value) => return Ok(value),
-                Err(local_err)
-                    if self.auto_gateway_enabled
-                        && local_control::is_direct_discovery_unsupported(&local_err) =>
-                {
-                    if let Ok(value) = self.gateway_client().search(request).await {
-                        return Ok(value);
-                    }
-                    return Err(local_err);
-                }
-                Err(local_err) => return Err(local_err),
-            }
-        }
-        if request.gateway_only.is_some() {
+        let uses_direct_local = self.uses_direct_local();
+        if !uses_direct_local && request.gateway_only.is_some() {
             // `--gateway-only` compares the local `tools/list` inventory
             // against the gateway capability index, and the gateway side
             // of that comparison is exactly what this call would have to
@@ -192,10 +171,12 @@ impl DccControlPlane {
             // return the full set, which is a plausible-looking wrong
             // answer for `--gateway-only=false`. Refuse instead.
             anyhow::bail!(
-                "--gateway-only is a local-inventory filter and needs the direct local path; \\
+                "--gateway-only is a local-inventory filter and needs the direct local path; \
                  drop --gateway / --require-gateway / --transport rest to compare against the gateway"
             );
         }
+
+        let buddy_client = self.buddy.as_client();
         let buddy_dcc_type = buddy_client
             .is_connected()
             .then(|| request.dcc_type.clone())
@@ -205,11 +186,34 @@ impl DccControlPlane {
             buddy_dcc_type.as_deref(),
             request.query.as_deref(),
         );
-        let result = self
-            .gateway_client()
-            .search(request)
-            .await
-            .map_err(anyhow::Error::from);
+
+        let result = if uses_direct_local {
+            match self.registry_dir() {
+                Ok(registry_dir) => {
+                    match local_control::search_local_inner(registry_dir, request.clone()).await {
+                        Ok(value) => Ok(value),
+                        Err(local_err)
+                            if self.auto_gateway_enabled
+                                && request.gateway_only.is_none()
+                                && local_control::is_direct_discovery_unsupported(&local_err) =>
+                        {
+                            match self.gateway_client().search(request).await {
+                                Ok(value) => Ok(value),
+                                Err(_) => Err(local_err),
+                            }
+                        }
+                        Err(local_err) => Err(local_err),
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        } else {
+            self.gateway_client()
+                .search(request)
+                .await
+                .map_err(anyhow::Error::from)
+        };
+
         if buddy_client.is_connected() {
             match &result {
                 Ok(_) => {

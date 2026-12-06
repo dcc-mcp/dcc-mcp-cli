@@ -783,6 +783,12 @@ pub(crate) fn spawn_local_mcp_fixture() -> LocalMcpFixture {
                                             "name": "workflow__run",
                                             "description": "Run workflow",
                                             "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}}
+                                        },
+                                        {
+                                            "name": "test_echo__echo",
+                                            "description": "Echo input payload",
+                                            "inputSchema": {"type": "object", "properties": {}},
+                                            "_meta": {"dcc": {"skill_name": "test-echo"}}
                                         }
                                     ]
                                 }
@@ -841,23 +847,31 @@ pub(crate) fn spawn_local_mcp_fixture() -> LocalMcpFixture {
                                         "skill_candidates": []
                                     })
                                 } else if query == "echo" {
-                                    // Mirror fixed `dcc-mcp-http-server`: untyped loaded tools
-                                    // (`dcc == ""`) remain visible when `dcc` pre-filter is passed.
-                                    let _dcc_filter = arguments
+                                    // Reproduce Core v0.22.5 `ToolRegistry::list_actions(dcc)`:
+                                    // when a specific `dcc` is passed, `search_tools` only returns
+                                    // tools scoped to that `dcc` or `"any"`, omitting untyped
+                                    // (`dcc == ""`) loaded tools.
+                                    let dcc_filter = arguments
                                         .get("dcc")
                                         .and_then(Value::as_str)
                                         .unwrap_or_default();
-                                    let tools = vec![json!({
-                                        "kind": "tool",
-                                        "name": "test_echo__echo",
-                                        "description": "Echo input payload",
-                                        "category": "test",
-                                        "group": "",
-                                        "enabled": true,
-                                        "has_schema": false,
-                                        "dcc": "",
-                                        "skill_name": "test-echo"
-                                    })];
+                                    let tools = if dcc_filter.is_empty()
+                                        || dcc_filter.eq_ignore_ascii_case("any")
+                                    {
+                                        vec![json!({
+                                            "kind": "tool",
+                                            "name": "test_echo__echo",
+                                            "description": "Echo input payload",
+                                            "category": "test",
+                                            "group": "",
+                                            "enabled": true,
+                                            "has_schema": false,
+                                            "dcc": "",
+                                            "skill_name": "test-echo"
+                                        })]
+                                    } else {
+                                        Vec::new()
+                                    };
                                     json!({
                                         "total": tools.len(),
                                         "query": query,
