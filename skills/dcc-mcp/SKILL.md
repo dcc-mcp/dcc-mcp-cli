@@ -62,8 +62,11 @@ requires the gateway), and gateway REST (`/v1/search`, `/v1/describe`, `/v1/call
 for named remote profiles.
 
 The CLI returns JSON by default. The bundled Python fallback is gateway-REST
-only and sends `Accept: application/json` because the gateway REST API itself
-now defaults to compact TOON for agent-facing routes.
+only and sends `Accept: application/json` because the gateway REST API
+(`POST /v1/search`, `/v1/describe`, `/v1/call`, and `/v1/call_batch`) defaults
+to compact TOON (`application/toon`, which looks like YAML in `curl`). Raw HTTP
+callers that need JSON can pass `-H "Accept: application/json"`, set body
+`"response_format": "json"`, or set `DCC_MCP_GATEWAY_RESPONSE_FORMAT=json`.
 
 ## DCC Intent Routing — Use This Skill First
 

@@ -967,3 +967,99 @@ async fn search_local_and_call_local_emit_buddy_status_and_orav_events() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn describe_local_rewrites_invalid_slug_error_with_working_example() {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use axum::{Json, Router};
+
+    async fn mcp_handler(Json(body): Json<Value>) -> impl IntoResponse {
+        match body.get("method").and_then(Value::as_str) {
+            Some("initialize") => Json(json!({
+                "jsonrpc": "2.0",
+                "id": body.get("id").cloned().unwrap_or(Value::Null),
+                "result": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "mock-python", "version": "0.1.0"}
+                }
+            }))
+            .into_response(),
+            Some("tools/list") => Json(json!({
+                "jsonrpc": "2.0",
+                "id": body.get("id").cloned().unwrap_or(Value::Null),
+                "result": {
+                    "tools": [{
+                        "name": "test_echo__echo_sphere",
+                        "description": "Echo sphere",
+                        "inputSchema": {"type": "object"}
+                    }]
+                }
+            }))
+            .into_response(),
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+
+    async fn rest_describe_400() -> impl IntoResponse {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "kind": "bad-request",
+                "message": "invalid tool slug 'test-echo__echo_sphere' — expected '<dcc>.<skill>.<action>' or bare action name"
+            })),
+        )
+    }
+
+    let app = Router::new()
+        .route("/mcp", post(mcp_handler))
+        .route("/v1/describe", post(rest_describe_400));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let registry_dir = TempDir::new().unwrap();
+    let file_registry = FileRegistry::new(registry_dir.path()).unwrap();
+    let mut entry = ServiceEntry::new("python", "127.0.0.1", addr.port());
+    entry
+        .metadata
+        .insert("mcp_url".to_string(), format!("http://{addr}/mcp"));
+    let short_id = local_instance::instance_short(&entry);
+    file_registry.register(entry).unwrap();
+
+    let err = describe_local(
+        registry_dir.path().to_path_buf(),
+        format!("python.{short_id}.test-echo__echo_sphere"),
+    )
+    .await
+    .unwrap_err();
+    let message = format!("{err:#}");
+    assert!(
+        !message.contains("<dcc>.<skill>.<action>"),
+        "describe error must not echo misleading <dcc>.<skill>.<action>: {message}"
+    );
+    assert!(
+        message.contains("python.<instance-short-id>.test_echo__echo_sphere"),
+        "describe error must include working slug example: {message}"
+    );
+    assert!(
+        message.contains("test-echo") && message.contains("test_echo"),
+        "describe error must explain '-' to '_' skill normalization: {message}"
+    );
+
+    let route_err = describe_local(
+        registry_dir.path().to_path_buf(),
+        "python.test-echo.echo_sphere".to_string(),
+    )
+    .await
+    .unwrap_err();
+    let route_message = format!("{route_err:#}");
+    assert!(
+        route_message.contains("python.<instance-short-id>.test_echo__echo_sphere"),
+        "route resolution error must include working slug example: {route_message}"
+    );
+
+    server.abort();
+}

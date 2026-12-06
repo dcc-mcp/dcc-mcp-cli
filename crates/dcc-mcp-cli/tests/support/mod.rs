@@ -1234,6 +1234,8 @@ pub(crate) fn run_json_with_env_removed(
     envs: &[(&str, &str)],
     removed_envs: &[&str],
 ) -> Value {
+    let stdout_file = tempfile::NamedTempFile::new().unwrap();
+    let stderr_file = tempfile::NamedTempFile::new().unwrap();
     let mut command = cli_command();
     command.args(args);
     for (key, value) in envs {
@@ -1242,13 +1244,17 @@ pub(crate) fn run_json_with_env_removed(
     for key in removed_envs {
         command.env_remove(key);
     }
-    let output = command.output().unwrap();
+    command.stdout(std::process::Stdio::from(stdout_file.reopen().unwrap()));
+    command.stderr(std::process::Stdio::from(stderr_file.reopen().unwrap()));
+    let status = command.status().unwrap();
+    let stdout = std::fs::read(stdout_file.path()).unwrap();
+    let stderr = std::fs::read(stderr_file.path()).unwrap();
     assert!(
-        output.status.success(),
+        status.success(),
         "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&stderr)
     );
-    serde_json::from_slice(&output.stdout).unwrap()
+    serde_json::from_slice(&stdout).unwrap()
 }
 
 pub(crate) fn run_failure_with_env(args: &[&str], envs: &[(&str, &str)]) -> String {
