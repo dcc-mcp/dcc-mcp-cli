@@ -24,6 +24,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -40,11 +41,18 @@ RFC3161_PROTOCOL = "RFC3161"
 LEGACY_TIMESTAMP_PROTOCOL = "Authenticode"
 UNKNOWN_TIMESTAMP_PROTOCOL = "unknown"
 NO_TIMESTAMP_PROTOCOL = "none"
-_RFC3161_RE = re.compile(
+
+# DER-encoded OID content octets for Microsoft's timestamp attributes. These
+# live inside the PKCS#7 Authenticode blob of a signed PE; `signtool verify /v`
+# does not reliably print the protocol (verified against Windows SDK 10.0.28000
+# on several RFC 3161 binaries), so the signature structure is authoritative.
+_RFC3161_OID = bytes.fromhex("2b060104018237030301")  # 1.3.6.1.4.1.311.3.3.1
+_LEGACY_TIMESTAMP_OID = bytes.fromhex("2b060104018237030201")  # 1.3.6.1.4.1.311.3.2.1
+_RFC3161_TEXT_RE = re.compile(
     r"timestamp\s+protocol\s*:\s*rfc\s*3161|1\.3\.6\.1\.4\.1\.311\.3\.3\.1",
     re.IGNORECASE,
 )
-_LEGACY_TIMESTAMP_RE = re.compile(
+_LEGACY_TEXT_RE = re.compile(
     r"timestamp\s+protocol\s*:\s*authenticode|1\.3\.6\.1\.4\.1\.311\.3\.2\.1",
     re.IGNORECASE,
 )
@@ -258,33 +266,82 @@ def find_signtool() -> Path:
     raise AuthenticodeError("signtool.exe not found on PATH or under Windows Kits 10")
 
 
+def _authenticode_blob(path: Path) -> bytes:
+    """Return the PKCS#7 Authenticode blob embedded in a signed PE file.
+
+    Reads the certificate table from the PE optional header's data directory
+    (index 4) and returns the WIN_CERTIFICATE payload. Returns an empty blob
+    when the file is not a PE or is unsigned/malformed; callers treat that as
+    an unknown protocol rather than failing outright.
+    """
+    try:
+        data = path.read_bytes()
+        if data[:2] != b"MZ":
+            return b""
+        pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
+        if data[pe_offset : pe_offset + 4] != b"PE\0\0":
+            return b""
+        coff = pe_offset + 4
+        magic = struct.unpack_from("<H", data, coff + 20)[0]
+        optional = coff + 20
+        count_offset = optional + (108 if magic == 0x20B else 92)
+        directory_count = struct.unpack_from("<I", data, count_offset)[0]
+        if directory_count < 5:
+            return b""
+        security = count_offset + 4 + 4 * 8
+        table_offset, table_size = struct.unpack_from("<II", data, security)
+        if not table_offset or not table_size or table_offset + 8 > len(data):
+            return b""
+        length, revision, cert_type = struct.unpack_from("<IHH", data, table_offset)
+        if revision not in (0x0100, 0x0200) or cert_type != 0x0002:
+            return b""
+        end = min(table_offset + length, table_offset + table_size, len(data))
+        if end <= table_offset + 8:
+            return b""
+        return data[table_offset + 8 : end]
+    except (OSError, struct.error, ValueError):
+        return b""
+
+
 def classify_timestamp_protocol(timestamp_text: str | None) -> str:
-    """Classify the timestamp protocol reported by ``signtool verify``.
+    """Classify a timestamp protocol from textual signtool/structure output.
 
-    ``Get-AuthenticodeSignature.TimeStamperCertificate`` only proves that a
-    timestamp token exists; it does not distinguish RFC 3161 from the legacy
-    Authenticode protocol. ``signtool verify /v`` reports the protocol in its
-    verbose output, which is the source used here.
-
-    Args:
-        timestamp_text: Verbose ``signtool verify`` output, or ``None`` when no
-            output was produced.
-
-    Returns:
-        ``RFC3161``, ``Authenticode``, ``unknown`` or ``none`` (no token).
-
+    Kept as a text-based helper (for fallback and for callers that already hold
+    verbose output). The authoritative check is :func:`pe_timestamp_protocol`,
+    which reads the OID directly from the signature structure.
     """
     if not timestamp_text:
         return NO_TIMESTAMP_PROTOCOL
-    if _RFC3161_RE.search(timestamp_text):
+    if _RFC3161_TEXT_RE.search(timestamp_text):
         return RFC3161_PROTOCOL
-    if _LEGACY_TIMESTAMP_RE.search(timestamp_text):
+    if _LEGACY_TEXT_RE.search(timestamp_text):
         return LEGACY_TIMESTAMP_PROTOCOL
     return UNKNOWN_TIMESTAMP_PROTOCOL
 
 
+def pe_timestamp_protocol(path: Path) -> str:
+    """Determine the timestamp protocol from a signed PE's signature structure.
+
+    ``signtool verify /v`` on Windows SDK 10.0.28000 confirms valid RFC 3161
+    signatures with messages like "The signature is timestamped" but never
+    prints a protocol marker. Reading the Microsoft timestamp OID from the
+    Authenticode PKCS#7 blob is therefore the authoritative check; verbose
+    output is used only as a fallback when the blob cannot be parsed.
+    """
+    blob = _authenticode_blob(path)
+    if blob:
+        if _RFC3161_OID in blob:
+            return RFC3161_PROTOCOL
+        if _LEGACY_TIMESTAMP_OID in blob:
+            return LEGACY_TIMESTAMP_PROTOCOL
+        # A parsed blob with no known timestamp OID cannot claim RFC 3161 even
+        # if unrelated verbose text happens to mention it.
+        return UNKNOWN_TIMESTAMP_PROTOCOL
+    return classify_timestamp_protocol(_signtool_timestamp_output(path))
+
+
 def _signtool_timestamp_output(path: Path) -> str:
-    """Return verbose ``signtool verify`` output for timestamp protocol checks."""
+    """Return verbose ``signtool verify`` output for timestamp fallback checks."""
     try:
         signtool = find_signtool()
     except AuthenticodeError:
@@ -346,11 +403,7 @@ def verify_pe_signature(
         raise SignatureVerificationError(f"Unexpected verification payload for {path}")
 
     has_timestamp = bool(data.get("HasTimestamp"))
-    timestamp_protocol = (
-        classify_timestamp_protocol(_signtool_timestamp_output(path))
-        if has_timestamp
-        else NO_TIMESTAMP_PROTOCOL
-    )
+    timestamp_protocol = pe_timestamp_protocol(path) if has_timestamp else NO_TIMESTAMP_PROTOCOL
     status = PeSignatureStatus(
         path=str(path),
         status=str(data.get("Status") or ""),
@@ -673,6 +726,33 @@ def _wheel_payload_archive(unpack_dir: Path) -> tuple[Path, str] | None:
     return None
 
 
+def _refresh_payload_digest(archive: Path) -> None:
+    """Refresh ``archive_sha256`` in the payload manifest next to ``archive``.
+
+    Re-signing a PE rewrites the embedded release ZIP; the bootstrap verifies
+    the ZIP against the digest recorded in ``payload.json`` before extraction,
+    so leaving the old digest would make the first launch fail. The manifest is
+    rewritten in place (with sorted keys and a trailing newline) to match the
+    wheel builder's format.
+    """
+    manifest = archive.parent / PAYLOAD_MANIFEST
+    if not manifest.is_file():
+        return
+    try:
+        payload = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SignatureVerificationError(
+            f"cannot read wheel payload manifest {manifest.name}: {exc}"
+        ) from exc
+    if not isinstance(payload, dict) or "archive_sha256" not in payload:
+        return
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    payload["archive_sha256"] = digest
+    manifest.write_text(
+        json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+
 def _replace_zip_member(archive: Path, member: str, data: bytes) -> None:
     """Replace one member of a ZIP archive while preserving the others."""
     tmp_archive = archive.with_suffix(archive.suffix + ".tmp")
@@ -746,6 +826,9 @@ def sign_and_verify_wheel(
                     for member, path in pe_members:
                         if member == member_name:
                             _replace_zip_member(archive, member, path.read_bytes())
+                    # The bootstrap checks archive_sha256 before extracting the
+                    # embedded binary; refresh it after the archive changed.
+                    _refresh_payload_digest(archive)
                 recompute_wheel_record(unpack_dir)
                 _repack_zip_from_dir(unpack_dir, wheel_path)
 
@@ -888,6 +971,36 @@ def verify_zip_pes(
     }
 
 
+def require_identity(
+    *,
+    publisher: str | None,
+    thumbprint: str | None,
+    config: SigningProviderConfig | None,
+) -> tuple[str, str]:
+    """Return the approved publisher and verification thumbprint for a release.
+
+    A signing credential alone is not permission to publish: the approved
+    publisher identity and the expected signer thumbprint must both be
+    configured explicitly. This closes the gap where ``--require-signing``
+    could pass with credentials present but no identity check at all.
+    """
+    resolved_publisher = (publisher or (config.publisher if config else None) or "").strip()
+    resolved_thumbprint = (
+        thumbprint or (config.thumbprint if config else None) or ""
+    ).strip()
+    missing = []
+    if not resolved_publisher:
+        missing.append("--publisher / WINDOWS_SIGNING_PUBLISHER")
+    if not resolved_thumbprint:
+        missing.append("--thumbprint / WINDOWS_SIGNING_THUMBPRINT")
+    if missing:
+        raise SigningConfigurationError(
+            "release signing requires an approved publisher identity and signer "
+            f"thumbprint; missing: {', '.join(missing)}"
+        )
+    return resolved_publisher, resolved_thumbprint
+
+
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Windows Authenticode signing and verification gate."
@@ -916,6 +1029,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
     try:
         config = resolve_provider_config()
+        if args.require_signing:
+            publisher, thumbprint = require_identity(
+                publisher=args.publisher, thumbprint=args.thumbprint, config=config
+            )
+        else:
+            publisher = args.publisher
+            thumbprint = args.thumbprint
         results = []
         for target in args.targets:
             if args.command == "sign-wheel":
@@ -925,8 +1045,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         config,
                         require_signing=args.require_signing,
                         expect_pe=not args.allow_no_pe,
-                        expected_publisher=args.publisher,
-                        expected_thumbprint=args.thumbprint,
+                        expected_publisher=publisher,
+                        expected_thumbprint=thumbprint,
                     )
                 )
             elif args.command == "verify-wheel":
@@ -935,10 +1055,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         target,
                         require_signing=args.require_signing,
                         expect_pe=not args.allow_no_pe,
-                        expected_publisher=args.publisher
-                        or (config.publisher if config else None),
-                        expected_thumbprint=args.thumbprint
-                        or (config.thumbprint if config else None),
+                        expected_publisher=publisher,
+                        expected_thumbprint=thumbprint,
                     )
                 )
             elif args.command == "sign-pe":
@@ -947,18 +1065,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                         target,
                         config,
                         require_signing=args.require_signing,
-                        expected_publisher=args.publisher,
-                        expected_thumbprint=args.thumbprint,
+                        expected_publisher=publisher,
+                        expected_thumbprint=thumbprint,
                     )
                 )
             elif args.command == "verify-pe":
                 if args.require_signing:
                     status = verify_pe_signature(
                         target,
-                        expected_publisher=args.publisher
-                        or (config.publisher if config else None),
-                        expected_thumbprint=args.thumbprint
-                        or (config.thumbprint if config else None),
+                        expected_publisher=publisher,
+                        expected_thumbprint=thumbprint,
                         require_timestamp=True,
                     )
                     results.append(
@@ -977,10 +1093,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         target,
                         require_signing=args.require_signing,
                         expect_pe=not args.allow_no_pe,
-                        expected_publisher=args.publisher
-                        or (config.publisher if config else None),
-                        expected_thumbprint=args.thumbprint
-                        or (config.thumbprint if config else None),
+                        expected_publisher=publisher,
+                        expected_thumbprint=thumbprint,
                     )
                 )
         print(json.dumps(results, indent=2))
