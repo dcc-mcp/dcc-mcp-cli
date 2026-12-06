@@ -94,6 +94,15 @@ jobs:
           cargo build --release --locked "${target_args[@]}" -p dcc-mcp-cli --bin dccmcp --bin dcc-mcp-cli
           cp "$output_dir/dccmcp${{ matrix.executable_suffix }}" "dccmcp-${{ matrix.platform }}${{ matrix.executable_suffix }}"
           cp "$output_dir/dcc-mcp-cli${{ matrix.executable_suffix }}" "dcc-mcp-cli-${{ matrix.platform }}${{ matrix.executable_suffix }}"
+      - name: Sign Windows CLI binaries
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/release/windows_authenticode.py sign-pe \
+            "dccmcp-${{ matrix.platform }}${{ matrix.executable_suffix }}" \
+            "dcc-mcp-cli-${{ matrix.platform }}${{ matrix.executable_suffix }}" \
+            --require-signing
       - name: Verify both CLI names start on Ubuntu 22.04
         if: runner.os == 'Linux'
         run: |
@@ -176,6 +185,23 @@ jobs:
           python scripts/release/build_cli_wrapper_wheel.py --version "$version" --platform "$PLATFORM" --zip "dcc-mcp-cli-$version-$PLATFORM.zip" --out-dir dist
           python scripts/release/cli_wheel_tags.py retag --wheel-dir dist
           python scripts/release/cli_wheel_tags.py validate --wheel-dir dist --version "$version"
+      - name: Verify signed Windows CLI artifacts
+        if: runner.os == 'Windows'
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          python scripts/release/windows_authenticode.py verify-pe \
+            "dccmcp-${{ matrix.platform }}${{ matrix.executable_suffix }}" \
+            "dcc-mcp-cli-${{ matrix.platform }}${{ matrix.executable_suffix }}" \
+            --require-signing
+          python scripts/release/windows_authenticode.py verify-zip \
+            "dccmcp-${version}-${{ matrix.platform }}.zip" \
+            "dcc-mcp-cli-${version}-${{ matrix.platform }}.zip" \
+            --require-signing
+          python scripts/release/windows_authenticode.py verify-wheel dist/*.whl --require-signing
       - uses: actions/upload-artifact@v4
         with:
           name: cli-wheel-${{ matrix.platform }}
