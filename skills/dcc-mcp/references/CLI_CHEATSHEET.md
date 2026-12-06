@@ -24,8 +24,8 @@ dccmcp mcp prompts list --url http://127.0.0.1:9765/mcp
 `pip install dcc-mcp-core` does **not** provide `dccmcp`. Install the CLI
 separately via PyPI (`dcc-mcp-cli`; there is no `dccmcp` package on PyPI) or a
 standalone installer. `dcc-mcp-cli` versions independently from `dcc-mcp-core`
-(`0.23.2`–`0.23.3` pairs with `dcc-mcp-core==0.22.2`; there is no
-`dcc-mcp-cli==0.22.2`).
+(`0.23.4` pairs with `dcc-mcp-core==0.22.5`; there is no
+`dcc-mcp-cli==0.22.5`).
 
 If `dccmcp` is missing, obtain user consent before installing the latest
 official release:

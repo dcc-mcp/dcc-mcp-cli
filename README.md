@@ -84,7 +84,7 @@ first-party adapter.
 
 ## Install
 
-Installing `dcc-mcp-core` (for example `pip install dcc-mcp-core==0.22.3`)
+Installing `dcc-mcp-core` (for example `pip install dcc-mcp-core==0.22.5`)
 installs only `dcc-mcp-core` and `dcc-mcp-server`. Install the CLI separately
 using any of the channels below. Every channel provides the primary `dccmcp`
 command; PyPI (`dcc-mcp-cli`) and the standalone installers also install the
@@ -148,7 +148,7 @@ the corresponding `dcc-mcp-cli` release line:
 
 | `dcc-mcp-cli` | Pinned `dcc-mcp-core` | Notes |
 |---|---|---|
-| `0.23.4` | `0.22.3` | Current release line; direct sidecar calls need no gateway override |
+| `0.23.4` | `0.22.5` | Current release line; direct sidecar calls need no gateway override |
 | `0.23.2` – `0.23.3` | `0.22.2` | Previous release line |
 | `0.23.0` – `0.23.1` | `0.22.1` | Migrated Core CLI surface into standalone CLI |
 | `0.21.3` | `0.21.0` | Bundled adapter catalog aligned with Core `0.22.0` |

@@ -20,8 +20,8 @@ Install **`dcc-mcp-cli`** separately (there is no `dccmcp` package on PyPI)
 to expose both `dccmcp` and `dcc-mcp-cli`.
 
 `dcc-mcp-cli` and `dcc-mcp-core` follow independent version lines, so there is
-no `dcc-mcp-cli==0.22.3` release. Use `dcc-mcp-cli` `0.23.4` (or
-newer `0.23.x`) alongside `dcc-mcp-core==0.22.3`.
+no `dcc-mcp-cli==0.22.5` release. Use `dcc-mcp-cli` `0.23.4` (or
+newer `0.23.x`) alongside `dcc-mcp-core==0.22.5`.
 
 ## Why a wrapper instead of a raw binary wheel?
 

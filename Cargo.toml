@@ -11,16 +11,16 @@ license = "MIT"
 repository = "https://github.com/dcc-mcp/dcc-mcp-cli"
 
 [workspace.dependencies]
-dcc-mcp-core-repository = { package = "dcc-mcp-core", git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.4" }
-dcc-mcp-catalog = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.4" }
-dcc-mcp-client = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.4" }
-dcc-mcp-gateway-ensure = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.4" }
-dcc-mcp-marketplace = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.4" }
-dcc-mcp-models = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.4" }
-dcc-mcp-sidecar = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.4" }
-dcc-mcp-skills = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.4" }
-dcc-mcp-transport = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.4" }
-dcc-mcp-updater = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.4" }
+dcc-mcp-core-repository = { package = "dcc-mcp-core", git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.5" }
+dcc-mcp-catalog = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.5" }
+dcc-mcp-client = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.5" }
+dcc-mcp-gateway-ensure = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.5" }
+dcc-mcp-marketplace = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.5" }
+dcc-mcp-models = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.5" }
+dcc-mcp-sidecar = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.5" }
+dcc-mcp-skills = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.5" }
+dcc-mcp-transport = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.5" }
+dcc-mcp-updater = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.5" }
 dcc-buddy-protocol = "0.2.2"
 dcc-buddy-client = "0.2.2"
 serde = { version = "1.0", features = ["derive"] }
@@ -37,12 +37,12 @@ sha2 = "0.11"
 tempfile = "3"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
-dcc-mcp-attestation = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.4" }
-dcc-mcp-gateway = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.4" }
-dcc-mcp-jsonrpc = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.4" }
-dcc-mcp-http-server = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.4" }
-dcc-mcp-actions = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.4" }
-dcc-mcp-http = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.4" }
+dcc-mcp-attestation = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.5" }
+dcc-mcp-gateway = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.5" }
+dcc-mcp-jsonrpc = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.5" }
+dcc-mcp-http-server = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.5" }
+dcc-mcp-actions = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.5" }
+dcc-mcp-http = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.5" }
 libc = "0.2"
 uuid = { version = "1.0", features = ["v4", "v5", "serde"] }
 axum = "0.8"
