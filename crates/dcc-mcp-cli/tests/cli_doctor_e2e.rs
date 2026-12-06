@@ -636,7 +636,8 @@ fn doctor_cold_start_then_list_fallback_reports_running_cli_builtin() {
         cold_doctor["cli"]["name"]
     );
 
-    let list_payload = run_json_with_env(&["list", "--gateway-port", &port_s], &envs);
+    let gateway_url = format!("http://127.0.0.1:{port_s}");
+    let list_payload = run_json_with_env(&["--base-url", &gateway_url, "list"], &envs);
     assert_eq!(list_payload["total"], 0);
 
     let running_doctor = run_json_with_env(&["doctor", "--gateway-port", &port_s], &envs);
