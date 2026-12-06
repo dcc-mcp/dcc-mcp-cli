@@ -1950,3 +1950,149 @@ async fn gateway_describe_preserves_non_slug_400_and_404_errors() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn local_search_gateway_fallback_rejects_gateway_only_flags() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn gateway_search(
+        axum::extract::State(calls): axum::extract::State<std::sync::Arc<AtomicUsize>>,
+    ) -> Json<Value> {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Json(json!({"total": 1, "hits": [{"slug": "maya.abc.ping"}]}))
+    }
+
+    let gateway_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route("/v1/search", post(gateway_search))
+        .with_state(gateway_calls.clone())
+        .layer(middleware::from_fn(echo_request_id));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gateway_addr = listener.local_addr().unwrap();
+    let gateway_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let registry = tempdir().unwrap();
+    let file_registry = FileRegistry::new(registry.path()).unwrap();
+    let mut entry = ServiceEntry::new("maya", "127.0.0.1", 0);
+    entry
+        .metadata
+        .insert("dcc_mcp_role".to_string(), "per-dcc-sidecar".to_string());
+    entry
+        .metadata
+        .insert("dispatch_status".to_string(), "ready".to_string());
+    entry
+        .metadata
+        .insert("mcp_url".to_string(), "http://127.0.0.1:1/mcp".to_string());
+    file_registry.register(entry).unwrap();
+
+    let control = DccControlPlane::new(
+        GatewayTarget::Local,
+        Endpoint::new(format!("http://{gateway_addr}")),
+        Some(registry.path().to_path_buf()),
+        false,
+    );
+
+    for gateway_only in [Some(true), Some(false)] {
+        let err = control
+            .search(SearchRequest {
+                query: None,
+                dcc_type: Some("maya".into()),
+                instance_id: None,
+                limit: Some(5),
+                gateway_only,
+            })
+            .await
+            .expect_err("gateway_only must not fall back to gateway");
+        assert!(
+            format!("{err:#}").contains("dispatch-only sidecar"),
+            "unexpected error: {err:#}"
+        );
+    }
+    assert_eq!(gateway_calls.load(Ordering::SeqCst), 0);
+    gateway_server.abort();
+}
+
+#[tokio::test]
+async fn local_search_gateway_fallback_emits_buddy_success_after_recovery() {
+    use dcc_buddy_protocol::{BuddyEvent, BuddyStatus, OravPhase};
+
+    async fn gateway_search() -> Json<Value> {
+        Json(json!({"total": 1, "hits": [{"slug": "maya.abc.ping"}]}))
+    }
+
+    let app = Router::new()
+        .route("/v1/search", post(gateway_search))
+        .layer(middleware::from_fn(echo_request_id));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gateway_addr = listener.local_addr().unwrap();
+    let gateway_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let registry = tempdir().unwrap();
+    let file_registry = FileRegistry::new(registry.path()).unwrap();
+    let mut entry = ServiceEntry::new("maya", "127.0.0.1", 0);
+    entry
+        .metadata
+        .insert("dcc_mcp_role".to_string(), "per-dcc-sidecar".to_string());
+    entry
+        .metadata
+        .insert("dispatch_status".to_string(), "ready".to_string());
+    entry
+        .metadata
+        .insert("mcp_url".to_string(), "http://127.0.0.1:1/mcp".to_string());
+    file_registry.register(entry).unwrap();
+
+    let (buddy, frames) = buddy::test_support::recording_client();
+    let control = DccControlPlane::new(
+        GatewayTarget::Local,
+        Endpoint::new(format!("http://{gateway_addr}")),
+        Some(registry.path().to_path_buf()),
+        false,
+    )
+    .with_buddy_client(buddy);
+
+    let result = control
+        .search(SearchRequest {
+            query: None,
+            dcc_type: Some("maya".into()),
+            instance_id: None,
+            limit: Some(5),
+            gateway_only: None,
+        })
+        .await
+        .expect("gateway fallback should succeed");
+    assert_eq!(result["total"], 1);
+
+    let events = buddy::test_support::decode_events(&frames, 4);
+    assert_eq!(events.len(), 4);
+    assert!(matches!(
+        &events[0],
+        BuddyEvent::Status {
+            status: BuddyStatus::Search,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &events[1],
+        BuddyEvent::Orav {
+            phase: OravPhase::Observe,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &events[2],
+        BuddyEvent::Orav {
+            phase: OravPhase::Observe,
+            ok: Some(true),
+            ..
+        }
+    ));
+    assert!(matches!(
+        &events[3],
+        BuddyEvent::Status {
+            status: BuddyStatus::Done,
+            ..
+        }
+    ));
+
+    gateway_server.abort();
+}
