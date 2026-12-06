@@ -19,7 +19,7 @@ use crate::application::{buddy, local_instance};
 use crate::domain::rest::{
     Endpoint, ReloadSkillsRequest, SearchRequest, StopInstanceRequest, WaitReadyRequest,
 };
-use crate::infra::http::HttpGateway;
+use crate::infra::http::{HttpError, HttpGateway};
 
 const DEFAULT_REQUIRED_READINESS_FIELDS: &[&str] =
     &["process", "dcc", "skill_catalog", "dispatcher"];
@@ -281,8 +281,36 @@ fn filter_mcp_tools_by_query(tools: Vec<Value>, query: &str, limit: usize) -> Ve
     matched
 }
 
+pub(crate) fn describe_slug_guidance(tool_slug: &str) -> String {
+    let hyphen_hint = if tool_slug.contains('-') {
+        " (note: '-' in skill names becomes '_', e.g. 'test-echo' -> 'test_echo')"
+    } else {
+        " (hyphens '-' in skill names become '_')"
+    };
+    format!(
+        "expected '<dcc>.<instance-short-id>.<skill>__<action>', \
+         for example 'python.<instance-short-id>.test_echo__echo_sphere'{hyphen_hint}. \
+         Run `dccmcp search` to copy a valid slug."
+    )
+}
+
+pub(crate) fn is_describe_slug_http_error(status: reqwest::StatusCode, body: &str) -> bool {
+    matches!(
+        status,
+        reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::NOT_FOUND
+    ) || body.contains("invalid tool slug")
+        || body.contains("unknown-slug")
+        || body.contains("<dcc>.<skill>.<action>")
+        || body.contains("<dcc>.<instance-id-prefix>.<tool>")
+}
+
 pub async fn describe_local(registry_dir: PathBuf, tool_slug: String) -> anyhow::Result<Value> {
-    let route = resolve_tool_route(&registry_dir, &tool_slug, None, None)?;
+    let route = resolve_tool_route(&registry_dir, &tool_slug, None, None).with_context(|| {
+        format!(
+            "invalid or unmatched describe slug '{tool_slug}': {}",
+            describe_slug_guidance(&tool_slug)
+        )
+    })?;
     let mcp_url = require_discovery_mcp_url(&route.entry, "describing tools")?;
     let tools = list_mcp_tools(&mcp_url).await?;
     let gateway = HttpGateway::default();
@@ -294,18 +322,35 @@ pub async fn describe_local(registry_dir: PathBuf, tool_slug: String) -> anyhow:
         tool
     } else {
         let endpoint = Endpoint::from_mcp_url(mcp_url);
-        let described = gateway
+        let described = match gateway
             .post_json(
                 &endpoint.path("/v1/describe"),
                 &json!({"tool_slug": route.backend_tool, "include_schema": true}),
             )
             .await
-            .with_context(|| {
-                format!(
-                    "tool '{}' was not found in tools/list and the local describe fallback failed",
-                    route.backend_tool
-                )
-            })?;
+        {
+            Ok(described) => described,
+            Err(HttpError::Status { status, ref body })
+                if is_describe_slug_http_error(status, body) =>
+            {
+                anyhow::bail!(
+                    "tool '{}' (from slug '{}') was not found on {} instance {} — {}",
+                    route.backend_tool,
+                    tool_slug,
+                    route.entry.dcc_type,
+                    local_instance::instance_short(&route.entry),
+                    describe_slug_guidance(&tool_slug),
+                );
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "tool '{}' was not found in tools/list and the local describe fallback failed",
+                        route.backend_tool
+                    )
+                });
+            }
+        };
         json!({
             "name": route.backend_tool,
             "description": described.get("description").cloned().unwrap_or(Value::Null),

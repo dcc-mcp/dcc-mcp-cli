@@ -191,6 +191,25 @@ pub async fn run_doctor(request: DoctorRequest) -> anyhow::Result<Value> {
         Err(err) => inventory_error(err, &registry_dir),
     };
 
+    let server_binary = gateway_discovery::diagnose_gateway_bin_with_gateway_state(
+        request.server_bin.as_ref(),
+        gateway_status.healthy,
+    );
+    let gateway_provider = if gateway_status.healthy {
+        if gateway_status.pid.is_some() {
+            server_binary.provider.unwrap_or("managed")
+        } else {
+            "external_or_running"
+        }
+    } else if request.auto_gateway_enabled {
+        match server_binary.source {
+            "download_on_start" => "download_on_start",
+            _ => server_binary.provider.unwrap_or("download_on_start"),
+        }
+    } else {
+        "disabled"
+    };
+
     Ok(json!({
         "status": if adapter_import::has_failures(&adapter_imports) {
             "degraded"
@@ -234,9 +253,10 @@ pub async fn run_doctor(request: DoctorRequest) -> anyhow::Result<Value> {
                 request.gateway_port,
             ),
             "capability_inventory_source": capability_inventory_source,
+            "provider": gateway_provider,
             "status": gateway_status,
         },
-        "server_binary": gateway_discovery::diagnose_gateway_bin(request.server_bin.as_ref()),
+        "server_binary": server_binary,
     }))
 }
 

@@ -79,3 +79,27 @@ fn timeout_help_unifies_per_request_wording_and_states_wait_independence() {
         "call --help --wait-timeout-secs default must remain 600: {call}"
     );
 }
+
+#[test]
+fn top_level_help_usage_line_uses_dccmcp() {
+    for bin in [
+        env!("CARGO_BIN_EXE_dccmcp"),
+        env!("CARGO_BIN_EXE_dcc-mcp-cli"),
+    ] {
+        let output = Command::new(bin)
+            .arg("--help")
+            .env("DCC_MCP_INSTALL_OFFLINE", "true")
+            .output()
+            .expect("spawn CLI binary for --help");
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).expect("UTF-8 help");
+        let usage = stdout
+            .lines()
+            .find(|line| line.starts_with("Usage:"))
+            .expect("help output must include a Usage line");
+        assert_eq!(
+            usage, "Usage: dccmcp [OPTIONS] <COMMAND>",
+            "Usage line from {bin} must be dccmcp: {stdout}"
+        );
+    }
+}

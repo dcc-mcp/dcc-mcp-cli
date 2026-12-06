@@ -1723,3 +1723,20 @@ fn dccmcp_update_check_keeps_cli_update_source_by_default() {
         panic!("expected default CLI update check");
     };
 }
+
+#[test]
+fn help_usage_always_displays_dccmcp_even_when_invoked_via_legacy_alias() {
+    for argv0 in ["dccmcp", "dcc-mcp-cli", "dcc-mcp-cli-bin.exe"] {
+        let err = Args::try_parse_annotated_from([argv0, "--help"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+        let rendered = err.to_string();
+        let usage = rendered
+            .lines()
+            .find(|line| line.starts_with("Usage:"))
+            .expect("help output must include a Usage line");
+        assert_eq!(
+            usage, "Usage: dccmcp [OPTIONS] <COMMAND>",
+            "help Usage line for argv0={argv0:?} should use dccmcp: {rendered}"
+        );
+    }
+}

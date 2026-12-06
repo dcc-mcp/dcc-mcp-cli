@@ -1834,3 +1834,47 @@ async fn call_and_wait_preserves_direct_local_disclosure_when_polling_recovers_v
     gateway_server.abort();
     local_server.abort();
 }
+
+#[tokio::test]
+async fn gateway_describe_error_includes_working_slug_example() {
+    async fn describe_400() -> (StatusCode, Json<Value>) {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "kind": "bad-request",
+                "message": "invalid tool slug 'python.test-echo.echo_sphere' - expected '<dcc>.<skill>.<action>' or bare action name"
+            })),
+        )
+    }
+
+    let app = Router::new().route("/v1/describe", post(describe_400));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let control = DccControlPlane::new(
+        GatewayTarget::Remote {
+            name: "pcA".to_string(),
+            endpoint: Endpoint::new(format!("http://{addr}")),
+        },
+        Endpoint::new(format!("http://{addr}")),
+        None,
+        false,
+    );
+
+    let err = control
+        .describe("python.test-echo.echo_sphere".to_string())
+        .await
+        .unwrap_err();
+    let message = format!("{err:#}");
+    assert!(
+        !message.contains("<dcc>.<skill>.<action>"),
+        "gateway describe error must not echo misleading <dcc>.<skill>.<action>: {message}"
+    );
+    assert!(
+        message.contains("python.<instance-short-id>.test_echo__echo_sphere"),
+        "gateway describe error must include working slug example: {message}"
+    );
+
+    server.abort();
+}
