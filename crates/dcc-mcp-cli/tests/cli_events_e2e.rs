@@ -138,18 +138,36 @@ fn events_stream_is_pure_ndjson_with_chunked_utf8() {
         String::from_utf8_lossy(&output.stderr)
     );
     let text = String::from_utf8(output.stdout).expect("stdout must be valid UTF-8");
-    let lines: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
     assert_eq!(lines.len(), 3, "unexpected stream lines: {text}");
     for line in &lines {
         let value: Value = serde_json::from_str(line).expect("every stdout line must be an event");
         assert!(value.get("topic").is_some(), "event missing topic: {line}");
     }
     assert!(!text.contains('\u{fffd}'), "UTF-8 was corrupted: {text}");
-    assert!(text.contains("maya-绑定"), "non-ASCII skill name was lost: {text}");
-    assert!(text.contains("échec"), "non-ASCII tool name was lost: {text}");
-    assert!(!text.contains("keep-alive"), "comments leaked into stdout: {text}");
-    assert!(!text.contains("\"events\""), "summary object leaked into stdout: {text}");
-    assert!(!text.contains("\"closed\""), "summary object leaked into stdout: {text}");
+    assert!(
+        text.contains("maya-绑定"),
+        "non-ASCII skill name was lost: {text}"
+    );
+    assert!(
+        text.contains("échec"),
+        "non-ASCII tool name was lost: {text}"
+    );
+    assert!(
+        !text.contains("keep-alive"),
+        "comments leaked into stdout: {text}"
+    );
+    assert!(
+        !text.contains("\"events\""),
+        "summary object leaked into stdout: {text}"
+    );
+    assert!(
+        !text.contains("\"closed\""),
+        "summary object leaked into stdout: {text}"
+    );
 }
 
 #[test]
@@ -162,7 +180,10 @@ fn events_limit_stops_after_requested_events() {
         String::from_utf8_lossy(&output.stderr)
     );
     let text = String::from_utf8(output.stdout).unwrap();
-    let lines: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
     assert_eq!(lines.len(), 1, "limit not honoured: {text}");
     let value: Value = serde_json::from_str(lines[0]).unwrap();
     assert_eq!(value["topic"], "skill.loaded");

@@ -114,7 +114,10 @@ async fn ensure_component(name: &str) -> Value {
 }
 
 fn component_failed(result: &Value) -> bool {
-    matches!(result.get("status").and_then(Value::as_str), Some("failed" | "error"))
+    matches!(
+        result.get("status").and_then(Value::as_str),
+        Some("failed" | "error")
+    )
 }
 
 /// Preserve the first non-zero failure so the most relevant cause wins while
@@ -145,7 +148,11 @@ fn apply_command(args: &SetupArgs) -> String {
 
 /// Quote a value for display in a generated shell command.
 fn shell_quote(value: &str) -> String {
-    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./:=+@,".contains(&b)) {
+    if !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./:=+@,".contains(&b))
+    {
         value.to_string()
     } else {
         format!("'{}'", value.replace('\'', "'\\''"))
@@ -311,19 +318,16 @@ fn topic_allowed(filter: &HashSet<String>, topic: &str) -> bool {
     topic == "lag"
         || filter.contains(topic)
         || filter.iter().any(|pattern| {
-            pattern
-                .strip_suffix(".*")
-                .is_some_and(|prefix| topic.starts_with(prefix) && topic[prefix.len()..].starts_with('.'))
+            pattern.strip_suffix(".*").is_some_and(|prefix| {
+                topic.starts_with(prefix) && topic[prefix.len()..].starts_with('.')
+            })
         })
 }
 
 /// Build the `/v1/events` URL with correctly encoded query parameters.
 fn events_url(base_url: &str, topics: Option<&str>) -> Result<String> {
-    let mut url = reqwest::Url::parse(&format!(
-        "{}/v1/events",
-        base_url.trim_end_matches('/')
-    ))
-    .context("invalid gateway base URL for events stream")?;
+    let mut url = reqwest::Url::parse(&format!("{}/v1/events", base_url.trim_end_matches('/')))
+        .context("invalid gateway base URL for events stream")?;
     if let Some(topics) = topics.filter(|value| !value.trim().is_empty()) {
         url.query_pairs_mut().append_pair("topics", topics);
     }
@@ -430,7 +434,11 @@ pub(crate) async fn run_events(base_url: &str, args: &EventsArgs) -> Result<i32>
     let mut decoder = SseLineDecoder::default();
     let mut count = 0usize;
     let stdout = std::io::stdout();
-    while let Some(chunk) = response.chunk().await.context("reading gateway events stream")? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .context("reading gateway events stream")?
+    {
         for line in decoder.push(&chunk)? {
             let Some(payload) = sse_data_payload(&line) else {
                 continue;
@@ -515,7 +523,9 @@ mod tests {
     #[test]
     fn decoder_rejects_unterminated_overflow() {
         let mut decoder = SseLineDecoder::default();
-        let err = decoder.push(&vec![b'x'; MAX_SSE_LINE_BYTES + 1]).unwrap_err();
+        let err = decoder
+            .push(&vec![b'x'; MAX_SSE_LINE_BYTES + 1])
+            .unwrap_err();
         assert!(err.to_string().contains("without a newline"));
     }
 
@@ -560,11 +570,13 @@ mod tests {
 
     #[test]
     fn response_validation_requires_sse() {
-        assert!(validate_events_response(
-            reqwest::StatusCode::OK,
-            Some("text/event-stream; charset=utf-8")
-        )
-        .is_ok());
+        assert!(
+            validate_events_response(
+                reqwest::StatusCode::OK,
+                Some("text/event-stream; charset=utf-8")
+            )
+            .is_ok()
+        );
         assert!(validate_events_response(reqwest::StatusCode::NOT_FOUND, None).is_err());
         assert!(
             validate_events_response(reqwest::StatusCode::OK, Some("application/json")).is_err()
