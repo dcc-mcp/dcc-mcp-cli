@@ -168,25 +168,84 @@ fn tool_result_is_error(result: &Value) -> bool {
         == Some(true)
 }
 
-/// Convert a `search_skills` hit into the `skill_candidate` wire shape used
-/// by `search_tools`, so both discovery surfaces can be unioned by skill name.
+/// Convert a skill summary (`search_skills` or `list_skills` hit) into the
+/// `skill_candidate` wire shape used by `search_tools`, so every discovery
+/// surface can be unioned by skill name. The two surfaces use different field
+/// names for the description and tool count; accept both.
 fn skill_search_hit_to_candidate(skill: &Value) -> Value {
     let name = skill
         .get("name")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let description = skill
+        .get("description")
+        .or_else(|| skill.get("summary"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let tool_count = skill
+        .get("tools")
+        .or_else(|| skill.get("tool_count"))
+        .cloned()
+        .unwrap_or(Value::Null);
     json!({
         "kind": "skill_candidate",
         "skill_name": name,
-        "description": skill.get("description").cloned().unwrap_or(Value::Null),
+        "description": description,
         "dcc": skill.get("dcc").cloned().unwrap_or(Value::Null),
         "tags": skill.get("tags").cloned().unwrap_or_else(|| json!([])),
-        "tool_count": skill.get("tools").cloned().unwrap_or(Value::Null),
+        "tool_count": tool_count,
         "loaded": skill.get("loaded").cloned().unwrap_or(Value::Bool(false)),
         "matching_tools": [],
         "requires_load_skill": true,
         "load_hint": {"tool": "load_skill", "arguments": {"skill_name": name}},
     })
+}
+
+/// Whether a skill summary is relevant to the query. Used only for the
+/// uncapped `list_skills` recall net, which returns the whole catalog without
+/// ranking, so relevance must be applied locally before unioning candidates.
+fn skill_summary_matches_query(skill: &Value, query: &str) -> bool {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return false;
+    }
+    let q_norm = q.replace(['-', '_'], " ");
+    let words: Vec<&str> = q_norm
+        .split_whitespace()
+        .filter(|word| word.len() >= 2)
+        .collect();
+    let name = skill
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let description = skill
+        .get("description")
+        .or_else(|| skill.get("summary"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let hint = skill
+        .get("search_hint")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let tags = skill
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|tags| {
+            tags.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    let haystack = format!("{name} {description} {hint} {tags}").to_ascii_lowercase();
+    let haystack_norm = haystack.replace(['-', '_'], " ");
+    if words.len() >= 2 {
+        words
+            .iter()
+            .all(|word| haystack.contains(word) || haystack_norm.contains(word))
+    } else {
+        haystack.contains(&q) || haystack_norm.contains(q_norm.trim())
+    }
 }
 
 /// Gather unloaded skill candidates from every shard that can be compatible
@@ -248,6 +307,34 @@ async fn merge_candidates_for_dcc(
             let converted: Vec<Value> = unloaded
                 .iter()
                 .filter(|skill| skill.get("loaded").and_then(Value::as_bool) != Some(true))
+                .map(skill_search_hit_to_candidate)
+                .collect();
+            merge_skill_candidates(payload, &json!({ "skill_candidates": converted }));
+        }
+    }
+
+    // Both `search_skills` and unscoped `search_tools` cap at 100 results
+    // before the CLI can apply DCC compatibility. If a compatible skill is
+    // ranked past both caps, neither page surfaces it. `list_skills` with an
+    // explicit limit returns the full catalog (no relevance ranking), so use
+    // it as a last-resort recall net with local relevance filtering. This is
+    // best-effort like `search_skills` above: a server that does not expose
+    // it keeps the results gathered so far.
+    if let Ok(result) = mcp_call_tool(
+        target_url,
+        "list_skills",
+        json!({ "limit": CANDIDATE_QUERY_LIMIT }),
+        None,
+    )
+    .await
+        && !tool_result_is_error(&result)
+    {
+        let skill_payload = call_result_payload(&result).unwrap_or(result);
+        if let Some(skills) = skill_payload.get("skills").and_then(Value::as_array) {
+            let converted: Vec<Value> = skills
+                .iter()
+                .filter(|skill| skill.get("loaded").and_then(Value::as_bool) != Some(true))
+                .filter(|skill| skill_summary_matches_query(skill, query))
                 .map(skill_search_hit_to_candidate)
                 .collect();
             merge_skill_candidates(payload, &json!({ "skill_candidates": converted }));
@@ -434,11 +521,13 @@ fn tool_skill_binding(tool: &Value) -> Option<String> {
 
 /// Whether two merged tool rows describe the same registered action.
 ///
-/// Core's `tools/list` may emit a skill action under a bare name with no
-/// binding, while `search_tools` reports its registered `<skill>__<action>`
-/// name. Collapse when the wire names match, or when one is a bare name that
-/// maps to exactly one registered action (and the other carries that binding
-/// or is the unambiguous registered owner). Distinct bindings stay separate.
+/// Core's `tools/list` may emit a skill action under a bare name, while
+/// `search_tools` reports its registered `<skill>__<action>` name. Collapse
+/// only when the bare row explicitly declares the owning skill — Core does
+/// not attach `skill_name` to every bare alias, so an unbound bare name can
+/// be an independent standalone action (`paint_layer`) even when a registered
+/// `custom__paint_layer` ends in the same bare name. Exact wire names and
+/// explicit, matching bindings are the only safe identity signals.
 fn same_registered_action(left: &Value, right: &Value) -> bool {
     // Exact dispatch names are authoritative. Compare originals, not
     // normalized forms: `paint-layer` and `paint_layer` are distinct tools.
@@ -475,12 +564,17 @@ fn same_registered_action(left: &Value, right: &Value) -> bool {
     if bare.is_empty() {
         return false;
     }
-    // The registered side must actually own the bare name, and any binding
-    // declared on the bare side must identify the same skill.
-    let Some(owner_binding) = tool_skill_binding(owner) else {
+    // The registered side must actually own the bare name, AND the bare side
+    // must explicitly declare that same skill. Core's `tools/list` does not
+    // attach `skill_name` to bare aliases, so a missing binding cannot be
+    // inferred as ownership — doing so swallows a standalone `paint_layer`
+    // that is a distinct action from a registered `custom__paint_layer`.
+    let (Some(owner_binding), Some(bare_binding)) =
+        (tool_skill_binding(owner), tool_skill_binding(bare_side))
+    else {
         return false;
     };
-    if tool_skill_binding(bare_side).is_some_and(|b| b != owner_binding) {
+    if bare_binding != owner_binding {
         return false;
     }
     registered_bare_name(owner).as_deref() == Some(bare.as_str())
@@ -514,16 +608,30 @@ fn merge_tool_hits_into_payload(payload: &mut Value, matched_from_list: Vec<Valu
         }
         merged.push(tool);
     }
+    // Core hits must keep the front of the page: an inventory-only row that
+    // happens to sort first must never displace a Core match at a tight limit.
+    // Use the original Core position for Core rows so their authority order
+    // survives, then append inventory-only rows by name.
+    let core_names: Vec<Option<&str>> = core_tools
+        .iter()
+        .map(|c| c.get("name").and_then(Value::as_str))
+        .collect();
     merged.sort_by(|left, right| {
-        let left_core = core_tools.iter().any(|c| c.get("name") == left.get("name"));
-        let right_core = core_tools
+        let left_core = core_names
             .iter()
-            .any(|c| c.get("name") == right.get("name"));
-        left_core.cmp(&right_core).then_with(|| {
-            left.get("name")
+            .position(|n| *n == left.get("name").and_then(Value::as_str));
+        let right_core = core_names
+            .iter()
+            .position(|n| *n == right.get("name").and_then(Value::as_str));
+        match (left_core, right_core) {
+            (Some(l), Some(r)) => l.cmp(&r),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => left
+                .get("name")
                 .and_then(Value::as_str)
-                .cmp(&right.get("name").and_then(Value::as_str))
-        })
+                .cmp(&right.get("name").and_then(Value::as_str)),
+        }
     });
     merged.truncate(limit);
     obj.insert("tools".to_string(), Value::Array(merged));
@@ -1827,7 +1935,8 @@ mod tests {
         .expect("local search succeeds");
 
         let recorded_args = state.search_args.lock().expect("recorded args");
-        assert_eq!(recorded_args.len(), 4);
+        // primary, two DCC shards, search_skills, and the list_skills net.
+        assert_eq!(recorded_args.len(), 5);
         assert_eq!(
             recorded_args[0].get("dcc").and_then(Value::as_str),
             None,
@@ -2995,10 +3104,19 @@ mod tests {
                 {"name": "probe_skill__zeta_probe", "skill_name": "probe-skill"}
             ]
         });
-        // Core's tools/list publishes bare aliases for both actions.
+        // Core's tools/list publishes bare aliases for both actions, with an
+        // explicit skill binding that authorizes collapsing the pair.
         let from_list = vec![
-            json!({"name": "alpha_probe", "description": "Core bare alias"}),
-            json!({"name": "zeta_probe", "description": "Core bare alias"}),
+            json!({
+                "name": "alpha_probe",
+                "description": "Core bare alias",
+                "_meta": {"dcc": {"skill_name": "probe-skill"}}
+            }),
+            json!({
+                "name": "zeta_probe",
+                "description": "Core bare alias",
+                "_meta": {"dcc": {"skill_name": "probe-skill"}}
+            }),
         ];
         merge_tool_hits_into_payload(&mut payload, from_list, 2);
         // Each action occupies one slot: both distinct registered tools survive.
@@ -3018,9 +3136,16 @@ mod tests {
             "bare alias must not consume an extra slot: {payload}"
         );
 
-        // A bare alias owned by a registered action collapses; a bare name
-        // that is itself a registered action (no owner binding) stays separate.
+        // A bare alias with an explicit skill binding owned by a registered
+        // action collapses; an unbound bare name stays a distinct action.
         assert!(same_registered_action(
+            &json!({"name": "probe_skill__alpha_probe", "skill_name": "probe-skill"}),
+            &json!({
+                "name": "alpha_probe",
+                "_meta": {"dcc": {"skill_name": "probe-skill"}}
+            })
+        ));
+        assert!(!same_registered_action(
             &json!({"name": "probe_skill__alpha_probe", "skill_name": "probe-skill"}),
             &json!({"name": "alpha_probe"})
         ));
@@ -3498,6 +3623,222 @@ mod tests {
         assert!(
             skills.contains(&"generic-toolkit"),
             "empty-DCC skill beyond tool page cap was lost: {result}"
+        );
+
+        server.abort();
+    }
+
+    /// A bare `tools/list` row with no skill binding may be a standalone
+    /// action even when a registered `<skill>__<action>` ends in the same
+    /// bare name. With no binding to prove they are the same action, both
+    /// must survive; and a list-only row must never sort ahead of a Core hit.
+    #[test]
+    fn merge_tool_hits_keeps_unbound_standalone_action_and_core_first() {
+        let mut payload = json!({
+            "tools": [
+                {
+                    "name": "custom__paint_layer",
+                    "description": "Custom paint layer action",
+                    "skill_name": "custom"
+                }
+            ]
+        });
+        let from_list = vec![
+            // Unbound list row: an independent standalone action, not an
+            // alias of `custom__paint_layer`.
+            json!({
+                "name": "paint_layer",
+                "description": "Standalone paint layer action"
+            }),
+        ];
+        merge_tool_hits_into_payload(&mut payload, from_list, 2);
+        let names: Vec<&str> = payload["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert!(
+            names.contains(&"custom__paint_layer"),
+            "Core match lost: {payload}"
+        );
+        assert!(
+            names.contains(&"paint_layer"),
+            "unbound standalone action swallowed as alias: {payload}"
+        );
+        assert_eq!(
+            names.len(),
+            2,
+            "exactly two distinct actions expected: {payload}"
+        );
+    }
+
+    /// An inventory-only `tools/list` row that sorts before a Core match must
+    /// not displace the Core match under a tight limit.
+    #[test]
+    fn merge_tool_hits_keeps_core_match_ahead_of_inventory_only_row() {
+        let mut payload = json!({
+            "tools": [
+                {"name": "custom__paint_layer", "skill_name": "custom"}
+            ]
+        });
+        let from_list = vec![json!({
+            "name": "aaa_inventory_only",
+            "description": "Loose inventory match"
+        })];
+        merge_tool_hits_into_payload(&mut payload, from_list, 1);
+        let names: Vec<&str> = payload["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["custom__paint_layer"],
+            "inventory-only row outranked the Core match: {payload}"
+        );
+    }
+
+    /// When both `search_skills` and the unscoped `search_tools` page are
+    /// capped by 100 incompatible hits, an empty-DCC skill matching the query
+    /// must still be recovered through the uncapped `list_skills` net.
+    #[tokio::test]
+    async fn merge_candidates_recovers_empty_dcc_skill_when_both_pages_cap() {
+        use axum::Json;
+        use axum::Router;
+        use axum::http::{HeaderMap, StatusCode, header};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::post;
+
+        async fn mcp_handler(headers: HeaderMap, Json(body): Json<Value>) -> Response {
+            let accept = headers
+                .get(header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            if !(accept.contains("application/json") && accept.contains("text/event-stream")) {
+                return StatusCode::NOT_ACCEPTABLE.into_response();
+            }
+            let id = body.get("id").cloned().unwrap_or(Value::Null);
+            let payload = match body
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+            {
+                "initialize" => {
+                    return Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": {"tools": {"listChanged": true}},
+                            "serverInfo": {"name": "mock-dcc", "version": "0.1.0"}
+                        }
+                    }))
+                    .into_response();
+                }
+                "notifications/initialized" => {
+                    return (StatusCode::ACCEPTED, Json(json!({}))).into_response();
+                }
+                "tools/call" => {
+                    let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
+                    let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                    if name == "list_skills" {
+                        // Uncapped catalog: the compatible empty-DCC skill is
+                        // present but sorted after 100 incompatible skills.
+                        let mut skills: Vec<Value> = (0..100)
+                            .map(|i| {
+                                json!({
+                                    "name": format!("blender-{i:03}"),
+                                    "summary": "Incompatible",
+                                    "dcc": "blender",
+                                    "loaded": false,
+                                    "tool_count": 1,
+                                    "tags": [],
+                                    "search_hint": "incompatible"
+                                })
+                            })
+                            .collect();
+                        skills.push(json!({
+                            "name": "generic-toolkit",
+                            "summary": "Generic toolkit",
+                            "dcc": "",
+                            "loaded": false,
+                            "tool_count": 1,
+                            "tags": [],
+                            "search_hint": "toolkit"
+                        }));
+                        json!({ "skills": skills, "total": skills.len() })
+                    } else if name == "search_skills" {
+                        // Relevance page also capped by 100 incompatible hits.
+                        json!({
+                            "skills": (0..100)
+                                .map(|i| json!({
+                                    "name": format!("blender-{i:03}"),
+                                    "description": "Incompatible",
+                                    "dcc": "blender",
+                                    "loaded": false,
+                                    "tags": [],
+                                    "search_hint": "incompatible"
+                                }))
+                                .collect::<Vec<_>>()
+                        })
+                    } else {
+                        // `search_tools` for `maya`/`any` has no candidates; the
+                        // unscoped page is capped by incompatible entries.
+                        let dcc = params
+                            .get("arguments")
+                            .and_then(|a| a.get("dcc"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        if !dcc.is_empty() {
+                            json!({ "tools": [], "skill_candidates": [] })
+                        } else {
+                            json!({
+                                "tools": [],
+                                "skill_candidates": (0..100)
+                                    .map(|i| json!({
+                                        "kind": "skill_candidate",
+                                        "skill_name": format!("blender-{i:03}"),
+                                        "dcc": "blender"
+                                    }))
+                                    .collect::<Vec<_>>()
+                            })
+                        }
+                    }
+                }
+                _ => return StatusCode::NOT_FOUND.into_response(),
+            };
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "isError": false,
+                    "content": [{"type": "text", "text": payload.to_string()}]
+                }
+            }))
+            .into_response()
+        }
+
+        let app = Router::new().route("/mcp", post(mcp_handler));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let url = format!("http://{addr}/mcp");
+        let mut payload = json!({ "tools": [], "skill_candidates": [] });
+        merge_candidates_for_dcc(&url, "toolkit", "maya", &mut payload)
+            .await
+            .expect("candidate merge succeeds");
+        let skills: Vec<&str> = payload["skill_candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["skill_name"].as_str())
+            .collect();
+        assert!(
+            skills.contains(&"generic-toolkit"),
+            "empty-DCC skill missed when both pages capped: {payload}"
         );
 
         server.abort();
