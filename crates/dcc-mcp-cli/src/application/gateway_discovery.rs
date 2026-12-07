@@ -69,6 +69,44 @@ pub async fn resolve_gateway_bin(gateway_bin: Option<&PathBuf>) -> anyhow::Resul
     Ok(current)
 }
 
+/// Resolve the gateway binary for an *install* verification, such as
+/// `dccmcp setup --yes`.
+///
+/// Unlike [`resolve_gateway_bin`], this deliberately omits the final
+/// "current executable" fallback: that sub-command shim is not a real
+/// installed server, and reporting it as a successful installation was the
+/// root of the false-positive gateway status in onboarding. If no genuine
+/// gateway binary can be found beside the CLI, in the cache, or from a
+/// GitHub Releases download, this returns an error so callers can report the
+/// install as failed.
+pub async fn resolve_gateway_bin_for_install(
+    gateway_bin: Option<&PathBuf>,
+) -> anyhow::Result<PathBuf> {
+    // Layer 0: Explicit path provided by caller
+    if let Some(explicit) = gateway_bin {
+        if explicit.exists() {
+            return Ok(explicit.clone());
+        }
+        anyhow::bail!("explicit gateway binary not found: {}", explicit.display());
+    }
+
+    // Layer 1: Same-directory lookup
+    if let Some(found) = find_in_same_dir() {
+        return Ok(found);
+    }
+
+    // Layer 2: Cached binary from a previous download
+    if let Some(cached) = find_cached_binary() {
+        return Ok(cached);
+    }
+
+    // Layer 3: GitHub Releases download
+    let version = env!("DCC_MCP_BUNDLED_CORE_VERSION");
+    download_from_github_releases(version)
+        .await
+        .with_context(|| format!("downloading dcc-mcp-server {version} from GitHub Releases"))
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct GatewayBinaryDiagnostic {
     pub status: &'static str,
