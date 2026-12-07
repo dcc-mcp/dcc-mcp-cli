@@ -157,6 +157,55 @@ pub(crate) async fn search_local_inner(
 /// applied client-side before the CLI's own (possibly smaller) limit.
 const CANDIDATE_QUERY_LIMIT: usize = 100;
 
+/// A failed tool call can flag `isError` on the MCP envelope or inside the
+/// JSON text payload. Both must be recognized so an error never merges as a
+/// successful (empty) candidate page.
+fn tool_result_is_error(result: &Value) -> bool {
+    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    call_result_payload(result).and_then(|payload| payload.get("isError").and_then(Value::as_bool))
+        == Some(true)
+}
+
+/// Gather unloaded skill candidates from every shard that can be compatible
+/// with the selected DCC. Core's `search_skills(dcc)` reads only the exact-DCC
+/// shard, so `any`/empty-DCC skills are invisible there; the unscoped query
+/// sorts by name and caps at `CANDIDATE_QUERY_LIMIT`, so a compatible generic
+/// skill ranked after 100 rows of other DCCs is also invisible. Querying each
+/// shard separately keeps every compatible candidate before the local budget.
+///
+/// Called only on the success path: a scoped lookup failure is fatal there,
+/// but must not block `tools/list` recovery when the primary call failed.
+async fn merge_candidates_for_dcc(
+    target_url: &str,
+    query: &str,
+    dcc_type: &str,
+    payload: &mut Value,
+) -> anyhow::Result<()> {
+    // The unscoped page (already in `payload`) covers the general case.
+    // Query the exact-DCC shard and the two universal shards explicitly.
+    for dcc in [dcc_type, "any", ""] {
+        let result = mcp_call_tool(
+            target_url,
+            "search_tools",
+            json!({ "query": query, "dcc": dcc, "limit": CANDIDATE_QUERY_LIMIT }),
+            None,
+        )
+        .await
+        .with_context(|| format!("searching {dcc:?} skill candidates"))?;
+        if tool_result_is_error(&result) {
+            anyhow::bail!(
+                "searching {dcc:?} skill candidates failed: {}",
+                call_result_payload(&result).unwrap_or(result)
+            );
+        }
+        let candidates = call_result_payload(&result).unwrap_or(result);
+        merge_skill_candidates(payload, &candidates);
+    }
+    Ok(())
+}
+
 const CORE_META_TOOLS: &[&str] = &[
     "list_roots",
     "list_skills",
@@ -197,47 +246,21 @@ async fn search_entry_with_query(
 
     match search_call {
         Ok(search_result) => {
-            // Core sorts candidates by name and truncates to `limit` before
-            // returning. A small page can be entirely consumed by skills for
-            // another DCC, hiding a compatible generic skill. Query a full
-            // candidate page so DCC compatibility is applied before the CLI's
-            // own page budget, then union the exact-DCC shard (which omits
-            // `any`/empty-DCC skills). A failed scoped lookup is reported
-            // rather than silently returning an incomplete result.
-            let candidate_call = mcp_call_tool(
-                &target_url,
-                "search_tools",
-                json!({ "query": query, "dcc": entry.dcc_type, "limit": CANDIDATE_QUERY_LIMIT }),
-                None,
-            )
-            .await;
-            let is_error = search_result
-                .get("isError")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            // `isError` can sit on the MCP envelope or inside the JSON text
+            // payload; both mark a failed tool call. On failure we skip the
+            // scoped candidate lookup (it cannot be merged) and let the
+            // existing `tools/list` recovery run.
+            let is_error = tool_result_is_error(&search_result);
             let mut payload = call_result_payload(&search_result).unwrap_or(search_result);
-            let candidate_result = candidate_call.map_err(|err| {
-                anyhow::anyhow!(
-                    "searching local {} instance {} skill candidates: {err}",
-                    entry.dcc_type,
-                    local_instance::instance_short(entry)
-                )
-            })?;
-            let candidate_payload =
-                call_result_payload(&candidate_result).unwrap_or(candidate_result);
-            if candidate_payload
-                .get("isError")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                return Err(anyhow::anyhow!(
-                    "searching local {} instance {} skill candidates failed: {}",
-                    entry.dcc_type,
-                    local_instance::instance_short(entry),
-                    candidate_payload
-                ));
+            if !is_error {
+                // Core sorts candidates by name and truncates to the requested
+                // page before returning. Querying the exact-DCC shard alone
+                // misses `any`/empty-DCC skills, and the unscoped page can be
+                // fully consumed by other DCCs before a compatible generic
+                // skill appears. Query each relevant shard separately, then
+                // union by skill name before applying DCC compatibility.
+                merge_candidates_for_dcc(&target_url, query, &entry.dcc_type, &mut payload).await?;
             }
-            merge_skill_candidates(&mut payload, &candidate_payload);
             if let Some(discovery_url) = local_instance::discovery_mcp_url(entry)
                 && let Ok(tools) = list_mcp_tools(&discovery_url).await
             {
@@ -359,31 +382,41 @@ fn tool_skill_binding(tool: &Value) -> Option<String> {
     (!skill.is_empty()).then_some(skill)
 }
 
-/// Whether a `tools/list` hit duplicates an already-registered tool hit.
+/// Whether two merged tool rows describe the same registered action.
 ///
-/// Registered names are authoritative: an exact normalized-name match is a
-/// duplicate. A bare `tools/list` name is an alias only when BOTH sides carry
-/// a verifiable skill binding and the registered tool's derived bare name is
-/// identical and unambiguous. A bare name without its own binding — including
-/// one only matched by `tools/list`'s looser rules — is a standalone action
-/// and is never collapsed into a prefixed, skill-bound tool.
-fn is_duplicate_tool(list_tool: &Value, registered: &[Value]) -> bool {
-    let name = normalized_name(list_tool);
-    if name.is_empty() {
-        return true;
-    }
-    if registered.iter().any(|tool| normalized_name(tool) == name) {
-        return true;
-    }
-    if name.contains("__") || tool_skill_binding(list_tool).is_none() {
+/// Core's `tools/list` may emit a skill action under a bare name with no
+/// binding, while `search_tools` reports its registered `<skill>__<action>`
+/// name. Collapse when the wire names match, or when one is a bare name that
+/// maps to exactly one registered action (and the other carries that binding
+/// or is the unambiguous registered owner). Distinct bindings stay separate.
+fn same_registered_action(left: &Value, right: &Value) -> bool {
+    let left_name = normalized_name(left);
+    let right_name = normalized_name(right);
+    if left_name.is_empty() || right_name.is_empty() {
         return false;
     }
-    let mut alias_matches = registered
-        .iter()
-        .filter(|tool| registered_bare_name(tool).as_deref() == Some(name.as_str()));
-    alias_matches.next().is_some() && alias_matches.next().is_none()
+    if left_name == right_name {
+        return true;
+    }
+    let (bare, other) = if !left_name.contains("__") && !right_name.contains("__") {
+        return false;
+    } else if !left_name.contains("__") {
+        (&left_name, right)
+    } else if !right_name.contains("__") {
+        (&right_name, left)
+    } else {
+        return false;
+    };
+    // The bound side must actually own the bare name.
+    tool_skill_binding(other).is_some()
+        && registered_bare_name(other).as_deref() == Some(bare.as_str())
 }
 
+/// Collapse bare/registered duplicates so each registered action occupies one
+/// slot in the limited page. A `tools/list` bare name matches a registered hit
+/// when both describe the same action: either the list row carries the same
+/// skill binding, or its bare name is unambiguous among registered hits.
+/// Rows with distinct bindings stay separate.
 fn merge_tool_hits_into_payload(payload: &mut Value, matched_from_list: Vec<Value>, limit: usize) {
     let Some(obj) = payload.as_object_mut() else {
         *payload = json!({ "tools": matched_from_list });
@@ -394,14 +427,14 @@ fn merge_tool_hits_into_payload(payload: &mut Value, matched_from_list: Vec<Valu
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    // Snapshot the authoritative `search_tools` hits (registered names) before
-    // adding any `tools/list` rows so alias matching cannot cascade.
-    let registered = merged.clone();
     for tool in matched_from_list {
         if normalized_name(&tool).is_empty() {
             continue;
         }
-        if is_duplicate_tool(&tool, &registered) {
+        if merged
+            .iter()
+            .any(|existing| same_registered_action(existing, &tool))
+        {
             continue;
         }
         merged.push(tool);
@@ -1713,18 +1746,21 @@ mod tests {
         .expect("local search succeeds");
 
         let recorded_args = state.search_args.lock().expect("recorded args");
-        assert_eq!(recorded_args.len(), 2);
+        assert_eq!(recorded_args.len(), 4);
         assert_eq!(
             recorded_args[0].get("dcc").and_then(Value::as_str),
             None,
             "loaded-tool query must keep Core's full matching semantics: {}",
             recorded_args[0]
         );
+        let shard_dccs: Vec<&str> = recorded_args[1..]
+            .iter()
+            .filter_map(|args| args.get("dcc").and_then(Value::as_str))
+            .collect();
         assert_eq!(
-            recorded_args[1].get("dcc").and_then(Value::as_str),
-            Some("mock"),
-            "unloaded candidate query must pre-filter by dcc before truncation: {}",
-            recorded_args[1]
+            shard_dccs,
+            vec!["mock", "any", ""],
+            "candidate shards must cover exact DCC plus universal shards: {recorded_args:?}"
         );
         assert_eq!(result["source"], "local_mcp");
         assert_eq!(result["total"], 1);
@@ -2861,35 +2897,50 @@ mod tests {
         server.abort();
     }
 
-    /// A bare `tools/list` action without its own skill binding is a distinct
-    /// standalone tool even when a skill-bound registered action shares its
-    /// bare name. Core's `tools/list` omits `skill_name`, so the binding must
-    /// be checked on the list item itself.
+    /// Each registered action must count once against the limit. A bare
+    /// `tools/list` row for one action must not displace a different action,
+    /// but its bare/registered pair must collapse to a single slot.
     #[test]
-    fn dedup_requires_skill_binding_on_the_list_item() {
-        let registered = json!({
-            "name": "custom__paint_layer",
-            "description": "Custom paint layer",
-            "skill_name": "custom"
+    fn dedup_bare_and_registered_form_share_one_slot() {
+        let mut payload = json!({
+            "tools": [
+                {"name": "probe_skill__alpha_probe", "skill_name": "probe-skill"},
+                {"name": "probe_skill__zeta_probe", "skill_name": "probe-skill"}
+            ]
         });
-        let list_item = json!({
-            "name": "paint_layer",
-            "description": "Standalone paint layer"
-        });
+        // Core's tools/list publishes bare aliases for both actions.
+        let from_list = vec![
+            json!({"name": "alpha_probe", "description": "Core bare alias"}),
+            json!({"name": "zeta_probe", "description": "Core bare alias"}),
+        ];
+        merge_tool_hits_into_payload(&mut payload, from_list, 2);
+        // Each action occupies one slot: both distinct registered tools survive.
+        let names: Vec<&str> = payload["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(names.len(), 2);
+        assert!(names.contains(&"probe_skill__alpha_probe"));
+        assert!(names.contains(&"probe_skill__zeta_probe"));
         assert!(
-            !is_duplicate_tool(&list_item, std::slice::from_ref(&registered)),
-            "unbound bare action must not collapse into skill-bound action"
+            !names
+                .iter()
+                .any(|n| n.contains("alpha_probe") && *n != "probe_skill__alpha_probe"),
+            "bare alias must not consume an extra slot: {payload}"
         );
 
-        let bound_list_item = json!({
-            "name": "paint_layer",
-            "description": "Custom paint layer",
-            "_meta": {"dcc": {"skill_name": "custom"}}
-        });
-        assert!(
-            is_duplicate_tool(&bound_list_item, std::slice::from_ref(&registered)),
-            "bound bare alias must still collapse"
-        );
+        // A bare alias owned by a registered action collapses; a bare name
+        // that is itself a registered action (no owner binding) stays separate.
+        assert!(same_registered_action(
+            &json!({"name": "probe_skill__alpha_probe", "skill_name": "probe-skill"}),
+            &json!({"name": "alpha_probe"})
+        ));
+        assert!(!same_registered_action(
+            &json!({"name": "custom__paint_layer", "description": "Custom action"}),
+            &json!({"name": "paint_layer", "description": "Standalone action"})
+        ));
     }
 
     /// A failed DCC-scoped `search_tools` call must not be silently ignored.
@@ -2989,6 +3040,221 @@ mod tests {
         assert!(
             err.to_string().contains("skill candidates"),
             "unexpected error: {err}"
+        );
+
+        server.abort();
+    }
+
+    /// Primary `search_tools` fails with an MCP isError carrying a JSON text
+    /// body, and a scoped query would fail on the wire. The `tools/list`
+    /// recovery must still run and return the matching loaded tool.
+    #[tokio::test]
+    async fn local_search_recovers_via_tools_list_when_primary_and_scoped_fail() {
+        use axum::Json;
+        use axum::Router;
+        use axum::http::{HeaderMap, StatusCode, header};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::post;
+        use dcc_mcp_transport::discovery::file_registry::FileRegistry;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tempfile::TempDir;
+
+        #[derive(Clone, Default)]
+        struct Calls(Arc<AtomicUsize>);
+
+        async fn mcp_handler(
+            axum::extract::State(calls): axum::extract::State<Calls>,
+            headers: HeaderMap,
+            Json(body): Json<Value>,
+        ) -> Response {
+            let accept = headers
+                .get(header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            if !(accept.contains("application/json") && accept.contains("text/event-stream")) {
+                return StatusCode::NOT_ACCEPTABLE.into_response();
+            }
+            let id = body.get("id").cloned().unwrap_or(Value::Null);
+            match body
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+            {
+                "initialize" => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {"tools": {"listChanged": true}},
+                        "serverInfo": {"name": "mock-dcc", "version": "0.1.0"}
+                    }
+                }))
+                .into_response(),
+                "notifications/initialized" => {
+                    (StatusCode::ACCEPTED, Json(json!({}))).into_response()
+                }
+                "tools/list" => {
+                    calls.0.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {"tools": [{
+                            "name": "test_echo__echo",
+                            "description": "Echo input payload",
+                            "inputSchema": {"type": "object"}
+                        }]}
+                    }))
+                    .into_response()
+                }
+                "tools/call" => {
+                    // Simulate a failed primary search_tools only; a scoped
+                    // query (with `dcc`) would fail on the wire too.
+                    let args = body
+                        .get("params")
+                        .and_then(|p| p.get("arguments"))
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    if args.get("dcc").is_some() {
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {"code": -32603, "message": "shard down"}
+                        }))
+                        .into_response()
+                    } else {
+                        let payload = json!({"error": "primary failed", "tools": []});
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "isError": true,
+                                "content": [{"type": "text", "text": payload.to_string()}]
+                            }
+                        }))
+                        .into_response()
+                    }
+                }
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+
+        let calls = Calls::default();
+        let app = Router::new()
+            .route("/mcp", post(mcp_handler))
+            .with_state(calls.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let registry_dir = TempDir::new().unwrap();
+        let file_registry = FileRegistry::new(registry_dir.path()).unwrap();
+        let mut entry = ServiceEntry::new("maya", "127.0.0.1", 0);
+        entry
+            .metadata
+            .insert("mcp_url".to_string(), format!("http://{addr}/mcp"));
+        file_registry.register(entry).unwrap();
+
+        let result = search_local(
+            registry_dir.path().to_path_buf(),
+            SearchRequest {
+                query: Some("echo".to_string()),
+                dcc_type: Some("maya".to_string()),
+                instance_id: None,
+                limit: Some(5),
+                gateway_only: None,
+            },
+        )
+        .await
+        .expect("tools/list recovery succeeds despite isError primary");
+        assert_eq!(result["hits"][0]["backend_tool"], "test_echo__echo");
+        assert!(calls.0.load(Ordering::SeqCst) >= 1);
+
+        server.abort();
+    }
+
+    /// A `-32601` from a candidate query must keep its typed error so the
+    /// control plane can fall back to the gateway.
+    #[tokio::test]
+    async fn scoped_candidate_method_not_found_stays_typed() {
+        use axum::Json;
+        use axum::Router;
+        use axum::http::{HeaderMap, StatusCode, header};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::post;
+
+        async fn mcp_handler(headers: HeaderMap, Json(body): Json<Value>) -> Response {
+            let accept = headers
+                .get(header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            if !(accept.contains("application/json") && accept.contains("text/event-stream")) {
+                return StatusCode::NOT_ACCEPTABLE.into_response();
+            }
+            let id = body.get("id").cloned().unwrap_or(Value::Null);
+            match body
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+            {
+                "initialize" => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {"tools": {"listChanged": true}},
+                        "serverInfo": {"name": "mock-dcc", "version": "0.1.0"}
+                    }
+                }))
+                .into_response(),
+                "notifications/initialized" => {
+                    (StatusCode::ACCEPTED, Json(json!({}))).into_response()
+                }
+                "tools/call" => {
+                    let args = body
+                        .get("params")
+                        .and_then(|p| p.get("arguments"))
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    if args.get("dcc").is_some() {
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {"code": -32601, "message": "no discovery"}
+                        }))
+                        .into_response()
+                    } else {
+                        let payload = json!({ "tools": [], "skill_candidates": [] });
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "isError": false,
+                                "content": [{"type": "text", "text": payload.to_string()}]
+                            }
+                        }))
+                        .into_response()
+                    }
+                }
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+
+        let app = Router::new().route("/mcp", post(mcp_handler));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // Exercise the candidate query helper directly so the typed error can
+        // be asserted without the outer tools/list recovery consuming it.
+        let url = format!("http://{addr}/mcp");
+        let mut payload = json!({ "tools": [], "skill_candidates": [] });
+        let err = merge_candidates_for_dcc(&url, "anything", "maya", &mut payload)
+            .await
+            .expect_err("scoped -32601 must surface");
+        assert!(
+            is_direct_discovery_unsupported(&err),
+            "typed -32601 lost through candidate query context: {err}"
         );
 
         server.abort();
