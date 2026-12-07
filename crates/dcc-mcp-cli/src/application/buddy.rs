@@ -1,0 +1,358 @@
+//! Optional zero-overhead `dcc-buddy` producer hooks for `dcc-mcp-cli`.
+//!
+//! When `dcc-buddy-daemon` is absent or `DCC_BUDDY_DISABLE=1` is active,
+//! every hook short-circuits on a relaxed atomic load (`< 2 ns` no-op)
+//! without allocating strings or `TargetRef` payloads.
+
+use dcc_buddy_client::BuddyClient;
+use dcc_buddy_protocol::{BuddyEvent, BuddyStatus, OravPhase, TargetRef};
+use serde_json::Value;
+
+const DEFAULT_CLI_SESSION_ID: &str = "dccmcp-cli";
+
+pub(crate) fn global_client() -> &'static BuddyClient {
+    BuddyClient::global()
+}
+
+#[inline(always)]
+pub(crate) fn emit_search_begin(client: &BuddyClient, dcc_type: Option<&str>, query: Option<&str>) {
+    if !client.is_connected() {
+        return;
+    }
+    emit_search_begin_inner(client, dcc_type, query);
+}
+
+#[inline(always)]
+pub(crate) fn emit_search_end(
+    client: &BuddyClient,
+    dcc_type: Option<&str>,
+    ok: bool,
+    detail: Option<&str>,
+) {
+    if !client.is_connected() {
+        return;
+    }
+    emit_search_end_inner(client, dcc_type, ok, detail);
+}
+
+#[inline(always)]
+pub(crate) fn emit_call_begin(
+    client: &BuddyClient,
+    meta: Option<&Value>,
+    dcc_type: Option<&str>,
+    tool_slug: &str,
+) {
+    if !client.is_connected() {
+        return;
+    }
+    emit_call_begin_inner(client, meta, dcc_type, tool_slug);
+}
+
+#[inline(always)]
+pub(crate) fn emit_call_end(
+    client: &BuddyClient,
+    meta: Option<&Value>,
+    dcc_type: Option<&str>,
+    tool_slug: &str,
+    ok: bool,
+    detail: Option<&str>,
+) {
+    if !client.is_connected() {
+        return;
+    }
+    emit_call_end_inner(client, meta, dcc_type, tool_slug, ok, detail);
+}
+
+#[inline(always)]
+pub(crate) fn emit_gateway_connecting(client: &BuddyClient, host: &str, port: u16) {
+    if !client.is_connected() {
+        return;
+    }
+    emit_gateway_connecting_inner(client, host, port);
+}
+
+#[inline(always)]
+pub(crate) fn emit_gateway_healthy(
+    client: &BuddyClient,
+    host: &str,
+    port: u16,
+    already_running: bool,
+) {
+    if !client.is_connected() {
+        return;
+    }
+    emit_gateway_healthy_inner(client, host, port, already_running);
+}
+
+#[inline(always)]
+pub(crate) fn emit_gateway_failed(client: &BuddyClient, host: &str, port: u16, error: &str) {
+    if !client.is_connected() {
+        return;
+    }
+    emit_gateway_failed_inner(client, host, port, error);
+}
+
+#[cold]
+#[inline(never)]
+fn emit_search_begin_inner(client: &BuddyClient, dcc_type: Option<&str>, query: Option<&str>) {
+    let session = resolve_session_id(None);
+    let detail = query
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let target = build_target(dcc_type, Some("search"));
+    client.emit(BuddyEvent::Status {
+        session: session.clone(),
+        status: BuddyStatus::Search,
+        detail: detail.clone(),
+        progress: None,
+        target: target.clone(),
+    });
+    client.emit(BuddyEvent::Orav {
+        session,
+        phase: OravPhase::Observe,
+        ok: None,
+        detail,
+        target,
+    });
+}
+
+#[cold]
+#[inline(never)]
+fn emit_search_end_inner(
+    client: &BuddyClient,
+    dcc_type: Option<&str>,
+    ok: bool,
+    detail: Option<&str>,
+) {
+    let session = resolve_session_id(None);
+    let detail = detail
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let target = build_target(dcc_type, Some("search"));
+    client.emit(BuddyEvent::Orav {
+        session: session.clone(),
+        phase: OravPhase::Observe,
+        ok: Some(ok),
+        detail: detail.clone(),
+        target: target.clone(),
+    });
+    client.emit(BuddyEvent::Status {
+        session,
+        status: if ok {
+            BuddyStatus::Done
+        } else {
+            BuddyStatus::Failed
+        },
+        detail,
+        progress: None,
+        target,
+    });
+}
+
+#[cold]
+#[inline(never)]
+fn emit_call_begin_inner(
+    client: &BuddyClient,
+    meta: Option<&Value>,
+    dcc_type: Option<&str>,
+    tool_slug: &str,
+) {
+    let session = resolve_session_id(meta);
+    let detail = Some(tool_slug.to_string());
+    let target = build_target(dcc_type, Some(tool_slug));
+    client.emit(BuddyEvent::Status {
+        session: session.clone(),
+        status: BuddyStatus::Busy,
+        detail: detail.clone(),
+        progress: None,
+        target: target.clone(),
+    });
+    client.emit(BuddyEvent::Orav {
+        session,
+        phase: OravPhase::Act,
+        ok: None,
+        detail,
+        target,
+    });
+}
+
+#[cold]
+#[inline(never)]
+fn emit_call_end_inner(
+    client: &BuddyClient,
+    meta: Option<&Value>,
+    dcc_type: Option<&str>,
+    tool_slug: &str,
+    ok: bool,
+    detail: Option<&str>,
+) {
+    let session = resolve_session_id(meta);
+    let detail = detail
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| Some(tool_slug.to_string()));
+    let target = build_target(dcc_type, Some(tool_slug));
+    client.emit(BuddyEvent::Orav {
+        session: session.clone(),
+        phase: OravPhase::Verify,
+        ok: Some(ok),
+        detail: detail.clone(),
+        target: target.clone(),
+    });
+    client.emit(BuddyEvent::Status {
+        session,
+        status: if ok {
+            BuddyStatus::Done
+        } else {
+            BuddyStatus::Failed
+        },
+        detail,
+        progress: None,
+        target,
+    });
+}
+
+#[cold]
+#[inline(never)]
+fn emit_gateway_connecting_inner(client: &BuddyClient, host: &str, port: u16) {
+    client.emit(BuddyEvent::Status {
+        session: resolve_session_id(None),
+        status: BuddyStatus::Connecting,
+        detail: Some(format!("{host}:{port}")),
+        progress: None,
+        target: build_target(Some("gateway"), Some("ensure")),
+    });
+}
+
+#[cold]
+#[inline(never)]
+fn emit_gateway_healthy_inner(client: &BuddyClient, host: &str, port: u16, already_running: bool) {
+    client.emit(BuddyEvent::Status {
+        session: resolve_session_id(None),
+        status: if already_running {
+            BuddyStatus::Idle
+        } else {
+            BuddyStatus::Done
+        },
+        detail: Some(format!("{host}:{port}")),
+        progress: None,
+        target: build_target(Some("gateway"), Some("ensure")),
+    });
+}
+
+#[cold]
+#[inline(never)]
+fn emit_gateway_failed_inner(client: &BuddyClient, host: &str, port: u16, error: &str) {
+    client.emit(BuddyEvent::Status {
+        session: resolve_session_id(None),
+        status: BuddyStatus::Failed,
+        detail: Some(format!("{host}:{port}: {error}")),
+        progress: None,
+        target: build_target(Some("gateway"), Some("ensure")),
+    });
+}
+
+fn resolve_session_id(meta: Option<&Value>) -> String {
+    if let Some(meta) = meta {
+        for pointer in [
+            "/agent_context/session_id",
+            "/_meta/agent_context/session_id",
+            "/calls/0/meta/agent_context/session_id",
+        ] {
+            if let Some(session_id) = meta
+                .pointer(pointer)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                return session_id.to_string();
+            }
+        }
+    }
+    if let Ok(session_id) = std::env::var("DCC_MCP_AGENT_SESSION_ID") {
+        let trimmed = session_id.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    DEFAULT_CLI_SESSION_ID.to_string()
+}
+
+fn build_target(app: Option<&str>, label: Option<&str>) -> Option<TargetRef> {
+    let app = app
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let label = label
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if app.is_none() && label.is_none() {
+        return None;
+    }
+    Some(TargetRef {
+        app,
+        label,
+        ..TargetRef::default()
+    })
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use dcc_buddy_client::BuddyTransport;
+    use dcc_buddy_protocol::BuddyCommand;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct RecordingTransport(Arc<Mutex<Vec<String>>>);
+
+    impl BuddyTransport for RecordingTransport {
+        fn write_frame(&mut self, jsonl: &str) -> std::io::Result<()> {
+            self.0.lock().unwrap().push(jsonl.to_string());
+            Ok(())
+        }
+
+        fn read_line_timeout(&mut self, _timeout: Duration) -> std::io::Result<Option<String>> {
+            Ok(None)
+        }
+    }
+
+    pub(crate) fn recording_client() -> (BuddyClient, Arc<Mutex<Vec<String>>>) {
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let client = BuddyClient::from_transports(
+            "mock://cli-test",
+            Box::new(RecordingTransport(Arc::clone(&frames))),
+            Box::new(RecordingTransport(Arc::clone(&frames))),
+        );
+        (client, frames)
+    }
+
+    pub(crate) fn decode_events(
+        frames: &Arc<Mutex<Vec<String>>>,
+        expected_count: usize,
+    ) -> Vec<BuddyEvent> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let count = frames.lock().unwrap().len();
+            if count >= expected_count || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        frames
+            .lock()
+            .unwrap()
+            .iter()
+            .map(
+                |line| match BuddyCommand::from_jsonl(line).expect("valid buddy jsonl") {
+                    BuddyCommand::Emit { event, .. } => event,
+                    other => panic!("unexpected buddy command: {other:?}"),
+                },
+            )
+            .collect()
+    }
+}
