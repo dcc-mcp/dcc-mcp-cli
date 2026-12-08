@@ -315,20 +315,42 @@ async fn merge_candidates_for_dcc(
 
     // Both `search_skills` and unscoped `search_tools` cap at 100 results
     // before the CLI can apply DCC compatibility. If a compatible skill is
-    // ranked past both caps, neither page surfaces it. `list_skills` with an
-    // explicit limit returns the full catalog (no relevance ranking), so use
-    // it as a last-resort recall net with local relevance filtering. This is
-    // best-effort like `search_skills` above: a server that does not expose
-    // it keeps the results gathered so far.
-    if let Ok(result) = mcp_call_tool(
-        target_url,
-        "list_skills",
-        json!({ "limit": CANDIDATE_QUERY_LIMIT }),
-        None,
-    )
-    .await
-        && !tool_result_is_error(&result)
-    {
+    // ranked past both caps, neither page surfaces it. `list_skills` returns
+    // the catalog in name order (no relevance ranking), so use it as a
+    // last-resort recall net with local relevance filtering. Pinned Core caps
+    // each page at 50 and returns `next_offset`; follow it until exhausted or
+    // a bounded number of pages has been scanned. Request the fields the local
+    // relevance filter reads explicitly: the compact default omits `tags`
+    // and `search_hint` and clips `summary`. Best-effort like `search_skills`:
+    // a server that does not expose it keeps the results gathered so far.
+    const LIST_SKILLS_PAGE_LIMIT: u64 = 50;
+    const LIST_SKILLS_MAX_PAGES: usize = 20;
+    let list_fields = json!([
+        "name",
+        "dcc",
+        "loaded",
+        "description",
+        "tags",
+        "search_hint",
+        "tool_count"
+    ]);
+    let mut offset: u64 = 0;
+    for _ in 0..LIST_SKILLS_MAX_PAGES {
+        let result = match mcp_call_tool(
+            target_url,
+            "list_skills",
+            json!({
+                "limit": LIST_SKILLS_PAGE_LIMIT,
+                "offset": offset,
+                "fields": list_fields,
+            }),
+            None,
+        )
+        .await
+        {
+            Ok(result) if !tool_result_is_error(&result) => result,
+            _ => break,
+        };
         let skill_payload = call_result_payload(&result).unwrap_or(result);
         if let Some(skills) = skill_payload.get("skills").and_then(Value::as_array) {
             let converted: Vec<Value> = skills
@@ -338,6 +360,10 @@ async fn merge_candidates_for_dcc(
                 .map(skill_search_hit_to_candidate)
                 .collect();
             merge_skill_candidates(payload, &json!({ "skill_candidates": converted }));
+        }
+        match skill_payload.get("next_offset").and_then(Value::as_u64) {
+            Some(next) if next > offset => offset = next,
+            _ => break,
         }
     }
     Ok(())
@@ -389,7 +415,16 @@ async fn search_entry_with_query(
             // existing `tools/list` recovery run.
             let is_error = tool_result_is_error(&search_result);
             let mut payload = call_result_payload(&search_result).unwrap_or(search_result);
-            if !is_error {
+            // A full, usable Core page needs no candidate lookups: shard errors
+            // must not discard hits the caller can already use. Keep the
+            // candidate lookup (and its error handling) only when the page has
+            // room to fill.
+            let core_page_full = !is_error
+                && payload
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .is_some_and(|tools| tools.len() >= limit);
+            if !is_error && !core_page_full {
                 // Core sorts candidates by name and truncates to the requested
                 // page before returning. Querying the exact-DCC shard alone
                 // misses `any`/empty-DCC skills, and the unscoped page can be
@@ -473,31 +508,23 @@ fn normalized_name(tool: &Value) -> String {
         .replace('-', "_")
 }
 
-/// Bare action name of a registered tool, derived only when the owning skill
-/// is explicitly reported. Mirrors Core's `extract_bare_tool_name`: a skill
-/// action registered as `<skill>__<action>` may be published on `tools/list`
-/// as just `<action>` when that bare name is unique. Without a verifiable
-/// `skill_name` binding we never guess a prefix — `custom__paint_layer` and
-/// `paint_layer` are distinct registered actions, not aliases.
-fn registered_bare_name(tool: &Value) -> Option<String> {
-    let skill = tool
-        .get("skill_name")
+/// Published (unnormalized) bare action name of a registered tool. Used when
+/// checking whether a bare `tools/list` row is an alias of a registered
+/// action: `custom__paint-layer` and `custom__paint_layer` are distinct
+/// registered actions, so their bare names must be compared in the exact
+/// published spelling rather than after separator normalization.
+fn registered_bare_name_raw(tool: &Value) -> Option<String> {
+    let skill = tool_skill_binding(tool)?;
+    let full = tool
+        .get("name")
         .and_then(Value::as_str)
-        .or_else(|| {
-            tool.pointer("/_meta/dcc/skill_name")
-                .and_then(Value::as_str)
-        })
-        .or_else(|| tool.pointer("/_meta/skill_name").and_then(Value::as_str))
         .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase()
-        .replace('-', "_");
-    if skill.is_empty() {
+        .trim();
+    let prefix = format!("{}__", skill.to_ascii_lowercase().replace('-', "_"));
+    if !full.to_ascii_lowercase().starts_with(&prefix) {
         return None;
     }
-    let full = normalized_name(tool);
-    let prefix = format!("{skill}__");
-    full.strip_prefix(&prefix).map(str::to_string)
+    Some(full[prefix.len()..].to_string())
 }
 
 /// Skill binding of a tool, read from the hit itself. Core's `tools/list`
@@ -577,7 +604,15 @@ fn same_registered_action(left: &Value, right: &Value) -> bool {
     if bare_binding != owner_binding {
         return false;
     }
-    registered_bare_name(owner).as_deref() == Some(bare.as_str())
+    // Compare the bare row's published spelling with the registered action's
+    // published suffix. Normalizing both here would conflate `paint-layer`
+    // and `paint_layer`, which are distinct registered actions.
+    let bare_raw = bare_side
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    registered_bare_name_raw(owner).as_deref() == Some(bare_raw)
 }
 
 /// Merge `tools/list` hits into the `search_tools` payload.
@@ -3168,6 +3203,51 @@ mod tests {
             &json!({"name": "paint-layer"}),
             &json!({"name": "paint_layer"})
         ));
+
+        // Bound bare aliases must use the registered action's published
+        // spelling: `custom__paint-layer` is a distinct action from a bare
+        // `paint_layer`, even though normalizing would match their suffixes.
+        assert!(!same_registered_action(
+            &json!({"name": "custom__paint-layer", "skill_name": "custom"}),
+            &json!({
+                "name": "paint_layer",
+                "_meta": {"dcc": {"skill_name": "custom"}}
+            })
+        ));
+    }
+
+    /// A registered hyphenated action and an inventory row whose bare name
+    /// differs only by separator are distinct; the inventory row must not be
+    /// collapsed into the registered action.
+    #[test]
+    fn merge_tool_hits_keeps_bound_hyphen_and_underscore_variants() {
+        let mut payload = json!({
+            "tools": [
+                {
+                    "name": "custom__paint-layer",
+                    "skill_name": "custom"
+                }
+            ]
+        });
+        let from_list = vec![json!({
+            "name": "paint_layer",
+            "description": "Distinct action",
+            "_meta": {"dcc": {"skill_name": "custom"}}
+        })];
+        merge_tool_hits_into_payload(&mut payload, from_list, 2);
+        let names: Vec<&str> = payload["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(
+            names.len(),
+            2,
+            "separator variants collapsed into one action: {payload}"
+        );
+        assert!(names.contains(&"custom__paint-layer"));
+        assert!(names.contains(&"paint_layer"));
     }
 
     /// A failed DCC-scoped `search_tools` call must not be silently ignored.
@@ -3268,6 +3348,110 @@ mod tests {
             err.to_string().contains("skill candidates"),
             "unexpected error: {err}"
         );
+
+        server.abort();
+    }
+
+    /// When the primary Core page already fills the caller's limit, a later
+    /// scoped candidate failure must not discard that usable page.
+    #[tokio::test]
+    async fn local_search_keeps_full_core_page_when_candidate_query_fails() {
+        use axum::Json;
+        use axum::Router;
+        use axum::http::{HeaderMap, StatusCode, header};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::post;
+        use dcc_mcp_transport::discovery::file_registry::FileRegistry;
+        use tempfile::TempDir;
+
+        async fn mcp_handler(headers: HeaderMap, Json(body): Json<Value>) -> Response {
+            let accept = headers
+                .get(header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            if !(accept.contains("application/json") && accept.contains("text/event-stream")) {
+                return StatusCode::NOT_ACCEPTABLE.into_response();
+            }
+            let id = body.get("id").cloned().unwrap_or(Value::Null);
+            match body
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+            {
+                "initialize" => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {"tools": {"listChanged": true}},
+                        "serverInfo": {"name": "mock-dcc", "version": "0.1.0"}
+                    }
+                }))
+                .into_response(),
+                "notifications/initialized" => {
+                    (StatusCode::ACCEPTED, Json(json!({}))).into_response()
+                }
+                "tools/call" => {
+                    let args = body
+                        .get("params")
+                        .and_then(|p| p.get("arguments"))
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    if args.get("dcc").is_some() {
+                        // Any later scoped candidate query fails on the wire.
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {"code": -32603, "message": "shard unavailable"}
+                        }))
+                        .into_response()
+                    } else {
+                        // Primary page already fills a tight limit.
+                        let payload = json!({
+                            "tools": [{"kind": "tool", "name": "echo", "description": "Echo"}],
+                            "skill_candidates": []
+                        });
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "isError": false,
+                                "content": [{"type": "text", "text": payload.to_string()}]
+                            }
+                        }))
+                        .into_response()
+                    }
+                }
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+
+        let app = Router::new().route("/mcp", post(mcp_handler));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let registry_dir = TempDir::new().unwrap();
+        let file_registry = FileRegistry::new(registry_dir.path()).unwrap();
+        let mut entry = ServiceEntry::new("maya", "127.0.0.1", 0);
+        entry
+            .metadata
+            .insert("mcp_url".to_string(), format!("http://{addr}/mcp"));
+        file_registry.register(entry).unwrap();
+
+        let result = search_local(
+            registry_dir.path().to_path_buf(),
+            SearchRequest {
+                query: Some("echo".to_string()),
+                dcc_type: Some("maya".to_string()),
+                instance_id: None,
+                limit: Some(1),
+                gateway_only: None,
+            },
+        )
+        .await
+        .expect("full Core page must survive a later candidate failure");
+        assert_eq!(result["hits"][0]["backend_tool"], "echo");
 
         server.abort();
     }
@@ -3744,31 +3928,62 @@ mod tests {
                     let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
                     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                     if name == "list_skills" {
-                        // Uncapped catalog: the compatible empty-DCC skill is
-                        // present but sorted after 100 incompatible skills.
-                        let mut skills: Vec<Value> = (0..100)
+                        // Mirror pinned Core: name-sorted catalog, capped at 50
+                        // per page with `next_offset`. The compatible empty-DCC
+                        // skill sorts into the second page. Only the explicit
+                        // projection carries `tags`/`search_hint`; the default
+                        // compact projection omits them.
+                        let args = params
+                            .get("arguments")
+                            .cloned()
+                            .unwrap_or_else(|| json!({}));
+                        let cap = args
+                            .get("limit")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(50)
+                            .min(50) as usize;
+                        let offset =
+                            args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let has_fields = args.get("fields").is_some();
+                        let mut all: Vec<Value> = (0..100)
                             .map(|i| {
                                 json!({
                                     "name": format!("blender-{i:03}"),
-                                    "summary": "Incompatible",
+                                    "description": "Incompatible",
                                     "dcc": "blender",
                                     "loaded": false,
                                     "tool_count": 1,
-                                    "tags": [],
-                                    "search_hint": "incompatible"
+                                    "tags": if has_fields { json!([]) } else { json!(null) },
+                                    "search_hint": if has_fields { json!("incompatible") } else { json!(null) }
                                 })
                             })
                             .collect();
-                        skills.push(json!({
+                        // Name/description deliberately lack the query term:
+                        // the only signal is `search_hint`, which the compact
+                        // default projection omits. The explicit field request
+                        // is what makes this skill discoverable.
+                        all.push(json!({
                             "name": "generic-toolkit",
-                            "summary": "Generic toolkit",
+                            "description": "Generic utilities",
                             "dcc": "",
                             "loaded": false,
                             "tool_count": 1,
-                            "tags": [],
-                            "search_hint": "toolkit"
+                            "tags": if has_fields { json!([]) } else { json!(null) },
+                            "search_hint": if has_fields { json!("toolkit retopology") } else { json!(null) }
                         }));
-                        json!({ "skills": skills, "total": skills.len() })
+                        all.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+                        let end = (offset + cap).min(all.len());
+                        let page = all[offset.min(all.len())..end].to_vec();
+                        let mut out = json!({
+                            "skills": page,
+                            "total": all.len(),
+                            "offset": offset,
+                            "truncated": end < all.len(),
+                        });
+                        if end < all.len() {
+                            out["next_offset"] = json!(end);
+                        }
+                        out
                     } else if name == "search_skills" {
                         // Relevance page also capped by 100 incompatible hits.
                         json!({
@@ -3827,7 +4042,9 @@ mod tests {
 
         let url = format!("http://{addr}/mcp");
         let mut payload = json!({ "tools": [], "skill_candidates": [] });
-        merge_candidates_for_dcc(&url, "toolkit", "maya", &mut payload)
+        // `retopology` appears only in the requested `search_hint`, proving
+        // the explicit projection is used and the second page is scanned.
+        merge_candidates_for_dcc(&url, "retopology", "maya", &mut payload)
             .await
             .expect("candidate merge succeeds");
         let skills: Vec<&str> = payload["skill_candidates"]
