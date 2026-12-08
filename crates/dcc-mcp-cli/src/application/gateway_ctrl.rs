@@ -2,12 +2,14 @@
 //!
 //! Wraps `gateway_ensure` for `start` and adds PID-based stop/status.
 
+use std::fs::OpenOptions;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Context;
 use dcc_mcp_transport::discovery::file_registry::FileRegistry;
 use dcc_mcp_transport::discovery::types::{GATEWAY_SENTINEL_DCC_TYPE, ServiceEntry};
+use fs4::{FileExt, TryLockError};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -173,8 +175,21 @@ fn prune_stopped_gateway_registry(args: &GatewayCtrlArgs) -> anyhow::Result<usiz
 
 /// Query the gateway status: health check + PID liveness.
 pub async fn gateway_status(args: &GatewayCtrlArgs) -> GatewayStatus {
+    gateway_status_with(args, resolve_gateway_pid).await
+}
+
+/// Doctor must not enter registry pruning while recovering a missing gateway pidfile,
+/// and must not attribute a shared `gateway.pid` written by another port to this endpoint.
+pub(crate) async fn gateway_status_readonly(args: &GatewayCtrlArgs) -> GatewayStatus {
+    gateway_status_with(args, resolve_gateway_pid_readonly).await
+}
+
+async fn gateway_status_with(
+    args: &GatewayCtrlArgs,
+    resolve_pid: impl FnOnce(&GatewayCtrlArgs, bool) -> Option<u32>,
+) -> GatewayStatus {
     let healthy = gateway_ensure::gateway_health_ok(&args.host, args.port).await;
-    let pid = resolve_gateway_pid(args, healthy);
+    let pid = resolve_pid(args, healthy);
     let alive = pid.is_some_and(gateway_ensure::is_process_alive);
     GatewayStatus {
         host: args.host.clone(),
@@ -192,6 +207,58 @@ pub async fn gateway_status(args: &GatewayCtrlArgs) -> GatewayStatus {
 
 fn resolve_gateway_pid(args: &GatewayCtrlArgs, healthy: bool) -> Option<u32> {
     resolve_gateway_pid_with(args, healthy, gateway_ensure::is_process_alive)
+}
+
+fn resolve_gateway_pid_readonly(args: &GatewayCtrlArgs, healthy: bool) -> Option<u32> {
+    resolve_gateway_pid_readonly_with(args, healthy, gateway_ensure::is_process_alive)
+}
+
+fn resolve_gateway_pid_readonly_with(
+    args: &GatewayCtrlArgs,
+    healthy: bool,
+    is_alive: impl Fn(u32) -> bool,
+) -> Option<u32> {
+    if !healthy {
+        return gateway_ensure::read_pid_from_pidfile(Some(&args.pidfile));
+    }
+
+    let entries = FileRegistry::read_snapshot(&args.registry_dir).ok()?;
+    let mut matching_pids = entries
+        .into_iter()
+        .filter(|entry| entry.dcc_type == GATEWAY_SENTINEL_DCC_TYPE)
+        .filter(|entry| gateway_sentinel_targets(entry, &args.host, args.port))
+        // A snapshot row is unverified: after a crash the OS releases the
+        // sentinel lease while the recorded PID may be reused by another
+        // process. Only a live lease proves the row still belongs to its owner.
+        .filter(gateway_sentinel_lease_held)
+        .filter_map(|entry| gateway_sentinel_pid(&entry))
+        .filter(|pid| is_alive(*pid))
+        .collect::<Vec<_>>();
+    matching_pids.sort_unstable();
+    matching_pids.dedup();
+    (matching_pids.len() == 1).then(|| matching_pids[0])
+}
+
+/// A `__gateway__` row owns its endpoint only while the owner process holds
+/// the exclusive OS lease on the sentinel file recorded in the registry.
+/// Mirrors Core's `read_alive_read_only` liveness rule (which skips gateway
+/// sentinels): a shared lock succeeds only once the exclusive owner is gone.
+/// No recorded path, or any lock error, means ownership cannot be confirmed.
+fn gateway_sentinel_lease_held(entry: &ServiceEntry) -> bool {
+    let Some(path) = entry.sentinel_path.as_deref() else {
+        return false;
+    };
+    let Ok(file) = OpenOptions::new().read(true).open(path) else {
+        return false;
+    };
+    match FileExt::try_lock_shared(&file) {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(TryLockError::WouldBlock) => true,
+        Err(TryLockError::Error(_)) => false,
+    }
 }
 
 fn resolve_gateway_pid_with(
@@ -228,14 +295,14 @@ fn live_gateway_sentinel_pid(
 pub async fn run_gateway_daemon(request: GatewayDaemonRequest) -> anyhow::Result<Value> {
     match request {
         GatewayDaemonRequest::Start(start) => {
-            let args = start.into_ctrl_args();
+            let args = start.into_ctrl_args()?;
             Ok(serde_json::to_value(gateway_start(&args).await?)?)
         }
         GatewayDaemonRequest::Restart {
             start,
             stop_timeout_secs,
         } => {
-            let args = start.into_ctrl_args();
+            let args = start.into_ctrl_args()?;
             let stopped = gateway_stop(&args, stop_timeout_secs).await?;
             let started = gateway_start(&args).await?;
             Ok(serde_json::json!({
@@ -245,13 +312,13 @@ pub async fn run_gateway_daemon(request: GatewayDaemonRequest) -> anyhow::Result
             }))
         }
         GatewayDaemonRequest::Stop(stop) => {
-            let args = gateway_ctrl_args(stop.host, stop.port, stop.registry_dir, None);
+            let args = gateway_ctrl_args(stop.host, stop.port, stop.registry_dir, None)?;
             Ok(serde_json::to_value(
                 gateway_stop(&args, stop.wait_timeout_secs).await?,
             )?)
         }
         GatewayDaemonRequest::Status(status) => {
-            let args = gateway_ctrl_args(status.host, status.port, status.registry_dir, None);
+            let args = gateway_ctrl_args(status.host, status.port, status.registry_dir, None)?;
             Ok(serde_json::to_value(gateway_status(&args).await)?)
         }
     }
@@ -266,7 +333,7 @@ pub async fn ensure_local_gateway_for_endpoint(
         return Ok(None);
     };
 
-    let registry_dir = gateway_ensure::default_registry_dir();
+    let registry_dir = gateway_ensure::default_registry_dir()?;
     let pidfile = default_pidfile(&registry_dir);
     let args = gateway_ensure::EnsureGatewayArgs {
         host,
@@ -274,9 +341,10 @@ pub async fn ensure_local_gateway_for_endpoint(
         name: env_string("DCC_MCP_GATEWAY_NAME").or_else(|| Some("dccmcp-gateway".to_string())),
         registry_dir,
         remote_host: env_string("DCC_MCP_GATEWAY_REMOTE_HOST")
-            .unwrap_or_else(|| "0.0.0.0".to_string()),
+            .unwrap_or_else(|| "127.0.0.1".to_string()),
         remote_port: env_u16("DCC_MCP_GATEWAY_REMOTE_PORT").unwrap_or(59765),
-        gateway_idle_timeout_secs: env_u64("DCC_MCP_GATEWAY_IDLE_TIMEOUT_SECS").unwrap_or(30),
+        gateway_idle_timeout_secs: env_u64("DCC_MCP_GATEWAY_IDLE_TIMEOUT_SECS")
+            .unwrap_or(gateway_ensure::CLI_AUTO_ENSURE_IDLE_TIMEOUT_SECS),
         gateway_bin,
         wait_timeout_secs,
         pidfile: Some(pidfile),
@@ -313,16 +381,18 @@ pub fn gateway_ctrl_args(
     port: u16,
     registry_dir: Option<PathBuf>,
     start_opts: Option<GatewayStartOpts>,
-) -> GatewayCtrlArgs {
-    let registry_dir = registry_dir.unwrap_or_else(gateway_ensure::default_registry_dir);
+) -> anyhow::Result<GatewayCtrlArgs> {
+    let registry_dir = registry_dir
+        .map(Ok)
+        .unwrap_or_else(gateway_ensure::default_registry_dir)?;
     let pidfile = default_pidfile(&registry_dir);
-    GatewayCtrlArgs {
+    Ok(GatewayCtrlArgs {
         host,
         port,
         registry_dir,
         pidfile,
         start_opts,
-    }
+    })
 }
 
 fn verify_gateway_pid_ownership(args: &GatewayCtrlArgs, pid: u32) -> anyhow::Result<()> {
@@ -424,7 +494,7 @@ fn gateway_sentinel_summary(entry: &ServiceEntry) -> String {
 }
 
 impl GatewayDaemonStartRequest {
-    fn into_ctrl_args(self) -> GatewayCtrlArgs {
+    fn into_ctrl_args(self) -> anyhow::Result<GatewayCtrlArgs> {
         let start_opts = GatewayStartOpts {
             name: self.name,
             remote_host: self.remote_host,
@@ -456,6 +526,23 @@ fn env_u64(name: &str) -> Option<u64> {
 mod tests {
     use super::*;
     use dcc_mcp_transport::discovery::file_registry::FileRegistry;
+
+    /// Regression: the gateway this CLI auto-launches for a single endpoint
+    /// must keep its historical 30 s grace period.
+    ///
+    /// Raising this to the shared auto-ensure value (300 s) would be a
+    /// behaviour change — the gateway would hold its port ten times longer
+    /// after the last backend disconnects — so the value is asserted here as
+    /// well as in `idle_timeout::entry_point_defaults_stay_distinct`.
+    #[test]
+    fn endpoint_auto_ensure_keeps_the_thirty_second_default() {
+        assert_eq!(gateway_ensure::CLI_AUTO_ENSURE_IDLE_TIMEOUT_SECS, 30);
+        assert_ne!(
+            gateway_ensure::CLI_AUTO_ENSURE_IDLE_TIMEOUT_SECS,
+            gateway_ensure::AUTO_ENSURE_IDLE_TIMEOUT_SECS,
+            "the per-endpoint gateway is not the shared machine-wide one"
+        );
+    }
 
     #[test]
     fn local_auto_gateway_target_accepts_loopback_http() {
@@ -489,7 +576,8 @@ mod tests {
             19765,
             Some(dir.path().to_path_buf()),
             None,
-        );
+        )
+        .unwrap();
         let pid = 42_424;
         let mut sentinel = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", 19765);
         sentinel.metadata.insert(
@@ -513,7 +601,8 @@ mod tests {
             19765,
             Some(dir.path().to_path_buf()),
             None,
-        );
+        )
+        .unwrap();
         let mut sentinel = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", 19765);
         sentinel.pid = Some(u32::MAX);
         sentinel
@@ -540,7 +629,8 @@ mod tests {
             19765,
             Some(dir.path().to_path_buf()),
             None,
-        );
+        )
+        .unwrap();
         let mut sentinel = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", 19765);
         sentinel.metadata.insert(
             "gateway_health_url".to_string(),
@@ -567,7 +657,8 @@ mod tests {
             19765,
             Some(dir.path().to_path_buf()),
             None,
-        );
+        )
+        .unwrap();
         let pid = 42;
         let mut sentinel = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", 19766);
         sentinel.metadata.insert(
@@ -592,7 +683,8 @@ mod tests {
             19765,
             Some(dir.path().to_path_buf()),
             None,
-        );
+        )
+        .unwrap();
         let stale_pid = 42;
         std::fs::write(&args.pidfile, stale_pid.to_string()).unwrap();
         let pid = std::process::id();
@@ -621,7 +713,8 @@ mod tests {
             19765,
             Some(dir.path().to_path_buf()),
             None,
-        );
+        )
+        .unwrap();
         let stale_pid = 42;
         std::fs::write(&args.pidfile, stale_pid.to_string()).unwrap();
         let mut sentinel = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", 19766);
@@ -639,6 +732,150 @@ mod tests {
         assert_eq!(
             resolve_gateway_pid_with(&args, true, |candidate| candidate == std::process::id()),
             Some(stale_pid)
+        );
+    }
+
+    #[test]
+    fn readonly_pid_prefers_matching_sentinel_and_rejects_other_port_pidfile() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_a = 10001;
+        let pid_b = 10002;
+        std::fs::write(default_pidfile(dir.path()), pid_b.to_string()).unwrap();
+
+        let registry = FileRegistry::new(dir.path()).unwrap();
+        let mut sentinel_a = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", 19765);
+        sentinel_a.metadata.insert(
+            "gateway_health_url".to_string(),
+            "http://127.0.0.1:19765/health".to_string(),
+        );
+        sentinel_a
+            .metadata
+            .insert("gateway_process_pid".to_string(), pid_a.to_string());
+        registry.register(sentinel_a).unwrap();
+
+        let mut sentinel_b = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", 19766);
+        sentinel_b.metadata.insert(
+            "gateway_health_url".to_string(),
+            "http://127.0.0.1:19766/health".to_string(),
+        );
+        sentinel_b
+            .metadata
+            .insert("gateway_process_pid".to_string(), pid_b.to_string());
+        registry.register(sentinel_b).unwrap();
+
+        let args_a = gateway_ctrl_args(
+            "127.0.0.1".to_string(),
+            19765,
+            Some(dir.path().to_path_buf()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_gateway_pid_readonly_with(&args_a, true, |pid| pid == pid_a || pid == pid_b),
+            Some(pid_a)
+        );
+
+        let args_c = gateway_ctrl_args(
+            "127.0.0.1".to_string(),
+            19767,
+            Some(dir.path().to_path_buf()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_gateway_pid_readonly_with(&args_c, true, |pid| pid == pid_a || pid == pid_b),
+            None
+        );
+    }
+
+    #[test]
+    fn readonly_pid_rejects_shared_pidfile_when_snapshot_missing_empty_or_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_other = 10002;
+        std::fs::write(default_pidfile(dir.path()), pid_other.to_string()).unwrap();
+
+        let args = gateway_ctrl_args(
+            "127.0.0.1".to_string(),
+            19765,
+            Some(dir.path().to_path_buf()),
+            None,
+        )
+        .unwrap();
+
+        // Missing services.json -> FileRegistry::read_snapshot returns Ok(vec![]).
+        assert_eq!(
+            resolve_gateway_pid_readonly_with(&args, true, |pid| pid == pid_other),
+            None
+        );
+
+        // Non-sentinel entries only -> no __gateway__ sentinel confirms port ownership.
+        let registry = FileRegistry::new(dir.path()).unwrap();
+        let dcc_entry = ServiceEntry::new("maya", "127.0.0.1", 19765);
+        registry.register(dcc_entry).unwrap();
+        assert_eq!(
+            resolve_gateway_pid_readonly_with(&args, true, |pid| pid == pid_other),
+            None
+        );
+
+        // Unreadable/corrupt services.json -> FileRegistry::read_snapshot returns Err.
+        std::fs::write(dir.path().join("services.json"), "{invalid-json").unwrap();
+        assert_eq!(
+            resolve_gateway_pid_readonly_with(&args, true, |pid| pid == pid_other),
+            None
+        );
+    }
+
+    #[test]
+    fn readonly_pid_rejects_reused_pid_when_gateway_lease_is_released() {
+        use fs4::FileExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let args = gateway_ctrl_args(
+            "127.0.0.1".to_string(),
+            19765,
+            Some(dir.path().to_path_buf()),
+            None,
+        )
+        .unwrap();
+
+        // A crashed gateway leaves a snapshot row whose PID is now reused by
+        // another dccmcp process. A health probe at the port succeeds, and the
+        // recorded PID is alive, but the crashed owner no longer holds the
+        // sentinel lease: doctor must not claim that process as the gateway.
+        let reused_pid = 10002_u32;
+        let mut sentinel = ServiceEntry::new(GATEWAY_SENTINEL_DCC_TYPE, "127.0.0.1", 19765);
+        sentinel.metadata.insert(
+            "gateway_health_url".to_string(),
+            "http://127.0.0.1:19765/health".to_string(),
+        );
+        sentinel
+            .metadata
+            .insert("gateway_process_pid".to_string(), reused_pid.to_string());
+
+        // Registering creates the lock file and records its path on the row,
+        // then dropping the registry releases the exclusive lease.
+        let registry = FileRegistry::new(dir.path()).unwrap();
+        registry.register(sentinel).unwrap();
+        drop(registry);
+
+        let registered = FileRegistry::read_snapshot(dir.path())
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.dcc_type == GATEWAY_SENTINEL_DCC_TYPE)
+            .unwrap();
+
+        // Prove the lease is free: a shared lock now succeeds (the same check
+        // `gateway_sentinel_lease_held` uses to reject the row).
+        let lease_path = registered.sentinel_path.as_ref().unwrap();
+        let lease = std::fs::OpenOptions::new()
+            .read(true)
+            .open(lease_path)
+            .unwrap();
+        assert!(FileExt::try_lock_shared(&lease).is_ok());
+
+        assert_eq!(
+            resolve_gateway_pid_readonly_with(&args, true, |pid| pid == reused_pid),
+            None
         );
     }
 }

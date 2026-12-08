@@ -9,6 +9,13 @@ gateway, transport, marketplace, and skill APIs remain in
 [`dcc-mcp-core`](https://github.com/dcc-mcp/dcc-mcp-core) and are consumed as
 versioned Git dependencies.
 
+> **Installing Core does not install `dccmcp`:** `pip install dcc-mcp-core`
+> installs only the Core library (`dcc-mcp-core`) and `dcc-mcp-server`. To get
+> the `dccmcp` command, install **`dcc-mcp-cli`** separately (from PyPI, the
+> standalone installer, Homebrew, or WinGet). There is no `dccmcp` package on
+> PyPI, and `dcc-mcp-cli` follows its own version line (`0.23.x` pairs with
+> `dcc-mcp-core` `0.22.x`). See [Install](#install) below.
+
 ## Breaking change in 0.21.0
 
 Version 0.21.0 moved the command-line control plane into this dedicated
@@ -42,6 +49,32 @@ This release completes the post-boundary CLI maintenance flow.
 The `dcc-mcp-cli` executable remains a compatibility alias. The DCC-CUA
 runtime keeps its own version line and release process.
 
+## Version 0.23.4
+
+Direct local calls to a sidecar host now receive a full MCP `CallToolResult`, because the sidecar wraps its `tools/call` response in `content` (dcc-mcp/dcc-mcp-core#2998). `DCC_MCP_CLI_REQUIRE_GATEWAY` is no longer needed to route around the bare envelope. The bundled Core also centralizes the registry location and reads the legacy temp registry read-only while the shared `~/.dcc-mcp/registry-live` is in use (dcc-mcp/dcc-mcp-core#3054). The adapter catalog pins `dcc-mcp-nuke` 0.21.1.
+
+## Version 0.23.3
+
+Resuming a task with an explicit instance ID now returns `instance_unavailable` if that instance has lost its registration. Concurrent requests for the same project share a single host launch. The Python package reports the same version as its wheel metadata.
+
+## Version 0.23.2
+
+On Unix the updater preserves executable access permissions. After applying a staged update, the CLI restarts the installed executable and forwards the original arguments and exit status. The shared Core 0.22.2 updater tracks the CLI product version so the replacement runs the command once.
+
+On Linux, upgrade standalone installations of 0.23.0 and 0.23.1 using the official install script below. Those updaters can leave the replacement without execute permission and report `No such file or directory` when restarting. Running the installer again restores both command names. Use `--install-dir` to select the existing installation directory.
+
+## Version 0.23.1
+
+The standard Linux x86-64 binaries, update manifest and Python wheel use the Ubuntu 22.04 build baseline. Both CLI names start on Ubuntu 22.04 with glibc 2.35. Existing standalone installations can run `dccmcp update` to stage the compatible release.
+
+## Version 0.23.0
+
+The `dcc-mcp-cli` Python distribution follows the standalone CLI release line. Its platform wheels provide both console entry points.
+
+Both `dccmcp` and `dcc-mcp-cli` expose the migrated Core CLI commands, including install, verify, uninstall, host, components, feedback and record/replay. The CLI consumes the shared Core SDK from its pinned release. Use `dccmcp mcp` for direct MCP sessions and `dccmcp cua -- <args>` to forward to an independently installed CUA executable.
+
+The CLI and server follow separate version lines. `dccmcp update` checks the CLI repository, downloads the matching executable and verifies its digest. A subsequent operational invocation applies the staged update. Version, help and read-only inspection preserve pending updates. Use `--no-update-maintenance` to suppress background maintenance in a bundled installation.
+
 ## Version 0.21.3
 
 This release aligns the bundled adapter catalog with Core `0.22.0` and keeps
@@ -50,6 +83,34 @@ The release validation also exercises the catalog-backed install plan for each
 first-party adapter.
 
 ## Install
+
+Installing `dcc-mcp-core` (for example `pip install dcc-mcp-core==0.22.5`)
+installs only `dcc-mcp-core` and `dcc-mcp-server`. Install the CLI separately
+using any of the channels below. Every channel provides the primary `dccmcp`
+command; PyPI (`dcc-mcp-cli`) and the standalone installers also install the
+`dcc-mcp-cli` compatibility alias (Homebrew and WinGet provide `dccmcp` only).
+
+### Python / PyPI (`dcc-mcp-cli`)
+
+There is no `dccmcp` package on PyPI; the PyPI distribution name is
+`dcc-mcp-cli`:
+
+```bash
+# Install into your active Python environment or virtualenv
+pip install dcc-mcp-cli
+
+# Or install into an isolated tool environment / run directly with uv
+uv tool install dcc-mcp-cli
+uvx dcc-mcp-cli --version
+```
+
+Verify the installation with:
+
+```bash
+dccmcp --version
+```
+
+### Standalone installers (Linux, macOS, Windows)
 
 Linux and macOS
 
@@ -71,10 +132,27 @@ The installer places `dccmcp` on `PATH` and creates the `dcc-mcp-cli`
 compatibility alias beside it. Set `DCC_MCP_VERSION` or pass `--version` to
 install a specific release.
 
+### Package managers
+
 Windows users can install the published package with
 `winget install --id DccMcp.DccMcpCli --exact` when WinGet has accepted the
 package. macOS users can install the maintained formula with
-`brew tap dcc-mcp/tap && brew install dccmcp`.
+`brew tap dcc-mcp/tap && brew install dccmcp`. Both provide the `dccmcp`
+command.
+
+### Version pairing with `dcc-mcp-core`
+
+`dcc-mcp-cli` and `dcc-mcp-core` follow independent version lines, so there is
+no `dcc-mcp-cli==0.22.2` release. Pair your `dcc-mcp-core` installation with
+the corresponding `dcc-mcp-cli` release line:
+
+| `dcc-mcp-cli` | Pinned `dcc-mcp-core` | Notes |
+|---|---|---|
+| `0.23.4` | `0.22.5` | Current release line; direct sidecar calls need no gateway override |
+| `0.23.2` – `0.23.3` | `0.22.2` | Previous release line |
+| `0.23.0` – `0.23.1` | `0.22.1` | Migrated Core CLI surface into standalone CLI |
+| `0.21.3` | `0.21.0` | Bundled adapter catalog aligned with Core `0.22.0` |
+| `0.21.0` – `0.21.2` | `0.21.0` | Initial standalone CLI split |
 
 ## Update
 
@@ -135,6 +213,56 @@ resolves it from `DCC_MCP_CUA_BINARY`, beside the current CLI, the standard
 installation directories, versioned installs, and then `PATH`. The structured
 `ui-control` command remains the DCC-MCP route for scoped DCC calls.
 
+## Quickstart (CLI and Gateway REST)
+
+Use the CLI for shell workflows:
+
+```bash
+dccmcp list
+dccmcp search --query echo --dcc-type python
+dccmcp describe python.a1b2c3d4.test_echo__echo_sphere
+dccmcp call python.a1b2c3d4.test_echo__echo_sphere --json '{"message":"hello"}'
+```
+
+Tool slugs use `<dcc>.<instance-short-id>.<skill>__<action>` (hyphens `-` in
+skill names become `_`, for example `test-echo` -> `test_echo__echo_sphere`).
+Copy exact slugs from `dccmcp search` instead of constructing them by hand.
+
+### Gateway REST quickstart (`curl`)
+
+> **Default REST output is compact TOON (not YAML, not JSON):**
+> `POST /v1/search`, `POST /v1/describe`, `POST /v1/call`, and
+> `POST /v1/call_batch` return compact **TOON** (`Content-Type: application/toon`)
+> by default to save agent tokens. In `curl`, TOON text looks like YAML.
+>
+> Opt out to standard JSON with any of:
+> - Request header: `-H "Accept: application/json"`
+> - Request body field: `"response_format": "json"`
+> - Gateway environment variable: `DCC_MCP_GATEWAY_RESPONSE_FORMAT=json`
+
+```bash
+# Default compact TOON response (application/toon)
+curl -sS -X POST http://127.0.0.1:9765/v1/search \
+  -H "Content-Type: application/json" \
+  -d '{"query":"echo","limit":10}'
+
+# Request standard JSON instead of compact TOON
+curl -sS -X POST http://127.0.0.1:9765/v1/search \
+  -H "Accept: application/json" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"echo","limit":10}'
+
+curl -sS -X POST http://127.0.0.1:9765/v1/describe \
+  -H "Accept: application/json" \
+  -H "Content-Type: application/json" \
+  -d '{"tool_slug":"python.a1b2c3d4.test_echo__echo_sphere"}'
+
+curl -sS -X POST http://127.0.0.1:9765/v1/call \
+  -H "Accept: application/json" \
+  -H "Content-Type: application/json" \
+  -d '{"tool_slug":"python.a1b2c3d4.test_echo__echo_sphere","arguments":{"message":"hello"}}'
+```
+
 ## MCP calls
 
 ```bash
@@ -144,16 +272,15 @@ dccmcp mcp tools call --url http://127.0.0.1:9765/mcp \
   --name create_sphere --json '{"radius": 2.0}'
 ```
 
-## Build
+## Build & Development (`vx` + `just`)
 
-The Windows target is always explicit MSVC.
+Development and CI use the unified `vx` + `just` toolchain (`vx.toml`, `vx.lock`, `justfile`). The Windows target is always explicit MSVC.
 
 ```powershell
-$env:CARGO_TARGET_DIR = "target-msvc"
-$env:RUSTUP_TOOLCHAIN = "1.95.0-x86_64-pc-windows-msvc"
-rustup target add x86_64-pc-windows-msvc
-cargo build --release --target x86_64-pc-windows-msvc -p dcc-mcp-cli --bin dccmcp --bin dcc-mcp-cli
-cargo test -p dcc-mcp-cli --tests --target x86_64-pc-windows-msvc
+vx just --list
+vx just build-release x86_64-pc-windows-msvc
+vx just test-rust x86_64-pc-windows-msvc
+vx just clippy x86_64-pc-windows-msvc
 ```
 
 Linux and macOS use their native targets. The release workflow builds the

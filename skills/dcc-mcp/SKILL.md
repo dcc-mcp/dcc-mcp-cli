@@ -54,13 +54,19 @@ dccmcp stats --range 24h --dcc-type maya --session-id task-42
 Use this skill whenever the user asks to operate a supported DCC application.
 In an MCP-native host, use the gateway's structured inventory, search,
 describe, load, and call tools. In an **agent or headless CLI host** without an
-MCP connector, control DCC-MCP through **`dccmcp`**. The CLI uses local
-FileRegistry + direct per-DCC MCP in the built-in `local` profile, and gateway
-REST (`/v1/search`, `/v1/describe`, `/v1/call`) for named remote profiles.
+MCP connector, control DCC-MCP through **`dccmcp`**. In the built-in `local`
+profile, it uses the local FileRegistry/MCP endpoints for inventory and routes
+`call`, `call --batch`, and `load-skill` through the auto-started local gateway
+by default (`call` and `load-skill` keep bounded direct MCP fallback; `call --batch`
+requires the gateway), and gateway REST (`/v1/search`, `/v1/describe`, `/v1/call`)
+for named remote profiles.
 
 The CLI returns JSON by default. The bundled Python fallback is gateway-REST
-only and sends `Accept: application/json` because the gateway REST API itself
-now defaults to compact TOON for agent-facing routes.
+only and sends `Accept: application/json` because the gateway REST API
+(`POST /v1/search`, `/v1/describe`, `/v1/call`, and `/v1/call_batch`) defaults
+to compact TOON (`application/toon`, which looks like YAML in `curl`). Raw HTTP
+callers that need JSON can pass `-H "Accept: application/json"`, set body
+`"response_format": "json"`, or set `DCC_MCP_GATEWAY_RESPONSE_FORMAT=json`.
 
 ## DCC Intent Routing — Use This Skill First
 
@@ -92,9 +98,15 @@ For these requests:
 2. If host support is unclear, run `dccmcp discover` and
    `dccmcp dcc-types`; use the exact catalog `dcc_type` value instead of
    guessing aliases.
-3. Inventory live instances before choosing a host. If more than one matching
-   instance exists, use task context or ask the user which scene/session owns
-   the change.
+3. Select the instance by the requested project and open document. Ask the user
+   to choose if these identify multiple live candidates. Record the gateway,
+   project, full instance ID and document in the local task checkpoint. For UI
+   work also record the process ID, process creation identity and native window
+   handle. Revalidate those identifiers when renewing the UI task.
+   On a follow-up, verify that binding against the live inventory and the open
+   document before editing. Use the returned instance ID for scoped discovery
+   and calls. If the target disappears, reconcile its registration and document
+   before dispatch. An empty registry can coexist with open, unsaved scenes.
 4. Search by the user's intent and target DCC, copy the returned tool slug,
    inspect its schema and annotations, then call it.
 5. Use raw scripting only when no typed tool covers the operation and the
@@ -141,16 +153,26 @@ or when the user explicitly chooses that integration.
 
 ### CLI installation
 
+Installing `dcc-mcp-core` does **not** install `dccmcp` (Core ships only the
+library and `dcc-mcp-server`). The CLI is distributed separately as
+`dcc-mcp-cli` (there is no `dccmcp` package on PyPI), and its version line
+advances independently from `dcc-mcp-core` (`dcc-mcp-cli` `0.23.4`
+pairs with `dcc-mcp-core==0.22.5`; there is no `dcc-mcp-cli==0.22.5`).
+
 If both `dccmcp` and its `dcc-mcp-cli` compatibility alias are missing, obtain the user's consent before installing the
 latest official release:
 
 ```bash
-# Linux/macOS
+# Python / PyPI (installs both `dccmcp` and `dcc-mcp-cli`)
+pip install dcc-mcp-cli
+# or: uv tool install dcc-mcp-cli
+
+# Linux/macOS standalone installer
 curl -fL https://raw.githubusercontent.com/dcc-mcp/dcc-mcp-cli/main/scripts/install-cli.sh -o install-cli.sh
 cat install-cli.sh
 sh ./install-cli.sh
 
-# Windows PowerShell
+# Windows PowerShell standalone installer
 Invoke-WebRequest https://raw.githubusercontent.com/dcc-mcp/dcc-mcp-cli/main/scripts/install-cli.ps1 -OutFile .\install-cli.ps1
 Get-Content -Raw .\install-cli.ps1
 & .\install-cli.ps1
@@ -283,10 +305,17 @@ agents without maintaining per-host MCP server lists.
 
 `dccmcp` has a built-in `local` profile. In local mode, agent-control
 commands first ensure the machine-wide loopback gateway is healthy, then
-`list` reads the core default FileRegistry directly, and `search`, `describe`,
-`load-skill`, `call`, `wait-ready`, and guarded `stop-instance` talk to the
-selected local DCC instance's advertised MCP/readyz/safe-stop endpoints. Remote
-machines are selected through named gateway profiles:
+`list` reads the core default FileRegistry directly, `call` and `load-skill`
+route through the local gateway by default (with bounded direct MCP fallback
+when the gateway cannot reach/resolve a local row), `call --batch` always
+requires the local gateway (no direct MCP fallback), and `search`, `describe`,
+`wait-ready`, and guarded `stop-instance` talk to the selected local DCC
+instance's advertised MCP/readyz/safe-stop endpoints. If a `call`
+runs directly via `local_mcp_direct` (for example with `--no-auto-gateway` or
+a fallback), the CLI emits a stderr warning and reports
+`gateway_stats_recorded=false`. Add `--require-gateway` to fail closed without
+direct MCP fallback, and `--agent-session-id <id>` to attribute calls in
+`dccmcp stats`. Remote machines are selected through named gateway profiles:
 
 Treat `list` as inventory plus diagnostics, not proof that a row is callable.
 It intentionally keeps live `booting` / `dispatch_status=unavailable` sidecar
@@ -406,10 +435,11 @@ Interpret the result:
 
 ## Step 1 — Select a Live Instance
 
-Run `dccmcp list` whenever a DCC starts or stops. Report `total`, counts by
-`dcc_type`, stale rows, and the chosen `instance_id` or `instance_short`. If
-`total == 0`, stop and ask whether the user wants setup guidance. Continue only
-after explicit approval.
+Run `dccmcp list` when a DCC starts or stops. Match the task's project and open
+document before recording the instance. If several candidates remain, ask which
+one to use. Report the inventory counts and the verified instance ID. With zero
+rows, first reconcile any existing task binding. Request setup guidance approval
+when adapter setup is needed.
 
 ---
 
@@ -455,13 +485,20 @@ Read `tool.inputSchema` and safety annotations before calling.
 ```bash
 # CLI (primary)
 dccmcp call maya.a1b2c3d4.maya_primitives__create_sphere \
-  --json '{"radius":2.0}' \
-  --meta-json '{"agent_context":{"session_id":"task-42"}}'
+  --agent-session-id task-42 \
+  --json '{"radius":2.0}'
+
+# Fail-closed gateway enforcement without direct local MCP fallback
+dccmcp call maya.a1b2c3d4.maya_primitives__create_sphere \
+  --require-gateway \
+  --agent-session-id task-42 \
+  --json '{"radius":2.0}'
 
 # When the workflow reserved this instance, repeat the exact lease owner.
 dccmcp call maya.a1b2c3d4.maya_primitives__create_sphere \
+  --agent-session-id task-42 \
   --json '{"radius":2.0}' \
-  --meta-json '{"lease_owner":"workflow-42","agent_context":{"session_id":"task-42"}}'
+  --meta-json '{"lease_owner":"workflow-42"}'
 
 # Python fallback
 python scripts/dcc_gateway.py call maya.a1b2c3d4.maya_primitives__create_sphere \
@@ -557,6 +594,22 @@ environment:
 dcc-mcp-server update check
 dcc-mcp-server update apply
 ```
+
+Manage companion components (`dcc-cua` and `dcc-buddy`) on demand:
+
+```bash
+dccmcp components status dcc-buddy
+dccmcp components ensure dcc-buddy   # installs/repairs dcc-buddy-daemon (user consent required)
+```
+
+**DCC Buddy (`dcc-buddy-daemon`) status bridging**: When `dcc-buddy-daemon` (or
+the **DCC Buddy** desktop app) is running on `\\.\pipe\dcc-buddy-v1` /
+`~/.dcc-mcp/buddy.sock`, `dcc-mcp-gateway` (`/v1/search`, `/v1/call`, health
+probe loop), `dccmcp` (`search`, `call`, `ensure`), and Python adapters
+(`dcc_mcp_core._buddy.dcc_buddy_emit` / `dcc_buddy.emit()`) automatically emit
+Protocol v2 `Status` (`idle|capture|search|busy|connecting|done|failed`) and
+`Orav` events. When absent or `DCC_BUDDY_DISABLE=1` is set, all client hooks
+no-op in `< 2 ns`.
 
 Use marketplace commands for skills:
 
