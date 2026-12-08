@@ -22,6 +22,7 @@ base64.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 dcc-buddy-protocol.workspace = true
 dcc-buddy-client.workspace = true
+sidecarkit.workspace = true
 dcc-mcp-catalog.workspace = true
 dcc-mcp-client.workspace = true
 dcc-mcp-attestation.workspace = true

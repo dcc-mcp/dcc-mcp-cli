@@ -4,14 +4,40 @@
 //! every hook short-circuits on a relaxed atomic load (`< 2 ns` no-op)
 //! without allocating strings or `TargetRef` payloads.
 
+use std::sync::OnceLock;
+
 use dcc_buddy_client::BuddyClient;
 use dcc_buddy_protocol::{BuddyEvent, BuddyStatus, OravPhase, TargetRef};
 use serde_json::Value;
 
 const DEFAULT_CLI_SESSION_ID: &str = "dccmcp-cli";
 
+/// Whether `global_client()` must select the no-op client for this report.
+///
+/// A headless session reports `allow_ui=false` but `allow_connect=true`, so
+/// `SuppressionReport::is_suppressed()` alone would still connect to an
+/// existing daemon and emit normal buddy events. `allow_ui` is false for
+/// headless, CI, test and disabled modes, and true only for an interactive
+/// desktop or an explicit force override — which is exactly the visual
+/// permission we need before connecting.
+fn suppress_buddy(report: &sidecarkit::SuppressionReport) -> bool {
+    !report.allow_ui
+}
+
 pub(crate) fn global_client() -> &'static BuddyClient {
-    BuddyClient::global()
+    static NOOP: OnceLock<BuddyClient> = OnceLock::new();
+    if suppress_buddy(&sidecarkit::suppression_report("DCC_BUDDY")) {
+        NOOP.get_or_init(BuddyClient::noop)
+    } else {
+        BuddyClient::global()
+    }
+}
+
+/// Diagnostic summary of whether `dcc-buddy` presence is active or auto-suppressed
+/// (e.g. inside CI, `pytest`, `cargo test`, or `playwright`) via `sidecarkit`.
+#[allow(dead_code)]
+pub(crate) fn buddy_suppression_summary() -> String {
+    sidecarkit::suppression_report("DCC_BUDDY").summary()
 }
 
 #[inline(always)]
@@ -354,5 +380,98 @@ pub(crate) mod test_support {
                 },
             )
             .collect()
+    }
+
+    #[test]
+    fn suppress_buddy_uses_visual_permission_and_preserves_force() {
+        use sidecarkit::MapEnv;
+
+        // Headless OS session: allow_connect=true but allow_ui=false must suppress.
+        let headless = MapEnv::default().with_headless_session("missing DISPLAY");
+        let report = sidecarkit::evaluate_suppression_with(Some("DCC_BUDDY"), &headless);
+        assert!(!report.is_suppressed(), "headless is not fully suppressed");
+        assert!(
+            super::suppress_buddy(&report),
+            "headless must select noop client"
+        );
+
+        // Explicit force override must still connect.
+        let forced = MapEnv::default().with_var("DCC_BUDDY_MODE", "force");
+        let report = sidecarkit::evaluate_suppression_with(Some("DCC_BUDDY"), &forced);
+        assert!(
+            !super::suppress_buddy(&report),
+            "force override must be honored"
+        );
+
+        // Interactive desktop with no overrides must connect.
+        let interactive = MapEnv::default().with_exe("/opt/bin/dccmcp");
+        let report = sidecarkit::evaluate_suppression_with(Some("DCC_BUDDY"), &interactive);
+        assert!(
+            !super::suppress_buddy(&report),
+            "interactive desktop must allow the buddy client"
+        );
+    }
+
+    #[test]
+    fn global_client_auto_suppresses_inside_cargo_test() {
+        const CHILD: &str = "DCCMCP_TEST_BUDDY_SUPPRESSION_CHILD";
+        const NAME: &str =
+            "application::buddy::test_support::global_client_auto_suppresses_inside_cargo_test";
+
+        match std::env::var(CHILD).unwrap_or_default().as_str() {
+            "default" => {
+                let client = super::global_client();
+                assert!(
+                    !client.is_connected(),
+                    "sidecarkit test_guard must suppress global_client inside cargo test"
+                );
+                assert!(super::buddy_suppression_summary().contains("allow_ui=false"));
+                return;
+            }
+            "force" => {
+                let summary = super::buddy_suppression_summary();
+                assert!(
+                    summary.contains("allow_ui=true"),
+                    "force override must be honored: {summary}"
+                );
+                return;
+            }
+            _ => {}
+        }
+
+        // Run both scenarios in fresh child processes with a clean override
+        // environment. Mutating process-global variables here would race with
+        // the parallel test suite, and an inherited `DCC_BUDDY_MODE=force` /
+        // `SIDECARKIT_MODE=force` would either fail the default assertions or
+        // connect the client to a real daemon.
+        let exe = std::env::current_exe().expect("current test executable");
+        for (scenario, forced) in [("default", false), ("force", true)] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.arg("--exact")
+                .arg(NAME)
+                .arg("--nocapture")
+                .env(CHILD, scenario)
+                .env_remove("DCC_BUDDY_MODE")
+                .env_remove("SIDECARKIT_MODE")
+                .env_remove("DCC_BUDDY_FORCE_SHOW")
+                .env_remove("SIDECARKIT_FORCE_SHOW")
+                .env_remove("DCC_BUDDY_DISABLE")
+                .env_remove("SIDECARKIT_DISABLE")
+                .env_remove("DCC_BUDDY_HEADLESS")
+                .env_remove("SIDECARKIT_HEADLESS");
+            if forced {
+                cmd.env("DCC_BUDDY_MODE", "force");
+            }
+            let output = cmd.output().expect("spawn suppression child process");
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                output.status.success() && combined.contains(NAME),
+                "{scenario} scenario did not pass.\n{combined}"
+            );
+        }
     }
 }
