@@ -309,7 +309,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
     } = args;
 
     if let Command::Cua { args } = &command {
-        std::process::exit(crate::application::cua::run(args)?);
+        std::process::exit(crate::application::cua::run_async(args, non_interactive).await?);
     }
     let transport = transport_args.transport;
     let output = match &command {
@@ -628,7 +628,18 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                     .transpose()?;
                 let meta = attach_agent_session_id(meta, agent_session_id.as_deref())?;
                 let request_timeout = Duration::from_secs(effective_timeout.max(1));
-                if wait {
+                if dcc_type
+                    .as_deref()
+                    .is_some_and(|dcc| dcc.eq_ignore_ascii_case("cua"))
+                {
+                    crate::application::cua::call_mcp_tool(
+                        &tool_slug,
+                        arguments,
+                        request_timeout,
+                        non_interactive,
+                    )
+                    .await?
+                } else if wait {
                     let mut progress = JobProgressReporter::default();
                     control
                         .call_and_wait_with_progress(
