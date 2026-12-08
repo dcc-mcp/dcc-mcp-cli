@@ -375,6 +375,9 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
         );
     }
 
+    // An explicitly selected gateway (`--gateway`/`--base-url`, including
+    // `local`) is a routing constraint: CUA auto-discovery must never bypass it.
+    let gateway_explicit = gateway.is_some() || base_url.is_some();
     let profile_path = gateway_profile::default_profile_path();
     let profile_store = gateway_profile::GatewayProfileStore::load(&profile_path)?;
     let gateway_target = profile_store.resolve(gateway.as_deref(), base_url.as_deref())?;
@@ -631,6 +634,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                 let direct_cua = crate::application::cua::direct_route_allowed(
                     dcc_type.as_deref(),
                     gateway_target.is_local(),
+                    gateway_explicit,
                     require_gateway,
                     instance_id.as_deref(),
                     transport == crate::application::client::TransportMode::Rest,

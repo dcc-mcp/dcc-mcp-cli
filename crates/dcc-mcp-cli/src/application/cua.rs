@@ -15,6 +15,9 @@ const CUA_INSTALL_DIR_ENV: &str = "DCC_MCP_INSTALL_DIR";
 const CUA_MCP_DISCOVERY_ENV: &str = "DCC_CUA_MCP_DISCOVERY_PATH";
 /// Environment override for the logical session reused across CLI invocations.
 pub(crate) const CUA_SESSION_ENV: &str = "DCC_MCP_CUA_SESSION_ID";
+/// Environment override for the file that persists the default CUA session id
+/// when the caller supplies no explicit session identifier.
+const CUA_SESSION_FILE_ENV: &str = "DCC_MCP_CUA_SESSION_FILE";
 /// Minimum dcc-cua release whose resident host exposes the Streamable HTTP
 /// `/mcp` endpoint. The stable v1.25.0 binary does not provide it yet.
 const MIN_MCP_HTTP_VERSION: &str = "1.26.0";
@@ -75,17 +78,20 @@ pub fn run(args: &[OsString]) -> anyhow::Result<i32> {
 /// Whether the zero-config direct CUA route may be used. Auto-discovery is
 /// limited to calls with no explicit gateway/profile, no `--require-gateway`,
 /// no explicit instance target, and no strict REST transport. Any explicit
-/// routing constraint must stay on the normal control-plane path so that
-/// gateway attribution and target selection are preserved.
+/// routing constraint — including an explicitly selected `local` gateway —
+/// must stay on the normal control-plane path so gateway attribution and
+/// target selection are preserved.
 pub(crate) fn direct_route_allowed(
     dcc_type: Option<&str>,
     gateway_is_local: bool,
+    gateway_explicit: bool,
     require_gateway: bool,
     instance_id: Option<&str>,
     transport_is_rest: bool,
 ) -> bool {
     dcc_type.is_some_and(|dcc| dcc.eq_ignore_ascii_case("cua"))
         && gateway_is_local
+        && !gateway_explicit
         && !require_gateway
         && instance_id.is_none()
         && !transport_is_rest
@@ -196,6 +202,75 @@ fn derived_session_id(seed: &str) -> String {
     format!("cli-{value:016x}")
 }
 
+/// Path of the file persisting the default CUA session seed. Overridable for
+/// tests and isolated environments via `DCC_MCP_CUA_SESSION_FILE`.
+fn default_session_file() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os(CUA_SESSION_FILE_ENV)
+        && !explicit.is_empty()
+    {
+        return Some(PathBuf::from(explicit));
+    }
+    let home_env = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let home = std::env::var_os(home_env)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)?;
+    if !home.is_absolute() {
+        return None;
+    }
+    Some(home.join(".dcc-mcp").join("cua-session-id"))
+}
+
+/// Read (or create) the stable default session seed used when the caller gives
+/// no explicit session identifier. Reusing one seed keeps every CLI command on
+/// the same logical session so `start_task` results survive across invocations
+/// and short calls never pile up transient sessions against the host's slot cap.
+fn default_session_seed(file: &Path) -> std::io::Result<String> {
+    if let Ok(raw) = std::fs::read_to_string(file) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    let seed = format!("default-{}", uuid::Uuid::new_v4());
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // Best-effort atomic-ish write; concurrent processes may race, but the
+    // last writer's seed is still a single stable value for subsequent calls.
+    std::fs::write(file, seed.as_bytes())?;
+    Ok(seed)
+}
+
+/// Resolve the MCP session id for a call. Without any explicit seed we fall
+/// back to the persisted default seed instead of a fresh random id, so the
+/// session is stable across commands and consumes only one host slot.
+fn resolved_session_id(meta: Option<&Value>, explicit: Option<&str>) -> anyhow::Result<String> {
+    if let Some(seed) = session_seed(meta, explicit) {
+        return Ok(derived_session_id(&seed));
+    }
+    let Some(file) = default_session_file() else {
+        // No home directory available: degrade to a per-process id rather than
+        // failing the call entirely.
+        return Ok(format!("cli-{}", uuid::Uuid::new_v4()));
+    };
+    match default_session_seed(&file) {
+        Ok(seed) => Ok(derived_session_id(&seed)),
+        Err(error) => {
+            // A read-only or unavailable session file must not break the call.
+            // Degrade to a per-process id with a diagnostic, matching the
+            // pre-existing ephemeral behavior on such hosts.
+            let _ = std::io::stderr().write_all(
+                format!(
+                    "warning: could not persist default CUA session id in {}: {error}\n",
+                    file.display()
+                )
+                .as_bytes(),
+            );
+            Ok(format!("cli-{}", uuid::Uuid::new_v4()))
+        }
+    }
+}
+
 /// Build the JSON-RPC `tools/call` params, forwarding call metadata as
 /// `params._meta` so attribution survives the CUA route.
 fn call_params(tool_name: &str, arguments: Value, meta: Option<Value>) -> Value {
@@ -209,10 +284,10 @@ fn call_params(tool_name: &str, arguments: Value, meta: Option<Value>) -> Value 
 /// Dispatch a tool call to a known MCP endpoint over Streamable HTTP.
 ///
 /// The session id is reused from a logical seed so a task started by one CLI
-/// command can be continued by the next; it is not deleted after a successful
-/// call because `start_task` returns a task id for later commands. On a failed
-/// send/decode, an ephemeral session is best-effort released while the original
-/// error is preserved.
+/// command can be continued by the next. The session is only torn down on an
+/// explicit `end_session` request — never on send/decode failures — because a
+/// host-side `DELETE` stops every task under that session and would make a
+/// retry unable to continue the original task.
 async fn call_mcp_tool_at(
     endpoint: &str,
     tool_name: &str,
@@ -243,19 +318,19 @@ async fn call_mcp_tool_at(
     let response = match sent {
         Ok(response) => response,
         Err(error) => {
-            // A failed send may have created an upstream session; release it
-            // without masking the original error so slot 64 is not leaked.
-            delete_session(&client, endpoint, &session_id).await;
+            // Do NOT tear down the session here: a host-side DELETE stops all
+            // tasks under it, so a retry could not continue the original task.
             return Err(error)
                 .with_context(|| format!("failed to call {tool_name} on dcc-cua host {endpoint}"));
         }
     };
-    let body: Value = match response.json().await {
+    let body: Value = match response
+        .json()
+        .await
+        .context("dcc-cua host returned non-JSON MCP response")
+    {
         Ok(body) => body,
-        Err(error) => {
-            delete_session(&client, endpoint, &session_id).await;
-            return Err(error).context("dcc-cua host returned non-JSON MCP response");
-        }
+        Err(error) => return Err(error),
     };
 
     if end_session {
@@ -353,10 +428,7 @@ pub(crate) async fn call_mcp_tool(
         Ok(record) => record,
         Err(reason) => return Ok(CuaCall::Unsupported(reason)),
     };
-    let session_id = match session_seed(meta.as_ref(), logical_session.as_deref()) {
-        Some(seed) => derived_session_id(&seed),
-        None => format!("cli-{}", uuid::Uuid::new_v4()),
-    };
+    let session_id = resolved_session_id(meta.as_ref(), logical_session.as_deref())?;
     let value = call_mcp_tool_at(
         &record.url,
         tool_name,
@@ -638,31 +710,66 @@ mod tests {
 
     #[test]
     fn direct_route_is_limited_to_unconstrained_local_cua_calls() {
-        assert!(direct_route_allowed(Some("CUA"), true, false, None, false));
-        assert!(!direct_route_allowed(
-            Some("cua"),
+        // Args: (dcc_type, gateway_is_local, gateway_explicit, require_gateway,
+        //        instance_id, transport_is_rest)
+        assert!(direct_route_allowed(
+            Some("CUA"),
+            true,
             false,
             false,
             None,
             false
         ));
-        assert!(!direct_route_allowed(Some("cua"), true, true, None, false));
+        assert!(!direct_route_allowed(
+            Some("cua"),
+            false,
+            false,
+            false,
+            None,
+            false
+        ));
+        // Explicit `local` (and any explicit gateway) stays on the control plane.
         assert!(!direct_route_allowed(
             Some("cua"),
             true,
+            true,
+            false,
+            None,
+            false
+        ));
+        assert!(!direct_route_allowed(
+            Some("cua"),
+            true,
+            false,
+            true,
+            None,
+            false
+        ));
+        assert!(!direct_route_allowed(
+            Some("cua"),
+            true,
+            false,
             false,
             Some("instance-1"),
             false
         ));
-        assert!(!direct_route_allowed(Some("cua"), true, false, None, true));
+        assert!(!direct_route_allowed(
+            Some("cua"),
+            true,
+            false,
+            false,
+            None,
+            true
+        ));
         assert!(!direct_route_allowed(
             Some("maya"),
             true,
             false,
+            false,
             None,
             false
         ));
-        assert!(!direct_route_allowed(None, true, false, None, false));
+        assert!(!direct_route_allowed(None, true, false, false, None, false));
     }
 
     #[test]
@@ -707,6 +814,32 @@ mod tests {
 
         let without = call_params("ping", json!({}), None);
         assert!(without.get("_meta").is_none());
+    }
+
+    #[test]
+    fn default_session_seed_is_stable_across_reads() {
+        let root = tempdir().unwrap();
+        let file = root.path().join(".dcc-mcp").join("cua-session-id");
+
+        let first = default_session_seed(&file).unwrap();
+        let second = default_session_seed(&file).unwrap();
+        assert_eq!(
+            first, second,
+            "the default seed must persist across commands"
+        );
+        assert_eq!(derived_session_id(&first), derived_session_id(&second));
+        assert!(file.is_file());
+    }
+
+    #[test]
+    fn default_session_seed_recovers_from_empty_or_invalid_file() {
+        let root = tempdir().unwrap();
+        let file = root.path().join("cua-session-id");
+        std::fs::write(&file, "   \n").unwrap();
+
+        let regenerated = default_session_seed(&file).unwrap();
+        assert!(!regenerated.trim().is_empty());
+        assert_eq!(default_session_seed(&file).unwrap(), regenerated);
     }
 
     #[tokio::test]
@@ -762,5 +895,78 @@ mod tests {
             captured[0].1["params"]["_meta"]["agent_context"]["session_id"],
             "task-42"
         );
+    }
+
+    #[tokio::test]
+    async fn decode_failure_does_not_delete_session_so_retry_can_continue() {
+        // The host returns a non-JSON body; the call must fail with a decode
+        // error but must NOT issue a DELETE, because DELETE stops every task
+        // under the session and would break a retry of the same task.
+        let posts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let deletes: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+        let captured_posts = Arc::clone(&posts);
+        let captured_deletes = Arc::clone(&deletes);
+        let app = Router::new().route(
+            "/mcp",
+            post(move |request: Request| {
+                let captured = Arc::clone(&captured_posts);
+                async move {
+                    let session = request
+                        .headers()
+                        .get("mcp-session-id")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    captured.lock().unwrap().push(session);
+                    // Non-JSON response forces the decode path in call_mcp_tool_at.
+                    (axum::http::StatusCode::OK, "not-json").into_response()
+                }
+            })
+            .delete(move || {
+                let captured = Arc::clone(&captured_deletes);
+                async move {
+                    *captured.lock().unwrap() += 1;
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let endpoint = format!("http://{addr}/mcp");
+        let session = derived_session_id("task-bound");
+
+        let first = call_mcp_tool_at(
+            &endpoint,
+            "start_task",
+            json!({}),
+            None,
+            session.clone(),
+            false,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(first.is_err(), "non-JSON response must surface as an error");
+        // Retry the same task with the same session id.
+        let retry = call_mcp_tool_at(
+            &endpoint,
+            "start_task",
+            json!({}),
+            None,
+            session.clone(),
+            false,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(retry.is_err());
+
+        assert_eq!(
+            *deletes.lock().unwrap(),
+            0,
+            "failed calls must not DELETE the session"
+        );
+        let seen = posts.lock().unwrap();
+        assert_eq!(seen.len(), 2, "the retry must reach the host again");
+        assert!(seen.iter().all(|value| value == &session));
     }
 }
