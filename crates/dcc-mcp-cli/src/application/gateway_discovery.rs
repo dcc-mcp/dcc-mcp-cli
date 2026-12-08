@@ -208,21 +208,42 @@ fn binary_diagnostic(
     }
 }
 
-fn probe_binary_version(path: &std::path::Path) -> (Option<String>, Option<String>) {
-    match std::process::Command::new(path).arg("--version").output() {
+/// Extract a plain `major.minor.patch` version from a `--version` banner.
+///
+/// Released gateways print `dcc-mcp-server 0.22.5`; custom builds may add a
+/// suffix. Callers compare only the numeric core so a pre-release tag does not
+/// spuriously fail a capability check.
+pub(crate) fn parse_binary_version(text: &str) -> Option<semver::Version> {
+    text.split_whitespace().find_map(|token| {
+        let token = token.trim_start_matches('v').trim_matches(',');
+        semver::Version::parse(token).ok()
+    })
+}
+
+/// Probe the *selected* gateway binary's version by running `--version`.
+///
+/// Returns `(reported_banner, parsed_version, error)`. A banner without a
+/// parseable version is reported but never treated as compatible — setup must
+/// not claim an unverified gateway can serve lifecycle events.
+pub(crate) fn probe_binary_version_detail(
+    path: &std::path::Path,
+) -> (Option<String>, Option<semver::Version>, Option<String>) {
+    let (banner, error) = match std::process::Command::new(path).arg("--version").output() {
         Ok(output) if output.status.success() => {
             let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
             if !text.is_empty() {
-                return (Some(text), None);
+                (Some(text), None)
+            } else {
+                let text = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                if !text.is_empty() {
+                    (Some(text), None)
+                } else {
+                    (
+                        None,
+                        Some("--version succeeded but produced no output".to_string()),
+                    )
+                }
             }
-            let text = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            if !text.is_empty() {
-                return (Some(text), None);
-            }
-            (
-                None,
-                Some("--version succeeded but produced no output".to_string()),
-            )
         }
         Ok(output) => {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -234,7 +255,14 @@ fn probe_binary_version(path: &std::path::Path) -> (Option<String>, Option<Strin
             (None, Some(message))
         }
         Err(err) => (None, Some(format!("running --version failed: {err}"))),
-    }
+    };
+    let parsed = banner.as_deref().and_then(parse_binary_version);
+    (banner, parsed, error)
+}
+
+fn probe_binary_version(path: &std::path::Path) -> (Option<String>, Option<String>) {
+    let (banner, _parsed, error) = probe_binary_version_detail(path);
+    (banner, error)
 }
 
 // ── Layer 1: Same-directory lookup ──────────────────────────────────────

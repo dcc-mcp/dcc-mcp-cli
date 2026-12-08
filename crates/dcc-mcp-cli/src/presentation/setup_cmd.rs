@@ -44,25 +44,101 @@ const EVENTS_FEATURE_REFERENCE: &str = "Core #3055";
 /// [`ENV_ALLOW_UNVERSIONED_EVENTS_GATEWAY`]).
 const EVENTS_MIN_GATEWAY_VERSION: &str = "0.22.6";
 
-/// Describe whether the gateway that `setup` would deliver can serve the
-/// lifecycle event stream used by `dccmcp events`. Until a released gateway
-/// includes [`EVENTS_FEATURE_REFERENCE`] and the bundled SDK is bumped to it,
-/// the default download is intentionally reported as incompatible rather than
-/// presenting `events` as working out of the box. Operators can pin a newer
-/// gateway with `DCC_MCP_GATEWAY_VERSION`.
-fn events_readiness() -> Value {
-    events_readiness_for(&crate::application::gateway_discovery::gateway_version())
+/// Capability of a specific gateway binary, as reported by the plan step.
+///
+/// `events_available` is only true when the *selected* binary's `--version`
+/// parses to a release that includes [`EVENTS_FEATURE_REFERENCE`]. It must
+/// never be derived from the download target: the resolver prefers a binary
+/// beside the CLI or in the cache, so a stale gateway can be selected even
+/// when a newer download version is configured.
+fn events_readiness_for_selected(selected: Option<&GatewaySelection>) -> Value {
+    let minimum = semver::Version::parse(EVENTS_MIN_GATEWAY_VERSION).expect("valid floor");
+    let mut value = json!({
+        "minimum_gateway_version": EVENTS_MIN_GATEWAY_VERSION,
+        "events_available": false,
+        "events_feature_reference": EVENTS_FEATURE_REFERENCE,
+    });
+    match selected {
+        Some(sel) => {
+            let banner = sel.version_banner.clone().unwrap_or_default();
+            value["gateway_path"] = json!(sel.path);
+            value["gateway_source"] = json!(sel.source);
+            value["gateway_version"] = json!(banner);
+            if let Some(parsed) = &sel.parsed_version {
+                value["gateway_version_parsed"] = json!(parsed.to_string());
+                value["events_available"] = json!(parsed >= &minimum);
+            } else {
+                value["version_probe_error"] = json!(sel.error.clone().unwrap_or_default());
+            }
+        }
+        None => {
+            value["gateway_version"] = Value::Null;
+            value["gateway_selection"] = json!("unresolved");
+        }
+    }
+    if value["events_available"].as_bool() != Some(true) {
+        value["gateway_version_override"] =
+            json!(crate::application::gateway_discovery::ENV_GATEWAY_VERSION);
+        value["events_opt_out"] = json!(ENV_ALLOW_UNVERSIONED_EVENTS_GATEWAY);
+    }
+    value
 }
 
-/// Pure builder so the version-gap contract can be tested without depending
-/// on the process environment or the compile-time bundled SDK version.
-fn events_readiness_for(version: &str) -> Value {
+/// Identify the gateway a command actually selected. `source` is the
+/// discovery layer (e.g. `same_dir`, `cache`, `download`), so a caller can
+/// tell a reused binary from a freshly downloaded one.
+struct GatewaySelection {
+    path: PathBuf,
+    source: &'static str,
+    version_banner: Option<String>,
+    parsed_version: Option<semver::Version>,
+    error: Option<String>,
+}
+
+impl GatewaySelection {
+    fn from_path(path: PathBuf, source: &'static str) -> Self {
+        let (version_banner, parsed_version, error) =
+            crate::application::gateway_discovery::probe_binary_version_detail(&path);
+        Self {
+            path,
+            source,
+            version_banner,
+            parsed_version,
+            error,
+        }
+    }
+
+    /// Reuse a version already probed by `diagnose_gateway_bin` so the plan
+    /// step does not launch the binary a second time.
+    fn from_probe(
+        path: PathBuf,
+        source: &'static str,
+        version_banner: Option<String>,
+        error: Option<String>,
+    ) -> Self {
+        let parsed_version = version_banner
+            .as_deref()
+            .and_then(crate::application::gateway_discovery::parse_binary_version);
+        Self {
+            path,
+            source,
+            version_banner,
+            parsed_version,
+            error,
+        }
+    }
+}
+
+/// Pure builder for the download-target readiness contract, used by tests
+/// to pin the version floor without depending on the compile-time SDK tag.
+#[cfg(test)]
+fn events_readiness_for_download_target(version: &str) -> Value {
     let minimum = semver::Version::parse(EVENTS_MIN_GATEWAY_VERSION).expect("valid floor");
     let compatible = semver::Version::parse(version.trim_start_matches('v'))
         .map(|parsed| parsed >= minimum)
         .unwrap_or(false);
     let mut value = json!({
-        "gateway_version": version,
+        "download_target_version": version,
         "minimum_gateway_version": EVENTS_MIN_GATEWAY_VERSION,
         "events_available": compatible,
         "events_feature_reference": EVENTS_FEATURE_REFERENCE,
@@ -380,8 +456,17 @@ pub(crate) async fn run_setup(args: SetupArgs) -> Result<SetupOutcome> {
         .map(|root| std::env::current_dir().unwrap_or_default().join(root))
         .collect();
 
-    // 1. Gateway / server binary.
+    // 1. Gateway / server binary. Readiness is derived from the binary that is
+    //    actually selected (same-dir/cache), not from the download target.
     let gateway_before = crate::application::gateway_discovery::diagnose_gateway_bin(None);
+    let plan_selection = gateway_before.path.clone().map(|path| {
+        GatewaySelection::from_probe(
+            path,
+            gateway_before.source,
+            gateway_before.version.clone(),
+            gateway_before.error.clone(),
+        )
+    });
     // 2. Companion components.
     let mut components = vec![
         json!({"component": "dcc-cua", "required": true, "before": component_status("dcc-cua")}),
@@ -427,7 +512,7 @@ pub(crate) async fn run_setup(args: SetupArgs) -> Result<SetupOutcome> {
                 "exit_code": 0,
                 "headless": headless,
                 "gateway_binary": gateway_before,
-                "events_readiness": events_readiness(),
+                "events_readiness": events_readiness_for_selected(plan_selection.as_ref()),
                 "components": components,
                 "dcc_installations": dccs,
                 "next": {
@@ -444,18 +529,23 @@ pub(crate) async fn run_setup(args: SetupArgs) -> Result<SetupOutcome> {
     // Apply. A failed download must not be reported as an installed gateway:
     // the strict resolver never falls back to the CLI's own executable.
     let mut exit_code = 0;
-    let gateway_after =
-        match crate::application::gateway_discovery::resolve_gateway_bin_for_install(None).await {
-            Ok(path) => json!({"status": "ok", "path": path}),
-            Err(e) => {
-                record_failure(&mut exit_code, ExitCode::Unavailable.as_i32());
-                json!({
-                    "status": "failed",
-                    "message": e.to_string(),
-                    "events_feature_reference": EVENTS_FEATURE_REFERENCE,
-                })
-            }
-        };
+    let resolved =
+        crate::application::gateway_discovery::resolve_gateway_bin_for_install(None).await;
+    let resolved_selection = match &resolved {
+        Ok(path) => Some(GatewaySelection::from_path(path.clone(), "resolved")),
+        Err(_) => {
+            record_failure(&mut exit_code, ExitCode::Unavailable.as_i32());
+            None
+        }
+    };
+    let gateway_after = match &resolved_selection {
+        Some(sel) => json!({"status": "ok", "path": sel.path, "version": sel.version_banner}),
+        None => json!({
+            "status": "failed",
+            "message": resolved.as_ref().err().map(|e| e.to_string()).unwrap_or_default(),
+            "events_feature_reference": EVENTS_FEATURE_REFERENCE,
+        }),
+    };
     let cua_result = ensure_component("dcc-cua").await;
     if component_failed(&cua_result) {
         record_failure(&mut exit_code, ExitCode::GeneralError.as_i32());
@@ -497,7 +587,7 @@ pub(crate) async fn run_setup(args: SetupArgs) -> Result<SetupOutcome> {
             "exit_code": exit_code,
             "headless": headless,
             "gateway_binary": gateway_after,
-            "events_readiness": events_readiness(),
+            "events_readiness": events_readiness_for_selected(resolved_selection.as_ref()),
             "components": applied,
             "adapters": adapters,
             "dcc_installations": dccs,
@@ -838,11 +928,20 @@ mod tests {
         );
     }
 
+    fn selection_from_banner(banner: Option<&str>, source: &'static str) -> GatewaySelection {
+        GatewaySelection::from_probe(
+            PathBuf::from("dcc-mcp-server"),
+            source,
+            banner.map(str::to_owned),
+            None,
+        )
+    }
+
     #[test]
-    fn events_readiness_reports_gateway_capability_gap() {
-        // The default bundled gateway predates the hook stream; setup must say
-        // so and point operators at both the pin and the opt-out.
-        let old = events_readiness_for("0.22.5");
+    fn events_readiness_reports_download_target_capability_gap() {
+        // The download target is informational; the bundled SDK predates the
+        // hook stream and must point operators at the pin and the opt-out.
+        let old = events_readiness_for_download_target("0.22.5");
         assert_eq!(old["events_available"], false);
         assert_eq!(old["minimum_gateway_version"], "0.22.6");
         assert_eq!(old["gateway_version_override"], "DCC_MCP_GATEWAY_VERSION");
@@ -851,10 +950,63 @@ mod tests {
             "DCC_MCP_ALLOW_UNVERSIONED_EVENTS_GATEWAY"
         );
 
-        let current = events_readiness_for("v0.22.6");
+        let current = events_readiness_for_download_target("v0.22.6");
         assert_eq!(current["events_available"], true);
         assert!(current.get("gateway_version_override").is_none());
         assert!(current.get("events_opt_out").is_none());
+    }
+
+    #[test]
+    fn events_readiness_uses_selected_gateway_not_download_target() {
+        // Regression: a stale same-dir binary must NOT be reported as events
+        // capable just because a newer download target is configured.
+        let reused = selection_from_banner(Some("dcc-mcp-server 0.22.5"), "same_dir");
+        let readiness = events_readiness_for_selected(Some(&reused));
+        assert_eq!(readiness["events_available"], false);
+        assert_eq!(readiness["gateway_source"], "same_dir");
+        assert_eq!(readiness["gateway_version"], "dcc-mcp-server 0.22.5");
+        assert_eq!(readiness["gateway_version_parsed"], "0.22.5");
+        assert_eq!(
+            readiness["gateway_version_override"],
+            "DCC_MCP_GATEWAY_VERSION"
+        );
+
+        let fresh = selection_from_banner(Some("dcc-mcp-server 0.22.6"), "download");
+        let readiness = events_readiness_for_selected(Some(&fresh));
+        assert_eq!(readiness["events_available"], true);
+        assert_eq!(readiness["gateway_source"], "download");
+        assert!(readiness.get("gateway_version_override").is_none());
+    }
+
+    #[test]
+    fn events_readiness_never_claims_capability_without_probe() {
+        // An unparseable banner or a failed probe must fail closed so setup
+        // cannot advertise events on an unverified gateway.
+        let unknown = selection_from_banner(Some("custom build"), "explicit");
+        let readiness = events_readiness_for_selected(Some(&unknown));
+        assert_eq!(readiness["events_available"], false);
+        assert!(readiness.get("version_probe_error").is_some());
+
+        let none = events_readiness_for_selected(None);
+        assert_eq!(none["events_available"], false);
+        assert_eq!(none["gateway_selection"], "unresolved");
+    }
+
+    #[test]
+    fn parse_binary_version_handles_released_banner_format() {
+        // The binary downloaded from the official release prints exactly this.
+        assert_eq!(
+            crate::application::gateway_discovery::parse_binary_version("dcc-mcp-server 0.22.5"),
+            Some(semver::Version::new(0, 22, 5))
+        );
+        assert_eq!(
+            crate::application::gateway_discovery::parse_binary_version("v0.22.6-rc.1"),
+            Some(semver::Version::parse("0.22.6-rc.1").unwrap())
+        );
+        assert_eq!(
+            crate::application::gateway_discovery::parse_binary_version("no version here"),
+            None
+        );
     }
 
     #[test]
