@@ -1203,9 +1203,51 @@ pub(crate) fn spawn_local_mcp_fixture() -> LocalMcpFixture {
     }
 }
 
+/// Resolve a real, launchable Python interpreter for install/verify tests.
+///
+/// Ambient `PYTHON` may point at an uninstalled or non-executable path in a
+/// shared runner, so verify the candidate actually starts and return its
+/// absolute path rather than trusting the environment verbatim.
+pub(crate) fn test_python() -> String {
+    for candidate in std::env::var("PYTHON")
+        .into_iter()
+        .chain(["python3".into(), "python".into()])
+    {
+        if candidate.trim().is_empty() {
+            continue;
+        }
+        if let Ok(output) = Command::new(&candidate)
+            .args(["-c", "import sys; print(sys.executable)"])
+            .output()
+            && output.status.success()
+        {
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !path.is_empty() {
+                return path;
+            }
+        }
+    }
+    panic!("install regression tests require a working Python interpreter");
+}
+
 pub(crate) fn cli_command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_dcc-mcp-cli"));
     command.env("DCC_MCP_INSTALL_OFFLINE", "true");
+    // Fake pip modules are injected per-test through PYTHONPATH. An ambient
+    // PYTHONPATH (or a PIP_* override) would shadow those fixtures with real
+    // packages and turn a plan-only test into a pip-rollback preflight error.
+    for key in [
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PYTHONSTARTUP",
+        "PIP_INDEX_URL",
+        "PIP_EXTRA_INDEX_URL",
+        "PIP_FIND_LINKS",
+        "PIP_REQUIRE_VIRTUALENV",
+        "PIP_NO_INDEX",
+    ] {
+        command.env_remove(key);
+    }
     command.env(
         "DCC_MCP_INSTALL_CACHE",
         std::env::temp_dir()

@@ -106,7 +106,10 @@ elif len(sys.argv) > 1 and sys.argv[1] == 'install':
 fn install_execute_json_reports_manual_registration_as_deferred() {
     let temp = TempDir::new().unwrap();
     let receipt_temp = TempDir::new().unwrap();
-    let plan = run_json(&["install", "--dcc-type", "maya", "--python", "python"]);
+    // Pin a verified absolute interpreter so the fake pip injected through
+    // PYTHONPATH is always the one `pip show` / `pip install` actually runs.
+    let python = test_python();
+    let plan = run_json(&["install", "--dcc-type", "maya", "--python", &python]);
     let python_path = fake_pip(
         &temp,
         plan["version"].as_str().unwrap(),
@@ -121,7 +124,7 @@ fn install_execute_json_reports_manual_registration_as_deferred() {
                 "--dcc-type",
                 "maya",
                 "--python",
-                "python",
+                &python,
                 "--execute",
                 "--json",
             ])
