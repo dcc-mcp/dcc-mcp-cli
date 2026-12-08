@@ -23,7 +23,7 @@ dcc-mcp-transport = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag =
 dcc-mcp-updater = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.5" }
 dcc-buddy-protocol = "0.2.2"
 dcc-buddy-client = "0.2.2"
-sidecarkit = "0.2"
+sidecarkit = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 semver = "1.0"

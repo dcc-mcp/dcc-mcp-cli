@@ -26,10 +26,7 @@ fn suppress_buddy(report: &sidecarkit::SuppressionReport) -> bool {
 
 pub(crate) fn global_client() -> &'static BuddyClient {
     static NOOP: OnceLock<BuddyClient> = OnceLock::new();
-    static SUPPRESSED: OnceLock<bool> = OnceLock::new();
-    let suppressed = *SUPPRESSED
-        .get_or_init(|| suppress_buddy(&sidecarkit::evaluate_suppression(Some("DCC_BUDDY"))));
-    if suppressed {
+    if suppress_buddy(&sidecarkit::suppression_report("DCC_BUDDY")) {
         NOOP.get_or_init(BuddyClient::noop)
     } else {
         BuddyClient::global()
@@ -40,7 +37,7 @@ pub(crate) fn global_client() -> &'static BuddyClient {
 /// (e.g. inside CI, `pytest`, `cargo test`, or `playwright`) via `sidecarkit`.
 #[allow(dead_code)]
 pub(crate) fn buddy_suppression_summary() -> String {
-    sidecarkit::evaluate_suppression(Some("DCC_BUDDY")).summary()
+    sidecarkit::suppression_report("DCC_BUDDY").summary()
 }
 
 #[inline(always)]
