@@ -28,11 +28,11 @@ const ENV_GITHUB_RELEASE_BASE: &str = "DCC_MCP_GATEWAY_DOWNLOAD_BASE";
 /// The bundled SDK tag determines the compile-time default, but a gateway that
 /// publishes lifecycle events on `/v1/events` may only exist in a newer release.
 /// Operators can opt into such a release without rebuilding the CLI.
-const ENV_GATEWAY_VERSION: &str = "DCC_MCP_GATEWAY_VERSION";
+pub(crate) const ENV_GATEWAY_VERSION: &str = "DCC_MCP_GATEWAY_VERSION";
 
 /// Resolve the gateway version to download: an explicit, non-empty override
 /// wins over the compile-time bundled SDK tag.
-fn gateway_version() -> String {
+pub(crate) fn gateway_version() -> String {
     std::env::var(ENV_GATEWAY_VERSION)
         .ok()
         .map(|value| value.trim().trim_start_matches('v').to_string())

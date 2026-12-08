@@ -44,6 +44,37 @@ const EVENTS_FEATURE_REFERENCE: &str = "Core #3055";
 /// [`ENV_ALLOW_UNVERSIONED_EVENTS_GATEWAY`]).
 const EVENTS_MIN_GATEWAY_VERSION: &str = "0.22.6";
 
+/// Describe whether the gateway that `setup` would deliver can serve the
+/// lifecycle event stream used by `dccmcp events`. Until a released gateway
+/// includes [`EVENTS_FEATURE_REFERENCE`] and the bundled SDK is bumped to it,
+/// the default download is intentionally reported as incompatible rather than
+/// presenting `events` as working out of the box. Operators can pin a newer
+/// gateway with `DCC_MCP_GATEWAY_VERSION`.
+fn events_readiness() -> Value {
+    events_readiness_for(&crate::application::gateway_discovery::gateway_version())
+}
+
+/// Pure builder so the version-gap contract can be tested without depending
+/// on the process environment or the compile-time bundled SDK version.
+fn events_readiness_for(version: &str) -> Value {
+    let minimum = semver::Version::parse(EVENTS_MIN_GATEWAY_VERSION).expect("valid floor");
+    let compatible = semver::Version::parse(version.trim_start_matches('v'))
+        .map(|parsed| parsed >= minimum)
+        .unwrap_or(false);
+    let mut value = json!({
+        "gateway_version": version,
+        "minimum_gateway_version": EVENTS_MIN_GATEWAY_VERSION,
+        "events_available": compatible,
+        "events_feature_reference": EVENTS_FEATURE_REFERENCE,
+    });
+    if !compatible {
+        value["gateway_version_override"] =
+            json!(crate::application::gateway_discovery::ENV_GATEWAY_VERSION);
+        value["events_opt_out"] = json!(ENV_ALLOW_UNVERSIONED_EVENTS_GATEWAY);
+    }
+    value
+}
+
 #[derive(Debug, Clone, clap::Args)]
 pub(crate) struct SetupArgs {
     /// Apply the plan. Without it, setup only inspects and reports.
@@ -189,8 +220,12 @@ impl CommandShell {
     /// embedded apostrophe as `'\''`; PowerShell doubles it as `''`. Backticks,
     /// dollar signs and other metacharacters are literal inside single quotes
     /// in both shells, so this form cannot change the argument's meaning.
+    /// A leading `@` is always quoted for PowerShell: it parses as splatting,
+    /// which would expand the operator's path as a variable instead of a literal.
     fn quote(self, value: &str) -> String {
-        if !value.is_empty()
+        let needs_powershell_splat_guard = self == Self::PowerShell && value.starts_with('@');
+        if !needs_powershell_splat_guard
+            && !value.is_empty()
             && value
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_./:=+@,".contains(&b))
@@ -274,36 +309,55 @@ fn install_targets(
         .collect()
 }
 
-/// Normalize a path for comparison. Discovery canonicalizes discovered
-/// executables, but `--path` roots arrive verbatim; they can be relative, pass
-/// through symlinks, or carry a Windows `\\?\` prefix and different casing.
-/// Resolving both sides to the same representation keeps a custom install from
-/// losing priority over a standard install discovered at a different spelling.
-fn comparable_path(path: &Path) -> String {
+/// Normalize a path into native components for comparison. Discovery
+/// canonicalizes discovered executables, but `--path` roots arrive verbatim;
+/// they can be relative, pass through symlinks, or carry a Windows `\\?\`
+/// prefix and different casing. Resolving both sides to canonical components
+/// keeps a custom install from losing priority over a standard install
+/// discovered at a different spelling.
+///
+/// Components — not a flattened string — keep the comparison correct at two
+/// edges: a Windows drive root (`C:\` → `C:/`) must not grow a double slash
+/// when a child is appended, and a POSIX backslash is a literal filename byte
+/// that must not be conflated with a separator.
+fn comparable_components(path: &Path) -> Vec<String> {
     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let text = canonical.to_string_lossy();
-    let trimmed = text.strip_prefix(r"\\?\").unwrap_or(&text);
-    // Normalize both separators so a `/`-separated root and a `\`-separated
-    // discovered path compare identically on Windows.
-    let normalized = trimmed.replace('\\', "/");
-    #[cfg(windows)]
-    {
-        normalized.to_ascii_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        normalized
-    }
+    comparable_components_from_text(&canonical.to_string_lossy(), cfg!(windows))
+}
+
+/// Pure component split, kept separate so both native path styles can be
+/// tested on any host. `windows_style` controls both separator folding and
+/// case folding.
+fn comparable_components_from_text(text: &str, windows_style: bool) -> Vec<String> {
+    let trimmed = text.strip_prefix(r"\\?\").unwrap_or(text);
+    let normalized = if windows_style {
+        trimmed.replace('\\', "/")
+    } else {
+        trimmed.to_string()
+    };
+    // Splitting on `/` drops repeated separators, including a doubled one at a
+    // drive root, without merging a POSIX `a\b` directory with `a/b`.
+    normalized
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            if windows_style {
+                part.to_ascii_lowercase()
+            } else {
+                part.to_string()
+            }
+        })
+        .collect()
 }
 
 /// Whether a discovered installation lives under one of the operator-provided
-/// `--path` roots. A trailing separator prevents `/foo/bar` from matching a
-/// root of `/foo/bar2`.
+/// `--path` roots. Comparing whole components prevents `/foo/bar` from
+/// matching a root of `/foo/bar2`, even when the root is a filesystem root.
 fn installation_in_custom_root(inst: &DccInstallation, paths: &[PathBuf]) -> bool {
-    let executable = comparable_path(&inst.executable);
+    let executable = comparable_components(&inst.executable);
     paths.iter().any(|root| {
-        let root = comparable_path(root);
-        executable == root || executable.starts_with(&format!("{root}/"))
+        let root = comparable_components(root);
+        executable.starts_with(&root)
     })
 }
 
@@ -373,6 +427,7 @@ pub(crate) async fn run_setup(args: SetupArgs) -> Result<SetupOutcome> {
                 "exit_code": 0,
                 "headless": headless,
                 "gateway_binary": gateway_before,
+                "events_readiness": events_readiness(),
                 "components": components,
                 "dcc_installations": dccs,
                 "next": {
@@ -442,6 +497,7 @@ pub(crate) async fn run_setup(args: SetupArgs) -> Result<SetupOutcome> {
             "exit_code": exit_code,
             "headless": headless,
             "gateway_binary": gateway_after,
+            "events_readiness": events_readiness(),
             "components": applied,
             "adapters": adapters,
             "dcc_installations": dccs,
@@ -783,6 +839,25 @@ mod tests {
     }
 
     #[test]
+    fn events_readiness_reports_gateway_capability_gap() {
+        // The default bundled gateway predates the hook stream; setup must say
+        // so and point operators at both the pin and the opt-out.
+        let old = events_readiness_for("0.22.5");
+        assert_eq!(old["events_available"], false);
+        assert_eq!(old["minimum_gateway_version"], "0.22.6");
+        assert_eq!(old["gateway_version_override"], "DCC_MCP_GATEWAY_VERSION");
+        assert_eq!(
+            old["events_opt_out"],
+            "DCC_MCP_ALLOW_UNVERSIONED_EVENTS_GATEWAY"
+        );
+
+        let current = events_readiness_for("v0.22.6");
+        assert_eq!(current["events_available"], true);
+        assert!(current.get("gateway_version_override").is_none());
+        assert!(current.get("events_opt_out").is_none());
+    }
+
+    #[test]
     fn decoder_preserves_utf8_split_across_chunks() {
         let block = "event: message\ndata: {\"data\":{\"skill\":\"maya-绑定\"}}\n\n";
         let mut decoder = SseLineDecoder::default();
@@ -945,6 +1020,51 @@ mod tests {
         let value = "/opt/O'Brien/maya";
         let quoted = CommandShell::Posix.quote(value);
         assert_eq!(quoted, "'/opt/O'\\''Brien/maya'");
+    }
+
+    #[test]
+    fn powershell_quote_forces_literal_for_at_prefixed_path() {
+        // PowerShell parses a bare leading `@` as splatting, which expands the
+        // operator's path as a variable. It must always be single-quoted.
+        assert_eq!(CommandShell::PowerShell.quote("@custom"), "'@custom'");
+        assert_eq!(
+            CommandShell::PowerShell.quote("@custom\\maya"),
+            "'@custom\\maya'"
+        );
+        // POSIX has no splatting; a leading `@` in a safe path stays literal.
+        assert_eq!(CommandShell::Posix.quote("@custom"), "@custom");
+    }
+
+    #[test]
+    fn comparable_components_treat_drive_root_as_prefix_without_double_slash() {
+        let root = comparable_components_from_text("C:/", true);
+        let child = comparable_components_from_text("C:/Program Files/Maya/bin/maya", true);
+        assert_eq!(root, vec!["c:"]);
+        assert!(
+            child.starts_with(&root),
+            "drive root must match its children"
+        );
+
+        // The drive itself must not be confused with a sibling prefix.
+        let other = comparable_components_from_text("D:/maya/bin/maya", true);
+        assert!(!other.starts_with(&root));
+    }
+
+    #[test]
+    fn comparable_components_keeps_posix_backslash_distinct_from_separator() {
+        // On POSIX a backslash is a valid filename byte, not a separator. A
+        // directory named `a\b` must not match one named `a/b`.
+        let backslash = comparable_components_from_text("/roots/a\\b/maya", false);
+        let slash = comparable_components_from_text("/roots/a/b/maya", false);
+        assert_eq!(backslash, vec!["roots", "a\\b", "maya"]);
+        assert!(!backslash.starts_with(&slash));
+        assert!(!slash.starts_with(&backslash));
+    }
+
+    #[test]
+    fn comparable_components_windows_folds_separators_and_case() {
+        let windows = comparable_components_from_text(r"\\?\C:\Program Files\Maya", true);
+        assert_eq!(windows, vec!["c:", "program files", "maya"]);
     }
 
     #[test]

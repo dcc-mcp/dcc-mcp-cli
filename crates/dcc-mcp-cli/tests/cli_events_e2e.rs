@@ -172,11 +172,26 @@ enum SseMode {
 }
 
 fn run_events(fixture: &SseFixture, extra: &[&str]) -> std::process::Output {
+    run_events_with_allow_unversioned(fixture, extra, false)
+}
+
+fn run_events_with_allow_unversioned(
+    fixture: &SseFixture,
+    extra: &[&str],
+    allow_unversioned: bool,
+) -> std::process::Output {
     let mut command = cli_command();
     command
         .args(["--base-url", &fixture.base_url, "events"])
         .args(extra)
         .env("DCC_MCP_CLI_NO_AUTO_GATEWAY", "true");
+    // The compatibility floor is bypassed only by an explicit operator opt-in;
+    // tests must not inherit it from the parent process or the rejection case
+    // silently becomes a false pass.
+    command.env_remove("DCC_MCP_ALLOW_UNVERSIONED_EVENTS_GATEWAY");
+    if allow_unversioned {
+        command.env("DCC_MCP_ALLOW_UNVERSIONED_EVENTS_GATEWAY", "1");
+    }
     command.output().unwrap()
 }
 
@@ -337,6 +352,19 @@ fn events_rejects_gateway_without_lifecycle_events() {
     assert!(
         stderr.contains("0.22.5") && stderr.contains("/v1/events"),
         "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn events_allow_unversioned_override_admits_old_gateway() {
+    // The documented opt-in must work: a pre-release gateway with the hook
+    // stream but no matching version can still be used deliberately.
+    let fixture = spawn_sse_fixture_with_version(SseMode::Events, "0.22.5");
+    let output = run_events_with_allow_unversioned(&fixture, &["--limit", "1"], true);
+    assert!(
+        output.status.success(),
+        "override must bypass the version floor; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 
