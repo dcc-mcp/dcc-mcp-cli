@@ -20,7 +20,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::application::components::ComponentService;
-use crate::application::dcc_discovery::DccInstallation;
+use crate::application::dcc_discovery::{DccInstallation, canonical_dcc_type, supported_dcc_types};
 use crate::presentation::output::ExitCode;
 
 /// Upper bound on a single buffered SSE line. An event stream that never sends
@@ -128,16 +128,35 @@ fn record_failure(exit_code: &mut i32, candidate: i32) {
     }
 }
 
+/// Canonicalize and validate `--dcc-type` values before they are used in an
+/// install request or a copyable command. Arbitrary strings must never be
+/// interpolated into a command the user is invited to execute.
+fn canonical_dcc_types(args: &SetupArgs) -> Result<Vec<String>> {
+    args.dcc_types
+        .iter()
+        .map(|value| {
+            canonical_dcc_type(value).map(str::to_owned).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unsupported --dcc-type '{value}'; expected one of: {}",
+                    supported_dcc_types().collect::<Vec<_>>().join(", ")
+                )
+            })
+        })
+        .collect()
+}
+
 /// Build the apply command from the *actual* plan inputs so a user confirming
 /// a custom DCC path or `--no-buddy` can re-run exactly what was inspected.
-fn apply_command(args: &SetupArgs) -> String {
+/// Every value is shell-quoted and the DCC type is one of a fixed allow-list,
+/// so copying the command cannot change its meaning.
+fn apply_command(args: &SetupArgs, dcc_types: &[String]) -> String {
     let mut command = String::from("dccmcp setup --yes");
     if args.no_buddy {
         command.push_str(" --no-buddy");
     }
-    for dcc in &args.dcc_types {
+    for dcc in dcc_types {
         command.push_str(" --dcc-type ");
-        command.push_str(dcc);
+        command.push_str(&shell_quote(dcc));
     }
     for path in &args.paths {
         command.push_str(" --path ");
@@ -169,20 +188,60 @@ fn install_command(inst: &DccInstallation) -> String {
     )
 }
 
-/// Match a requested DCC type to a discovered installation, if any.
-fn selected_installation<'a>(
-    installations: &'a [DccInstallation],
-    dcc_type: &str,
-) -> Option<&'a DccInstallation> {
-    installations
+/// A validated install target: the canonical DCC type and the exact executable
+/// the plan selected. Plan and apply share this so a custom install cannot be
+/// silently replaced by a standard one discovered at a different path.
+#[derive(Debug, Clone, serde::Serialize)]
+struct InstallTarget {
+    dcc_type: String,
+    executable: Option<PathBuf>,
+}
+
+/// Resolve install targets from the validated type list and the discovered
+/// hosts. When several installations of one type exist, prefer the one whose
+/// path came from an explicit `--path` root (an operator-provided target),
+/// then break ties by path for determinism.
+fn install_targets(
+    dcc_types: &[String],
+    installations: &[DccInstallation],
+    paths: &[PathBuf],
+) -> Vec<InstallTarget> {
+    dcc_types
         .iter()
-        .find(|inst| inst.dcc_type.eq_ignore_ascii_case(dcc_type))
+        .map(|dcc_type| {
+            let executable = installations
+                .iter()
+                .filter(|inst| inst.dcc_type.eq_ignore_ascii_case(dcc_type))
+                .max_by(|left, right| {
+                    let left_custom = installation_in_custom_root(left, paths);
+                    let right_custom = installation_in_custom_root(right, paths);
+                    left_custom
+                        .cmp(&right_custom)
+                        .then_with(|| left.executable.cmp(&right.executable))
+                })
+                .map(|inst| inst.executable.clone());
+            InstallTarget {
+                dcc_type: dcc_type.clone(),
+                executable,
+            }
+        })
+        .collect()
+}
+
+/// Whether a discovered installation lives under one of the operator-provided
+/// `--path` roots.
+fn installation_in_custom_root(inst: &DccInstallation, paths: &[PathBuf]) -> bool {
+    paths.iter().any(|root| inst.executable.starts_with(root))
 }
 
 pub(crate) async fn run_setup(args: SetupArgs) -> Result<SetupOutcome> {
     let env_get = |k: &str| std::env::var(k).ok();
     let headless = headless_reason(&env_get, in_container());
     let want_buddy = !args.no_buddy && headless.is_none();
+
+    // Validate before doing any work: arbitrary --dcc-type strings must never
+    // reach a generated command or an install request.
+    let dcc_types = canonical_dcc_types(&args)?;
 
     // 1. Gateway / server binary.
     let gateway_before = crate::application::gateway_discovery::diagnose_gateway_bin(None);
@@ -197,17 +256,26 @@ pub(crate) async fn run_setup(args: SetupArgs) -> Result<SetupOutcome> {
         "skip_reason": if args.no_buddy { Some("user_opt_out") } else { headless },
         "before": component_status("dcc-buddy"),
     }));
-    // 3. Locally installed DCC applications.
+    // 3. Locally installed DCC applications. Resolve one explicit target per
+    // requested type so plan and apply cannot disagree on which host to use.
     let discovery =
         crate::application::dcc_discovery::discover_dcc_installations(None, &args.paths);
+    let targets = install_targets(&dcc_types, &discovery.installations, &args.paths);
     let mut dccs: Vec<Value> = Vec::new();
     for inst in &discovery.installations {
+        let chosen = targets.iter().find(|target| {
+            target
+                .executable
+                .as_ref()
+                .is_some_and(|path| path == &inst.executable)
+        });
         dccs.push(json!({
             "dcc_type": inst.dcc_type,
             "display_name": inst.display_name,
             "version": inst.version,
             "executable": inst.executable,
-            "selected": args.dcc_types.iter().any(|d| d.eq_ignore_ascii_case(&inst.dcc_type)),
+            "selected": chosen.is_some(),
+            "install_target": chosen.is_some(),
             "install_command": install_command(inst),
         }));
     }
@@ -225,7 +293,8 @@ pub(crate) async fn run_setup(args: SetupArgs) -> Result<SetupOutcome> {
                 "dcc_installations": dccs,
                 "next": {
                     "code": "confirm_with_user",
-                    "apply_command": apply_command(&args),
+                    "apply_command": apply_command(&args, &dcc_types),
+                    "install_targets": targets,
                 },
             }),
             exit_code: 0,
@@ -262,16 +331,15 @@ pub(crate) async fn run_setup(args: SetupArgs) -> Result<SetupOutcome> {
         applied.push(json!({"component": "dcc-buddy", "result": {"status": "skipped", "reason": if args.no_buddy { Some("user_opt_out") } else { headless }}}));
     }
     let mut adapters = Vec::new();
-    for dcc in &args.dcc_types {
+    for target in &targets {
         let service = crate::application::install::InstallService::refreshed(false).await;
         let report = service.execute(
             crate::domain::install::InstallRequest {
-                dcc_type: dcc.clone(),
+                dcc_type: target.dcc_type.clone(),
                 version: None,
                 catalog_path: None,
                 python: None,
-                dcc_path: selected_installation(&discovery.installations, dcc)
-                    .map(|inst| inst.executable.clone()),
+                dcc_path: target.executable.clone(),
                 plugin_source: None,
                 adobe_debug_root: None,
             },
@@ -279,7 +347,7 @@ pub(crate) async fn run_setup(args: SetupArgs) -> Result<SetupOutcome> {
             true,
         );
         record_failure(&mut exit_code, report.exit_code);
-        adapters.push(json!({"dcc_type": dcc, "exit_code": report.exit_code, "report": serde_json::to_value(&report)?}));
+        adapters.push(json!({"dcc_type": target.dcc_type, "exit_code": report.exit_code, "report": serde_json::to_value(&report)?}));
     }
     Ok(SetupOutcome {
         value: json!({
@@ -292,6 +360,7 @@ pub(crate) async fn run_setup(args: SetupArgs) -> Result<SetupOutcome> {
             "components": applied,
             "adapters": adapters,
             "dcc_installations": dccs,
+            "install_targets": targets,
             "next": {"code": "verify", "command": "dccmcp doctor"},
         }),
         exit_code,
@@ -322,6 +391,29 @@ fn topic_allowed(filter: &HashSet<String>, topic: &str) -> bool {
                 topic.starts_with(prefix) && topic[prefix.len()..].starts_with('.')
             })
         })
+}
+
+/// Decide which topics to send to the gateway.
+///
+/// Some gateways filter `topics` by exact name only and silently drop every
+/// `prefix.*` pattern. To stay correct across gateway versions, a filter that
+/// contains a wildcard is applied entirely client-side: the gateway streams
+/// everything it has and [`topic_allowed`] performs the full exact + prefix
+/// match. Only all-exact filters are forwarded to the server as an optimization.
+fn gateway_topics(filter: Option<&str>) -> Option<String> {
+    let tokens: Vec<&str> = filter
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|topic| !topic.is_empty())
+        .collect();
+    if tokens.is_empty() || tokens.iter().any(|topic| topic.contains('*')) {
+        return None;
+    }
+    let mut unique = tokens;
+    unique.sort_unstable();
+    unique.dedup();
+    Some(unique.join(","))
 }
 
 /// Build the `/v1/events` URL with correctly encoded query parameters.
@@ -358,27 +450,29 @@ fn validate_events_response(status: reqwest::StatusCode, content_type: Option<&s
     Ok(())
 }
 
-/// Incrementally decode complete SSE lines from arbitrary byte chunks.
+/// Incrementally decode complete SSE messages from arbitrary byte chunks.
 ///
-/// Multi-byte UTF-8 characters are only decoded once a full line is present,
+/// A message is a block of `field: value` lines terminated by a blank line.
+/// Multi-byte UTF-8 characters are decoded only once a whole line is present,
 /// so a network chunk boundary can never split a character into a lossy
 /// replacement. The byte buffer is capped to avoid unbounded growth when a
 /// stream never terminates a line.
 #[derive(Debug, Default)]
 struct SseLineDecoder {
     pending: Vec<u8>,
+    // Block state lives on the decoder so a message can span chunk boundaries.
+    block_event: Option<String>,
+    block_data: Vec<String>,
 }
 
 impl SseLineDecoder {
-    fn push(&mut self, chunk: &[u8]) -> Result<Vec<String>> {
+    fn push(&mut self, chunk: &[u8]) -> Result<Vec<SseMessage>> {
         self.pending.extend_from_slice(chunk);
-        let mut lines = Vec::new();
+        let mut messages = Vec::new();
         while let Some(pos) = self.pending.iter().position(|byte| *byte == b'\n') {
             let raw: Vec<u8> = self.pending.drain(..=pos).collect();
             let mut raw = raw;
-            if raw.last() == Some(&b'\n') {
-                raw.pop();
-            }
+            raw.pop(); // trailing '\n'
             if raw.last() == Some(&b'\r') {
                 raw.pop();
             }
@@ -386,24 +480,52 @@ impl SseLineDecoder {
                 bail!("SSE line exceeds {MAX_SSE_LINE_BYTES} bytes without terminating");
             }
             let line = String::from_utf8(raw).context("event stream line is not valid UTF-8")?;
-            lines.push(line);
+            if line.is_empty() {
+                if let Some(data) = join_data(&mut self.block_data) {
+                    messages.push(SseMessage {
+                        event: self.block_event.take(),
+                        data,
+                    });
+                } else {
+                    self.block_event = None;
+                }
+                continue;
+            }
+            if let Some(name) = line.strip_prefix("event:") {
+                self.block_event = Some(name.trim().to_string());
+            } else if line.starts_with("data:") {
+                self.block_data.push(line.to_string());
+            }
+            // Comment (`: ...`) and other fields are ignored.
         }
         if self.pending.len() > MAX_SSE_LINE_BYTES {
             bail!("incomplete SSE line exceeds {MAX_SSE_LINE_BYTES} bytes without a newline");
         }
-        Ok(lines)
+        Ok(messages)
     }
 }
 
-/// Extract the JSON payload of an SSE `data:` field, if present.
-fn sse_data_payload(line: &str) -> Option<&str> {
-    let data = line.strip_prefix("data:")?;
-    let data = data.strip_prefix(' ').unwrap_or(data);
-    let data = data.trim_end();
-    if data.is_empty() || !data.starts_with('{') {
+fn join_data(lines: &mut Vec<String>) -> Option<String> {
+    if lines.is_empty() {
         return None;
     }
-    Some(data)
+    let joined = lines
+        .iter()
+        .map(|line| {
+            let value = line.strip_prefix("data:").unwrap_or(line);
+            value.strip_prefix(' ').unwrap_or(value)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    lines.clear();
+    Some(joined)
+}
+
+/// One decoded SSE message with its optional `event:` name and JSON `data:`.
+#[derive(Debug, PartialEq, Eq)]
+struct SseMessage {
+    event: Option<String>,
+    data: String,
 }
 
 /// Stream the gateway's public `/v1/events` hook feed as NDJSON on stdout.
@@ -413,7 +535,9 @@ fn sse_data_payload(line: &str) -> Option<&str> {
 /// `--limit`) returns the success exit code; a missing or incompatible stream
 /// returns a non-zero code so callers cannot mistake it for a valid feed.
 pub(crate) async fn run_events(base_url: &str, args: &EventsArgs) -> Result<i32> {
-    let url = events_url(base_url, args.topics.as_deref())?;
+    // Wildcard filters are applied locally so gateways that only filter exact
+    // names cannot drop matching events before we see them.
+    let url = events_url(base_url, gateway_topics(args.topics.as_deref()).as_deref())?;
     let client = reqwest::Client::builder().build()?;
     let response = client
         .get(&url)
@@ -439,21 +563,25 @@ pub(crate) async fn run_events(base_url: &str, args: &EventsArgs) -> Result<i32>
         .await
         .context("reading gateway events stream")?
     {
-        for line in decoder.push(&chunk)? {
-            let Some(payload) = sse_data_payload(&line) else {
+        for message in decoder.push(&chunk)? {
+            let payload = message.data.as_str();
+            if !payload.starts_with('{') {
                 continue;
-            };
-            let topic = serde_json::from_str::<Value>(payload)
-                .ok()
+            }
+            let parsed = serde_json::from_str::<Value>(payload).ok();
+            let topic = parsed
+                .as_ref()
                 .and_then(|event| {
                     event
                         .get("topic")
                         .or_else(|| event.get("type"))
                         .and_then(Value::as_str)
-                        .map(str::to_owned)
                 })
+                // `event: lag` (and other control messages) carry no topic, so
+                // fall back to the SSE event name before applying the filter.
+                .or(message.event.as_deref())
                 .unwrap_or_default();
-            if !topic_allowed(&filter, &topic) {
+            if !topic_allowed(&filter, topic) {
                 continue;
             }
             let mut out = stdout.lock();
@@ -509,15 +637,29 @@ mod tests {
 
     #[test]
     fn decoder_preserves_utf8_split_across_chunks() {
-        let line = "data: {\"data\":{\"skill\":\"maya-绑定\"}}\n";
+        let block = "event: message\ndata: {\"data\":{\"skill\":\"maya-绑定\"}}\n\n";
         let mut decoder = SseLineDecoder::default();
-        let bytes = line.as_bytes();
         let mut decoded = Vec::new();
-        for chunk in bytes.chunks(1) {
+        for chunk in block.as_bytes().chunks(1) {
             decoded.extend(decoder.push(chunk).unwrap());
         }
-        assert_eq!(decoded, vec![line.trim_end_matches('\n')]);
-        assert!(!decoded[0].contains('\u{fffd}'));
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].event.as_deref(), Some("message"));
+        assert_eq!(decoded[0].data, "{\"data\":{\"skill\":\"maya-绑定\"}}");
+        assert!(!decoded[0].data.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn decoder_emits_lag_with_event_name_and_no_topic() {
+        let block = ": keep-alive\n\nevent: lag\ndata: {\"note\":\"event stream interrupted\"}\n\n";
+        let mut decoder = SseLineDecoder::default();
+        let decoded = decoder.push(block.as_bytes()).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].event.as_deref(), Some("lag"));
+        assert_eq!(decoded[0].data, "{\"note\":\"event stream interrupted\"}");
+        // No topic inside the JSON — the event name is the only signal.
+        let parsed: Value = serde_json::from_str(&decoded[0].data).unwrap();
+        assert!(parsed.get("topic").is_none() && parsed.get("type").is_none());
     }
 
     #[test]
@@ -537,17 +679,6 @@ mod tests {
     }
 
     #[test]
-    fn data_payload_skips_comments_and_heartbeats() {
-        assert_eq!(sse_data_payload(": keep-alive"), None);
-        assert_eq!(sse_data_payload("data: keep-alive"), None);
-        assert_eq!(sse_data_payload("data:"), None);
-        assert_eq!(
-            sse_data_payload("data: {\"topic\":\"tool.failed\"}"),
-            Some("{\"topic\":\"tool.failed\"}")
-        );
-    }
-
-    #[test]
     fn topic_filter_matches_gateway_semantics() {
         let filter = parse_topics(Some("skill.*,tool.failed"));
         assert!(topic_allowed(&filter, "skill.loaded"));
@@ -555,6 +686,17 @@ mod tests {
         assert!(!topic_allowed(&filter, "tool.completed"));
         assert!(topic_allowed(&filter, "lag"));
         assert!(topic_allowed(&HashSet::new(), "anything"));
+    }
+
+    #[test]
+    fn gateway_topics_keeps_wildcards_local_and_forwards_exact() {
+        assert_eq!(gateway_topics(Some("skill.*,tool.failed")), None);
+        assert_eq!(gateway_topics(Some("*")), None);
+        assert_eq!(gateway_topics(None), None);
+        assert_eq!(
+            gateway_topics(Some("tool.failed, skill.loaded,tool.failed")).as_deref(),
+            Some("skill.loaded,tool.failed")
+        );
     }
 
     #[test]
@@ -601,14 +743,58 @@ mod tests {
             dcc_types: vec!["maya".into()],
             paths: vec![PathBuf::from("/opt/maya 2026")],
         };
-        let command = apply_command(&args);
+        let types = canonical_dcc_types(&args).unwrap();
+        let command = apply_command(&args, &types);
         assert!(command.contains("--dcc-type maya"));
         assert!(command.contains("--path '/opt/maya 2026'"));
         assert!(command.contains("--no-buddy"));
-        assert_eq!(
-            selected_installation(std::slice::from_ref(&inst), "MAYA"),
-            Some(&inst)
+    }
+
+    #[test]
+    fn generated_command_rejects_shell_metacharacters_in_dcc_type() {
+        let args = SetupArgs {
+            yes: false,
+            no_buddy: false,
+            dcc_types: vec!["maya; touch /tmp/pwned".into()],
+            paths: vec![],
+        };
+        let err = canonical_dcc_types(&args).unwrap_err().to_string();
+        assert!(err.contains("unsupported --dcc-type"), "unexpected: {err}");
+        assert!(
+            !err.contains("/tmp/pwned; touch"),
+            "raw value leaked: {err}"
         );
+    }
+
+    #[test]
+    fn install_target_prefers_explicit_path_root() {
+        let standard = DccInstallation {
+            dcc_type: "maya".into(),
+            display_name: "Maya".into(),
+            version: None,
+            executable: PathBuf::from("/opt/Autodesk/maya/bin/maya"),
+            install_root: PathBuf::from("/opt/Autodesk/maya"),
+            python: None,
+            source: "common_path".into(),
+        };
+        let custom = DccInstallation {
+            dcc_type: "maya".into(),
+            display_name: "Maya".into(),
+            version: None,
+            executable: PathBuf::from("/custom/maya/bin/maya"),
+            install_root: PathBuf::from("/custom/maya"),
+            python: None,
+            source: "extra_root".into(),
+        };
+        // Discovery sorts the standard path first; the operator's --path root
+        // must still win so plan and apply bind to the same executable.
+        let targets = install_targets(
+            &["maya".to_string()],
+            &[standard, custom.clone()],
+            &[PathBuf::from("/custom")],
+        );
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].executable.as_ref(), Some(&custom.executable));
     }
 
     #[test]

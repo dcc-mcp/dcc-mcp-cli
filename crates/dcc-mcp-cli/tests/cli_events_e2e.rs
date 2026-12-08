@@ -76,6 +76,21 @@ fn spawn_sse_fixture(mode: SseMode) -> SseFixture {
                         )
                             .into_response()
                     }
+                    SseMode::WithLag => {
+                        // A stream-interruption notice has no topic in its JSON;
+                        // the SSE event name is the only signal. It must still
+                        // reach the client even when a topic filter is active.
+                        let body = concat!(
+                            "data: {\"topic\":\"skill.loaded\",\"data\":{}}\n\n",
+                            "event: lag\ndata: {\"note\":\"event stream interrupted\"}\n\n",
+                        );
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "text/event-stream")],
+                            body.to_string(),
+                        )
+                            .into_response()
+                    }
                     SseMode::NotSse => (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], "{}")
                         .into_response(),
                     SseMode::MissingRoute => (StatusCode::NOT_FOUND, "not found").into_response(),
@@ -115,6 +130,7 @@ fn spawn_sse_fixture(mode: SseMode) -> SseFixture {
 #[derive(Clone)]
 enum SseMode {
     Events,
+    WithLag,
     NotSse,
     MissingRoute,
 }
@@ -194,7 +210,9 @@ fn events_limit_stops_after_requested_events() {
 }
 
 #[test]
-fn events_forwards_topic_filter() {
+fn events_applies_wildcard_filter_client_side() {
+    // A wildcard filter is not forwarded: gateways that filter exact names
+    // only would drop `skill.*` before we ever see a matching event.
     let fixture = spawn_sse_fixture(SseMode::Events);
     let output = run_events(&fixture, &["--topics", "skill.*,tool.failed"]);
     assert!(
@@ -203,9 +221,49 @@ fn events_forwards_topic_filter() {
         String::from_utf8_lossy(&output.stderr)
     );
     let seen = fixture.topics_seen.lock().unwrap().clone();
-    assert_eq!(seen.as_deref(), Some("skill.*,tool.failed"));
+    assert_eq!(
+        seen, None,
+        "wildcard filter must not be sent to the gateway"
+    );
     let text = String::from_utf8(output.stdout).unwrap();
     assert_eq!(text.lines().filter(|l| !l.trim().is_empty()).count(), 2);
+    assert!(text.contains("skill.loaded"));
+    assert!(text.contains("tool.failed"));
+    assert!(!text.contains("gateway.search.started"));
+}
+
+#[test]
+fn events_forwards_exact_topic_filter() {
+    // All-exact filters are safe to forward as a server-side optimization.
+    let fixture = spawn_sse_fixture(SseMode::Events);
+    let output = run_events(&fixture, &["--topics", "tool.failed,skill.loaded"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let seen = fixture.topics_seen.lock().unwrap().clone();
+    assert_eq!(seen.as_deref(), Some("skill.loaded,tool.failed"));
+}
+
+#[test]
+fn events_reports_lag_even_with_topic_filter() {
+    let fixture = spawn_sse_fixture(SseMode::WithLag);
+    let output = run_events(&fixture, &["--topics", "skill.*"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains("event stream interrupted"),
+        "lag notice was silently dropped under a filter: {text}"
+    );
+    assert!(
+        text.contains("skill.loaded"),
+        "matching event missing: {text}"
+    );
 }
 
 #[test]

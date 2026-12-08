@@ -23,6 +23,23 @@ const GATEWAY_BINARY_NAME_WITH_EXT: &str = GATEWAY_BINARY_NAME;
 /// Environment variable to override the GitHub Releases download base URL.
 const ENV_GITHUB_RELEASE_BASE: &str = "DCC_MCP_GATEWAY_DOWNLOAD_BASE";
 
+/// Environment variable to pin a different released gateway version at runtime.
+///
+/// The bundled SDK tag determines the compile-time default, but a gateway that
+/// publishes lifecycle events on `/v1/events` may only exist in a newer release.
+/// Operators can opt into such a release without rebuilding the CLI.
+const ENV_GATEWAY_VERSION: &str = "DCC_MCP_GATEWAY_VERSION";
+
+/// Resolve the gateway version to download: an explicit, non-empty override
+/// wins over the compile-time bundled SDK tag.
+fn gateway_version() -> String {
+    std::env::var(ENV_GATEWAY_VERSION)
+        .ok()
+        .map(|value| value.trim().trim_start_matches('v').to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| env!("DCC_MCP_BUNDLED_CORE_VERSION").to_string())
+}
+
 /// Default GitHub Releases base URL for gateway binary downloads.
 const DEFAULT_GITHUB_RELEASE_BASE: &str =
     "https://github.com/dcc-mcp/dcc-mcp-core/releases/download";
@@ -58,8 +75,8 @@ pub async fn resolve_gateway_bin(gateway_bin: Option<&PathBuf>) -> anyhow::Resul
     }
 
     // Layer 3: GitHub Releases download
-    let version = env!("DCC_MCP_BUNDLED_CORE_VERSION");
-    if let Ok(downloaded) = download_from_github_releases(version).await {
+    let version = gateway_version();
+    if let Ok(downloaded) = download_from_github_releases(&version).await {
         return Ok(downloaded);
     }
 
@@ -101,8 +118,8 @@ pub async fn resolve_gateway_bin_for_install(
     }
 
     // Layer 3: GitHub Releases download
-    let version = env!("DCC_MCP_BUNDLED_CORE_VERSION");
-    download_from_github_releases(version)
+    let version = gateway_version();
+    download_from_github_releases(&version)
         .await
         .with_context(|| format!("downloading dcc-mcp-server {version} from GitHub Releases"))
 }
@@ -240,7 +257,7 @@ fn find_in_same_dir() -> Option<PathBuf> {
 /// Look for a previously downloaded gateway binary in the cache directory.
 fn find_cached_binary() -> Option<PathBuf> {
     let cache_dir = gateway_cache_dir()?;
-    let version = env!("DCC_MCP_BUNDLED_CORE_VERSION");
+    let version = gateway_version();
     let cached = cache_dir.join(version).join(GATEWAY_BINARY_NAME_WITH_EXT);
     if cached.is_file() { Some(cached) } else { None }
 }
@@ -459,6 +476,16 @@ mod tests {
                 path.display()
             );
         }
+    }
+
+    #[test]
+    fn test_gateway_version_override_is_normalized() {
+        // The environment is process-global; only assert the pure normalization
+        // contract by checking the helper returns either a clean override or the
+        // bundled default, never a leading 'v' or empty string.
+        let version = gateway_version();
+        assert!(!version.is_empty());
+        assert!(!version.starts_with('v'));
     }
 
     #[test]
