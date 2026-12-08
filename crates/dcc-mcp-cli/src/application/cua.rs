@@ -5,6 +5,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use fs4::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -220,24 +221,60 @@ fn default_session_file() -> Option<PathBuf> {
     Some(home.join(".dcc-mcp").join("cua-session-id"))
 }
 
+/// Companion lock file serializing first-time creation of the default session
+/// seed across CLI processes. Locking a separate file (instead of the seed
+/// itself) keeps the atomic replacement below from invalidating the held lock.
+fn default_session_lock_path(file: &Path) -> PathBuf {
+    let mut name = file.as_os_str().to_os_string();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+/// Read the seed from `file`, ignoring a missing or blank file.
+fn read_session_seed(file: &Path) -> Option<String> {
+    std::fs::read_to_string(file).ok().and_then(|raw| {
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
 /// Read (or create) the stable default session seed used when the caller gives
 /// no explicit session identifier. Reusing one seed keeps every CLI command on
 /// the same logical session so `start_task` results survive across invocations
 /// and short calls never pile up transient sessions against the host's slot cap.
+///
+/// First-time creation is guarded by a cross-process lock: concurrent callers
+/// that all find no file must still agree on one seed, otherwise each would
+/// start a session the others cannot resume by default. The seed is (re)read
+/// under the lock and persisted atomically so a reader never observes a partial
+/// write.
 fn default_session_seed(file: &Path) -> std::io::Result<String> {
-    if let Ok(raw) = std::fs::read_to_string(file) {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_owned());
-        }
+    if let Some(seed) = read_session_seed(file) {
+        return Ok(seed);
     }
-    let seed = format!("default-{}", uuid::Uuid::new_v4());
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    // Best-effort atomic-ish write; concurrent processes may race, but the
-    // last writer's seed is still a single stable value for subsequent calls.
-    std::fs::write(file, seed.as_bytes())?;
+    let lock_path = default_session_lock_path(file);
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    FileExt::lock(&lock)?;
+    let seed = match read_session_seed(file) {
+        Some(seed) => seed,
+        None => {
+            let seed = format!("default-{}", uuid::Uuid::new_v4());
+            let temporary =
+                tempfile::NamedTempFile::new_in(file.parent().unwrap_or_else(|| Path::new(".")))?;
+            temporary.as_file().write_all(seed.as_bytes())?;
+            crate::application::atomic_file::replace(temporary, file)?;
+            seed
+        }
+    };
+    FileExt::unlock(&lock)?;
     Ok(seed)
 }
 
@@ -657,7 +694,7 @@ mod tests {
     use axum::extract::Request;
     use axum::response::IntoResponse;
     use axum::routing::post;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Barrier, Mutex};
     use tempfile::tempdir;
 
     #[test]
@@ -840,6 +877,43 @@ mod tests {
         let regenerated = default_session_seed(&file).unwrap();
         assert!(!regenerated.trim().is_empty());
         assert_eq!(default_session_seed(&file).unwrap(), regenerated);
+    }
+
+    #[test]
+    fn concurrent_first_calls_share_one_default_session() {
+        // All callers start with no session file. Without the creation lock each
+        // would mint its own seed and overwrite the file, so only the last one
+        // could be resumed by later commands.
+        const CALLERS: usize = 16;
+
+        let root = tempdir().unwrap();
+        let file = Arc::new(root.path().join(".dcc-mcp").join("cua-session-id"));
+        let barrier = Arc::new(Barrier::new(CALLERS));
+        let mut threads = Vec::new();
+        for _ in 0..CALLERS {
+            let file = Arc::clone(&file);
+            let barrier = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                let seed = default_session_seed(&file).unwrap();
+                derived_session_id(&seed)
+            }));
+        }
+
+        let sessions = threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect::<Vec<_>>();
+        let first = &sessions[0];
+        assert!(
+            sessions.iter().all(|session| session == first),
+            "every concurrent first call must resolve to the same session id"
+        );
+        assert_eq!(
+            derived_session_id(&default_session_seed(&file).unwrap()),
+            *first,
+            "the agreed session must remain readable after all callers finish"
+        );
     }
 
     #[tokio::test]
