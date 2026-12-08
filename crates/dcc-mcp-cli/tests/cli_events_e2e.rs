@@ -35,14 +35,31 @@ impl Drop for SseFixture {
     }
 }
 
+/// A version high enough to pass the gateway compatibility floor.
+const COMPATIBLE_VERSION: &str = "0.99.0";
+
 /// Serve a finite SSE stream with lifecycle events, comments, and a
-/// configurable incompatible-mode response.
+/// configurable incompatible-mode response. The gateway's reported version
+/// defaults to a compatible value so existing stream tests focus on the SSE
+/// contract.
 fn spawn_sse_fixture(mode: SseMode) -> SseFixture {
+    spawn_sse_fixture_with_version(mode, COMPATIBLE_VERSION)
+}
+
+fn spawn_sse_fixture_with_version(mode: SseMode, version: &'static str) -> SseFixture {
     let topics_seen = Arc::new(std::sync::Mutex::new(None));
     let seen = Arc::clone(&topics_seen);
-    let app = Router::new().route(
-        "/v1/events",
-        get(move |headers: HeaderMap, query: Query<std::collections::HashMap<String, String>>| {
+    let app = Router::new()
+        .route(
+            "/v1/openapi.json",
+            get(move || {
+                let version = version;
+                async move { axum::Json(serde_json::json!({"info": {"version": version}})) }
+            }),
+        )
+        .route(
+            "/v1/events",
+            get(move |headers: HeaderMap, query: Query<std::collections::HashMap<String, String>>| {
             let seen = Arc::clone(&seen);
             let mode = mode.clone();
             async move {
@@ -91,6 +108,24 @@ fn spawn_sse_fixture(mode: SseMode) -> SseFixture {
                         )
                             .into_response()
                     }
+                    SseMode::MultiLineJson => {
+                        // One SSE frame whose JSON payload is split across
+                        // several `data:` lines. SSE joins them with newlines,
+                        // so the raw payload spans multiple physical lines.
+                        let body = concat!(
+                            "event: message\ndata: {\n",
+                            "data:   \"topic\": \"skill.loaded\",\n",
+                            "data:   \"data\": {\"skill\": \"multi-line\"}\n",
+                            "data: }\n\n",
+                            "data: {not valid json}\n\n",
+                        );
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "text/event-stream")],
+                            body.to_string(),
+                        )
+                            .into_response()
+                    }
                     SseMode::NotSse => (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], "{}")
                         .into_response(),
                     SseMode::MissingRoute => (StatusCode::NOT_FOUND, "not found").into_response(),
@@ -131,6 +166,7 @@ fn spawn_sse_fixture(mode: SseMode) -> SseFixture {
 enum SseMode {
     Events,
     WithLag,
+    MultiLineJson,
     NotSse,
     MissingRoute,
 }
@@ -263,6 +299,44 @@ fn events_reports_lag_even_with_topic_filter() {
     assert!(
         text.contains("skill.loaded"),
         "matching event missing: {text}"
+    );
+}
+
+#[test]
+fn events_emits_multiline_json_as_one_compact_record() {
+    // A single SSE frame may contain several `data:` lines whose joined value
+    // is one JSON object. It must be emitted as exactly one NDJSON line;
+    // malformed frames must never be written to stdout at all.
+    let fixture = spawn_sse_fixture(SseMode::MultiLineJson);
+    let output = run_events(&fixture, &[]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert_eq!(lines.len(), 1, "expected one compact NDJSON record: {text}");
+    let value: Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(value["topic"], "skill.loaded");
+    assert_eq!(value["data"]["skill"], "multi-line");
+    assert!(!text.contains("not valid json"), "malformed frame leaked");
+}
+
+#[test]
+fn events_rejects_gateway_without_lifecycle_events() {
+    // A gateway that serves the SSE route but reports a version predating the
+    // lifecycle hook stream must be rejected explicitly, not silently connect.
+    let fixture = spawn_sse_fixture_with_version(SseMode::Events, "0.22.5");
+    let output = run_events(&fixture, &[]);
+    assert!(!output.status.success(), "old gateway must fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("0.22.5") && stderr.contains("/v1/events"),
+        "stderr: {stderr}"
     );
 }
 

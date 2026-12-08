@@ -14,7 +14,7 @@
 
 use std::collections::HashSet;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -27,10 +27,22 @@ use crate::presentation::output::ExitCode;
 /// a newline must not grow the client buffer without limit.
 const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 
+/// Upper bound on the accumulated `data:` bytes of one SSE frame. A stream that
+/// sends many short lines without a blank line must not grow the block buffer
+/// without limit even though every individual line stays under the line cap.
+const MAX_SSE_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
 /// Upstream change that first publishes lifecycle events on `/v1/events`.
 /// Kept in user-visible errors so an operator can identify a gateway that
 /// serves the route without the hook stream.
 const EVENTS_FEATURE_REFERENCE: &str = "Core #3055";
+
+/// Minimum gateway version that publishes lifecycle hooks on `/v1/events`.
+/// The bundled SDK (v0.22.5) predates that change and only forwards internal
+/// node events, so an HTTP/SSE handshake alone cannot prove compatibility.
+/// Operators running a custom build can opt out of this check (see
+/// [`ENV_ALLOW_UNVERSIONED_EVENTS_GATEWAY`]).
+const EVENTS_MIN_GATEWAY_VERSION: &str = "0.22.6";
 
 #[derive(Debug, Clone, clap::Args)]
 pub(crate) struct SetupArgs {
@@ -145,46 +157,80 @@ fn canonical_dcc_types(args: &SetupArgs) -> Result<Vec<String>> {
         .collect()
 }
 
+/// The shell a generated command is written for. Copy/paste commands are
+/// rendered for the host platform: POSIX shells use single quotes, Windows
+/// PowerShell uses single quotes with doubled apostrophes. `cmd.exe` cannot
+/// round-trip arbitrary paths and is deliberately not targeted; the generated
+/// command is labelled `powershell` so the reader knows which shell to use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandShell {
+    Posix,
+    PowerShell,
+}
+
+impl CommandShell {
+    fn for_host() -> Self {
+        if cfg!(windows) {
+            Self::PowerShell
+        } else {
+            Self::Posix
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Posix => "sh",
+            Self::PowerShell => "powershell",
+        }
+    }
+
+    /// Quote one argument. Safe characters are passed through; everything else
+    /// is wrapped in the target shell's single-quote form. POSIX escapes an
+    /// embedded apostrophe as `'\''`; PowerShell doubles it as `''`. Backticks,
+    /// dollar signs and other metacharacters are literal inside single quotes
+    /// in both shells, so this form cannot change the argument's meaning.
+    fn quote(self, value: &str) -> String {
+        if !value.is_empty()
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_./:=+@,".contains(&b))
+        {
+            return value.to_string();
+        }
+        match self {
+            Self::Posix => format!("'{}'", value.replace('\'', "'\\''")),
+            Self::PowerShell => format!("'{}'", value.replace('\'', "''")),
+        }
+    }
+}
+
 /// Build the apply command from the *actual* plan inputs so a user confirming
 /// a custom DCC path or `--no-buddy` can re-run exactly what was inspected.
 /// Every value is shell-quoted and the DCC type is one of a fixed allow-list,
 /// so copying the command cannot change its meaning.
-fn apply_command(args: &SetupArgs, dcc_types: &[String]) -> String {
+fn apply_command(args: &SetupArgs, dcc_types: &[String], shell: CommandShell) -> String {
     let mut command = String::from("dccmcp setup --yes");
     if args.no_buddy {
         command.push_str(" --no-buddy");
     }
     for dcc in dcc_types {
         command.push_str(" --dcc-type ");
-        command.push_str(&shell_quote(dcc));
+        command.push_str(&shell.quote(dcc));
     }
     for path in &args.paths {
         command.push_str(" --path ");
-        command.push_str(&shell_quote(&path.to_string_lossy()));
+        command.push_str(&shell.quote(&path.to_string_lossy()));
     }
     command
 }
 
-/// Quote a value for display in a generated shell command.
-fn shell_quote(value: &str) -> String {
-    if !value.is_empty()
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_./:=+@,".contains(&b))
-    {
-        value.to_string()
-    } else {
-        format!("'{}'", value.replace('\'', "'\\''"))
-    }
-}
-
 /// An install command that pins the discovered host path instead of relying
 /// on ambient discovery, so a custom DCC install survives into `--yes`.
-fn install_command(inst: &DccInstallation) -> String {
+fn install_command(inst: &DccInstallation, shell: CommandShell) -> String {
     format!(
         "dccmcp install --dcc-type {} --dcc-path {} --execute",
-        inst.dcc_type,
-        shell_quote(&inst.executable.to_string_lossy())
+        shell.quote(&inst.dcc_type),
+        shell.quote(&inst.executable.to_string_lossy())
     )
 }
 
@@ -228,20 +274,57 @@ fn install_targets(
         .collect()
 }
 
+/// Normalize a path for comparison. Discovery canonicalizes discovered
+/// executables, but `--path` roots arrive verbatim; they can be relative, pass
+/// through symlinks, or carry a Windows `\\?\` prefix and different casing.
+/// Resolving both sides to the same representation keeps a custom install from
+/// losing priority over a standard install discovered at a different spelling.
+fn comparable_path(path: &Path) -> String {
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let text = canonical.to_string_lossy();
+    let trimmed = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    // Normalize both separators so a `/`-separated root and a `\`-separated
+    // discovered path compare identically on Windows.
+    let normalized = trimmed.replace('\\', "/");
+    #[cfg(windows)]
+    {
+        normalized.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        normalized
+    }
+}
+
 /// Whether a discovered installation lives under one of the operator-provided
-/// `--path` roots.
+/// `--path` roots. A trailing separator prevents `/foo/bar` from matching a
+/// root of `/foo/bar2`.
 fn installation_in_custom_root(inst: &DccInstallation, paths: &[PathBuf]) -> bool {
-    paths.iter().any(|root| inst.executable.starts_with(root))
+    let executable = comparable_path(&inst.executable);
+    paths.iter().any(|root| {
+        let root = comparable_path(root);
+        executable == root || executable.starts_with(&format!("{root}/"))
+    })
 }
 
 pub(crate) async fn run_setup(args: SetupArgs) -> Result<SetupOutcome> {
     let env_get = |k: &str| std::env::var(k).ok();
     let headless = headless_reason(&env_get, in_container());
     let want_buddy = !args.no_buddy && headless.is_none();
+    let command_shell = CommandShell::for_host();
 
     // Validate before doing any work: arbitrary --dcc-type strings must never
     // reach a generated command or an install request.
     let dcc_types = canonical_dcc_types(&args)?;
+
+    // Resolve operator-provided scan roots once. Relative paths are resolved
+    // against the current directory and canonicalized so they compare equal to
+    // the canonicalized executables returned by discovery.
+    let search_roots: Vec<PathBuf> = args
+        .paths
+        .iter()
+        .map(|root| std::env::current_dir().unwrap_or_default().join(root))
+        .collect();
 
     // 1. Gateway / server binary.
     let gateway_before = crate::application::gateway_discovery::diagnose_gateway_bin(None);
@@ -259,8 +342,8 @@ pub(crate) async fn run_setup(args: SetupArgs) -> Result<SetupOutcome> {
     // 3. Locally installed DCC applications. Resolve one explicit target per
     // requested type so plan and apply cannot disagree on which host to use.
     let discovery =
-        crate::application::dcc_discovery::discover_dcc_installations(None, &args.paths);
-    let targets = install_targets(&dcc_types, &discovery.installations, &args.paths);
+        crate::application::dcc_discovery::discover_dcc_installations(None, &search_roots);
+    let targets = install_targets(&dcc_types, &discovery.installations, &search_roots);
     let mut dccs: Vec<Value> = Vec::new();
     for inst in &discovery.installations {
         let chosen = targets.iter().find(|target| {
@@ -276,7 +359,8 @@ pub(crate) async fn run_setup(args: SetupArgs) -> Result<SetupOutcome> {
             "executable": inst.executable,
             "selected": chosen.is_some(),
             "install_target": chosen.is_some(),
-            "install_command": install_command(inst),
+            "install_command": install_command(inst, command_shell),
+            "install_command_shell": command_shell.label(),
         }));
     }
 
@@ -293,7 +377,8 @@ pub(crate) async fn run_setup(args: SetupArgs) -> Result<SetupOutcome> {
                 "dcc_installations": dccs,
                 "next": {
                     "code": "confirm_with_user",
-                    "apply_command": apply_command(&args, &dcc_types),
+                    "apply_command": apply_command(&args, &dcc_types, command_shell),
+                    "apply_command_shell": command_shell.label(),
                     "install_targets": targets,
                 },
             }),
@@ -426,6 +511,51 @@ fn events_url(base_url: &str, topics: Option<&str>) -> Result<String> {
     Ok(url.to_string())
 }
 
+/// Environment override for operators running a custom or pre-release gateway
+/// that is known to publish lifecycle events but cannot be version-checked.
+const ENV_ALLOW_UNVERSIONED_EVENTS_GATEWAY: &str = "DCC_MCP_ALLOW_UNVERSIONED_EVENTS_GATEWAY";
+
+/// Read the gateway version from its public OpenAPI document. The version is
+/// reported by every released gateway, so it lets us reject a known-incompatible
+/// one before it silently serves an empty hook stream. A missing/unparseable
+/// version is not treated as incompatible — the SSE handshake still applies —
+/// but an explicitly older version is.
+async fn gateway_version(client: &reqwest::Client, base_url: &str) -> Option<semver::Version> {
+    let url = format!("{}/v1/openapi.json", base_url.trim_end_matches('/'));
+    let response = client
+        .get(&url)
+        .send()
+        .await
+        .ok()
+        .filter(|r| r.status().is_success())?;
+    let doc: Value = response.json().await.ok()?;
+    let raw = doc.get("info")?.get("version")?.as_str()?;
+    semver::Version::parse(raw.trim().trim_start_matches('v')).ok()
+}
+
+/// Reject a gateway known not to publish lifecycle events on `/v1/events`.
+/// Gateways older than [`EVENTS_MIN_GATEWAY_VERSION`](self) serve the SSE route
+/// but only forward internal node events; an HTTP 200 with a text/event-stream
+/// content type cannot distinguish them from a compatible gateway.
+async fn ensure_events_gateway(client: &reqwest::Client, base_url: &str) -> Result<()> {
+    let allow_unversioned = std::env::var(ENV_ALLOW_UNVERSIONED_EVENTS_GATEWAY)
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if allow_unversioned {
+        return Ok(());
+    }
+    let minimum = semver::Version::parse(EVENTS_MIN_GATEWAY_VERSION).expect("valid floor");
+    if let Some(version) = gateway_version(client, base_url).await
+        && version < minimum
+    {
+        bail!(
+            "gateway {version} does not publish lifecycle events on /v1/events; \
+             a gateway >= {EVENTS_MIN_GATEWAY_VERSION} with {EVENTS_FEATURE_REFERENCE} is required"
+        );
+    }
+    Ok(())
+}
+
 /// Verify the live endpoint is the lifecycle event stream before consuming it.
 /// Older gateways expose either no route or a route without hook subscriptions;
 /// both must fail explicitly rather than silently yielding an empty stream.
@@ -463,6 +593,10 @@ struct SseLineDecoder {
     // Block state lives on the decoder so a message can span chunk boundaries.
     block_event: Option<String>,
     block_data: Vec<String>,
+    // Bytes accumulated by `data:` lines in the current frame, reset on the
+    // blank line that terminates it. Bounds short-line floods that no
+    // per-event `--limit` could ever stop.
+    block_data_bytes: usize,
 }
 
 impl SseLineDecoder {
@@ -481,6 +615,7 @@ impl SseLineDecoder {
             }
             let line = String::from_utf8(raw).context("event stream line is not valid UTF-8")?;
             if line.is_empty() {
+                self.block_data_bytes = 0;
                 if let Some(data) = join_data(&mut self.block_data) {
                     messages.push(SseMessage {
                         event: self.block_event.take(),
@@ -494,6 +629,14 @@ impl SseLineDecoder {
             if let Some(name) = line.strip_prefix("event:") {
                 self.block_event = Some(name.trim().to_string());
             } else if line.starts_with("data:") {
+                let line_bytes = line.len();
+                self.block_data_bytes = self
+                    .block_data_bytes
+                    .checked_add(line_bytes)
+                    .filter(|total| *total <= MAX_SSE_FRAME_BYTES)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("SSE frame data exceeds {MAX_SSE_FRAME_BYTES} bytes")
+                    })?;
                 self.block_data.push(line.to_string());
             }
             // Comment (`: ...`) and other fields are ignored.
@@ -539,6 +682,7 @@ pub(crate) async fn run_events(base_url: &str, args: &EventsArgs) -> Result<i32>
     // names cannot drop matching events before we see them.
     let url = events_url(base_url, gateway_topics(args.topics.as_deref()).as_deref())?;
     let client = reqwest::Client::builder().build()?;
+    ensure_events_gateway(&client, base_url).await?;
     let response = client
         .get(&url)
         .header("accept", "text/event-stream")
@@ -565,18 +709,20 @@ pub(crate) async fn run_events(base_url: &str, args: &EventsArgs) -> Result<i32>
     {
         for message in decoder.push(&chunk)? {
             let payload = message.data.as_str();
-            if !payload.starts_with('{') {
+            if !payload.trim_start().starts_with('{') {
                 continue;
             }
-            let parsed = serde_json::from_str::<Value>(payload).ok();
+            // Only successfully parsed JSON is emitted, and always as a single
+            // compact line. A frame may carry several `data:` lines joined by
+            // newlines; writing the raw payload would break the NDJSON contract
+            // into invalid records. Malformed records are skipped, never echoed.
+            let Ok(parsed) = serde_json::from_str::<Value>(payload) else {
+                continue;
+            };
             let topic = parsed
-                .as_ref()
-                .and_then(|event| {
-                    event
-                        .get("topic")
-                        .or_else(|| event.get("type"))
-                        .and_then(Value::as_str)
-                })
+                .get("topic")
+                .or_else(|| parsed.get("type"))
+                .and_then(Value::as_str)
                 // `event: lag` (and other control messages) carry no topic, so
                 // fall back to the SSE event name before applying the filter.
                 .or(message.event.as_deref())
@@ -584,8 +730,9 @@ pub(crate) async fn run_events(base_url: &str, args: &EventsArgs) -> Result<i32>
             if !topic_allowed(&filter, topic) {
                 continue;
             }
+            let compact = serde_json::to_string(&parsed)?;
             let mut out = stdout.lock();
-            writeln!(out, "{payload}")?;
+            writeln!(out, "{compact}")?;
             out.flush()?;
             count += 1;
             if args.limit > 0 && count >= args.limit {
@@ -679,6 +826,32 @@ mod tests {
     }
 
     #[test]
+    fn decoder_bounds_accumulated_frame_data() {
+        // Many short `data:` lines never breach the per-line cap, but the whole
+        // frame must still be bounded because no event is emitted until a blank
+        // line terminates it.
+        let mut decoder = SseLineDecoder::default();
+        let line = "data: xxxxxxxxxxxx\n";
+        // `block_data_bytes` counts the full `data:` line without its newline.
+        let bytes_per_line = line.len() - 1;
+        let repeats = MAX_SSE_FRAME_BYTES / bytes_per_line + 2;
+        let stream = line.repeat(repeats);
+        let err = decoder.push(stream.as_bytes()).unwrap_err();
+        assert!(err.to_string().contains("SSE frame data exceeds"));
+    }
+
+    #[test]
+    fn decoder_resets_frame_data_after_blank_line() {
+        let mut decoder = SseLineDecoder::default();
+        let frame = "data: abc\ndata: def\n\ndata: ghi\n\n";
+        let decoded = decoder.push(frame.as_bytes()).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].data, "abc\ndef");
+        assert_eq!(decoded[1].data, "ghi");
+        assert_eq!(decoder.block_data_bytes, 0);
+    }
+
+    #[test]
     fn topic_filter_matches_gateway_semantics() {
         let filter = parse_topics(Some("skill.*,tool.failed"));
         assert!(topic_allowed(&filter, "skill.loaded"));
@@ -736,7 +909,11 @@ mod tests {
             python: None,
             source: "extra_root".into(),
         };
-        assert!(install_command(&inst).contains("--dcc-path '/opt/maya 2026/bin/maya'"));
+        let shell = CommandShell::for_host();
+        assert!(install_command(&inst, shell).contains(&format!(
+            "--dcc-path {}",
+            shell.quote("/opt/maya 2026/bin/maya")
+        )));
         let args = SetupArgs {
             yes: false,
             no_buddy: true,
@@ -744,10 +921,30 @@ mod tests {
             paths: vec![PathBuf::from("/opt/maya 2026")],
         };
         let types = canonical_dcc_types(&args).unwrap();
-        let command = apply_command(&args, &types);
+        let command = apply_command(&args, &types, shell);
         assert!(command.contains("--dcc-type maya"));
-        assert!(command.contains("--path '/opt/maya 2026'"));
+        assert!(command.contains(&format!("--path {}", shell.quote("/opt/maya 2026"))));
         assert!(command.contains("--no-buddy"));
+    }
+
+    #[test]
+    fn powershell_quote_handles_apostrophe_in_path() {
+        // A Windows path containing an apostrophe must stay a single argument
+        // under PowerShell; POSIX single-quote escaping breaks it there.
+        let value = "C:\\Program Files\\O'Brien\\maya.exe";
+        let quoted = CommandShell::PowerShell.quote(value);
+        assert_eq!(quoted, "'C:\\Program Files\\O''Brien\\maya.exe'");
+        assert!(
+            !quoted.contains("'\\''"),
+            "POSIX escape leaked into PowerShell"
+        );
+    }
+
+    #[test]
+    fn posix_quote_handles_apostrophe_in_path() {
+        let value = "/opt/O'Brien/maya";
+        let quoted = CommandShell::Posix.quote(value);
+        assert_eq!(quoted, "'/opt/O'\\''Brien/maya'");
     }
 
     #[test]
