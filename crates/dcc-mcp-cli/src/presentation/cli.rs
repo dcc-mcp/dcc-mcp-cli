@@ -628,17 +628,36 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                     .transpose()?;
                 let meta = attach_agent_session_id(meta, agent_session_id.as_deref())?;
                 let request_timeout = Duration::from_secs(effective_timeout.max(1));
-                if dcc_type
-                    .as_deref()
-                    .is_some_and(|dcc| dcc.eq_ignore_ascii_case("cua"))
-                {
-                    crate::application::cua::call_mcp_tool(
+                let direct_cua = crate::application::cua::direct_route_allowed(
+                    dcc_type.as_deref(),
+                    gateway_target.is_local(),
+                    require_gateway,
+                    instance_id.as_deref(),
+                    transport == crate::application::client::TransportMode::Rest,
+                );
+                let cua_result = if direct_cua {
+                    match crate::application::cua::call_mcp_tool(
                         &tool_slug,
-                        arguments,
+                        arguments.clone(),
+                        meta.clone(),
+                        agent_session_id.clone(),
+                        false,
                         request_timeout,
                         non_interactive,
                     )
                     .await?
+                    {
+                        crate::application::cua::CuaCall::Handled(value) => Some(value),
+                        crate::application::cua::CuaCall::Unsupported(reason) => {
+                            let _ = writer.diagnostic(&reason);
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some(value) = cua_result {
+                    value
                 } else if wait {
                     let mut progress = JobProgressReporter::default();
                     control

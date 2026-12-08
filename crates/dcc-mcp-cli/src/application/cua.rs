@@ -7,11 +7,20 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 const CUA_BINARY_ENV: &str = "DCC_MCP_CUA_BINARY";
 const CUA_BINARY_NAME: &str = "dcc-cua";
 const CUA_INSTALL_DIR_ENV: &str = "DCC_MCP_INSTALL_DIR";
 const CUA_MCP_DISCOVERY_ENV: &str = "DCC_CUA_MCP_DISCOVERY_PATH";
+/// Environment override for the logical session reused across CLI invocations.
+pub(crate) const CUA_SESSION_ENV: &str = "DCC_MCP_CUA_SESSION_ID";
+/// Minimum dcc-cua release whose resident host exposes the Streamable HTTP
+/// `/mcp` endpoint. The stable v1.25.0 binary does not provide it yet.
+const MIN_MCP_HTTP_VERSION: &str = "1.26.0";
+const MCP_HOST_START_TIMEOUT: Duration = Duration::from_secs(4);
+const MCP_HEALTH_TIMEOUT: Duration = Duration::from_millis(350);
+const MCP_SESSION_TEARDOWN_TIMEOUT: Duration = Duration::from_millis(250);
 pub(crate) const CUA_INSTALL_GUIDANCE_CMD: &str = "dccmcp components ensure dcc-cua --yes";
 
 /// Discovery record written by `dcc-cua host` for its embedded Streamable HTTP `/mcp` server.
@@ -25,6 +34,17 @@ pub struct CuaMcpDiscovery {
     pub url: String,
     pub health_url: String,
     pub endpoint: String,
+}
+
+/// Result of a CUA tool call through the shared-host route.
+///
+/// `Unsupported` means the installed dcc-cua cannot serve the HTTP `/mcp`
+/// endpoint, so the CLI should fall back to the normal gateway control-plane
+/// route instead of failing after a readiness timeout.
+#[derive(Debug)]
+pub enum CuaCall {
+    Handled(Value),
+    Unsupported(String),
 }
 
 /// Resolve and execute the independently released dcc-cua runtime.
@@ -52,6 +72,25 @@ pub fn run(args: &[OsString]) -> anyhow::Result<i32> {
     Ok(status.code().unwrap_or(1))
 }
 
+/// Whether the zero-config direct CUA route may be used. Auto-discovery is
+/// limited to calls with no explicit gateway/profile, no `--require-gateway`,
+/// no explicit instance target, and no strict REST transport. Any explicit
+/// routing constraint must stay on the normal control-plane path so that
+/// gateway attribution and target selection are preserved.
+pub(crate) fn direct_route_allowed(
+    dcc_type: Option<&str>,
+    gateway_is_local: bool,
+    require_gateway: bool,
+    instance_id: Option<&str>,
+    transport_is_rest: bool,
+) -> bool {
+    dcc_type.is_some_and(|dcc| dcc.eq_ignore_ascii_case("cua"))
+        && gateway_is_local
+        && !require_gateway
+        && instance_id.is_none()
+        && !transport_is_rest
+}
+
 /// Resolve the default path of `dcc-cua host`'s HTTP `/mcp` discovery file
 /// (`<home>/.dcc-mcp/cua-mcp.json`, or `DCC_CUA_MCP_DISCOVERY_PATH`).
 pub fn default_mcp_discovery_path() -> Option<PathBuf> {
@@ -70,96 +109,165 @@ pub fn default_mcp_discovery_path() -> Option<PathBuf> {
     Some(home.join(".dcc-mcp").join("cua-mcp.json"))
 }
 
-/// Read `cua-mcp.json` and verify `/health` responds `200 OK`.
-pub async fn discover_live_mcp_endpoint(client: &reqwest::Client) -> Option<CuaMcpDiscovery> {
+/// Whether `version` is a dcc-cua release that embeds the HTTP `/mcp` endpoint.
+pub(crate) fn supports_mcp_http(version: &str) -> bool {
+    let Ok(parsed) = semver::Version::parse(version.trim()) else {
+        return false;
+    };
+    let Ok(minimum) = semver::Version::parse(MIN_MCP_HTTP_VERSION) else {
+        return false;
+    };
+    parsed >= minimum
+}
+
+/// Read the installed dcc-cua version via `dcc-cua --version` (for example
+/// `dcc-cua 1.25.0`). Used to refuse the HTTP route early on old releases that
+/// would otherwise be spawned and then time out without ever serving `/mcp`.
+fn installed_version(executable: &Path) -> Option<semver::Version> {
+    let output = Command::new(executable).arg("--version").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.split_whitespace()
+        .filter_map(|token| semver::Version::parse(token.trim_start_matches('v')).ok())
+        .next()
+}
+
+/// Actionable guidance when the installed host cannot serve the HTTP route.
+fn unsupported_message(version: Option<&str>) -> String {
+    let seen = version.unwrap_or("unknown");
+    format!(
+        "installed dcc-cua {seen} cannot serve the shared HTTP /mcp endpoint (requires >= {MIN_MCP_HTTP_VERSION}); using the normal gateway route for this call. Upgrade with `{CUA_INSTALL_GUIDANCE_CMD}` to enable zero-config CUA calls."
+    )
+}
+
+/// Read `cua-mcp.json`, verify `/health` responds `200 OK`, and check that the
+/// responding host advertises a version capable of serving HTTP `/mcp`.
+async fn discover_live_mcp_endpoint(client: &reqwest::Client) -> Option<CuaMcpDiscovery> {
     let path = default_mcp_discovery_path()?;
     let bytes = std::fs::read(&path).ok()?;
     let record: CuaMcpDiscovery = serde_json::from_slice(&bytes).ok()?;
     let resp = client
         .get(&record.health_url)
-        .timeout(Duration::from_millis(350))
+        .timeout(MCP_HEALTH_TIMEOUT)
         .send()
         .await
         .ok()?;
-    resp.status().is_success().then_some(record)
+    if !resp.status().is_success() || !supports_mcp_http(&record.version) {
+        return None;
+    }
+    Some(record)
 }
 
-/// Ensure the single resident `dcc-cua host` HTTP `/mcp` endpoint is live,
-/// spawning `dcc-cua host` silently if installed (or guiding interactive install
-/// if missing), then invoke `tool_name` over Streamable HTTP JSON-RPC.
-pub async fn call_mcp_tool(
+/// Seed of the logical MCP session reused across CLI invocations: explicit
+/// `--agent-session-id`, then `DCC_MCP_CUA_SESSION_ID`, then the call metadata's
+/// `agent_context.session_id`. `None` means an ephemeral call session.
+fn session_seed(meta: Option<&Value>, explicit: Option<&str>) -> Option<String> {
+    explicit
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var_os(CUA_SESSION_ENV)
+                .map(|value| value.to_string_lossy().trim().to_owned())
+                .filter(|value| !value.is_empty())
+        })
+        .or_else(|| {
+            meta.and_then(|value| {
+                value
+                    .get("agent_context")
+                    .and_then(|context| context.get("session_id"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::to_owned)
+            .filter(|value| !value.is_empty())
+        })
+}
+
+/// Derive a stable, header-safe MCP session id from a logical session seed.
+/// Hashing keeps arbitrary user ids bounded and valid as an HTTP header value.
+fn derived_session_id(seed: &str) -> String {
+    let digest = Sha256::digest(seed.as_bytes());
+    let value = digest
+        .iter()
+        .take(8)
+        .fold(0u64, |acc, byte| (acc << 8) | u64::from(*byte));
+    format!("cli-{value:016x}")
+}
+
+/// Build the JSON-RPC `tools/call` params, forwarding call metadata as
+/// `params._meta` so attribution survives the CUA route.
+fn call_params(tool_name: &str, arguments: Value, meta: Option<Value>) -> Value {
+    let mut params = json!({ "name": tool_name, "arguments": arguments });
+    if let Some(meta) = meta {
+        params["_meta"] = meta;
+    }
+    params
+}
+
+/// Dispatch a tool call to a known MCP endpoint over Streamable HTTP.
+///
+/// The session id is reused from a logical seed so a task started by one CLI
+/// command can be continued by the next; it is not deleted after a successful
+/// call because `start_task` returns a task id for later commands. On a failed
+/// send/decode, an ephemeral session is best-effort released while the original
+/// error is preserved.
+async fn call_mcp_tool_at(
+    endpoint: &str,
     tool_name: &str,
     arguments: Value,
+    meta: Option<Value>,
+    session_id: String,
+    end_session: bool,
     timeout: Duration,
-    non_interactive: bool,
 ) -> anyhow::Result<Value> {
     let client = reqwest::Client::builder()
-        .timeout(timeout.max(Duration::from_secs(5)))
+        .timeout(Duration::from_secs(30))
         .build()?;
-    let record = ensure_live_mcp_endpoint(&client, non_interactive).await?;
-
-    // 1. Initialize an HTTP MCP session on the shared resident host.
-    let init_resp = client
-        .post(&record.url)
+    let params = call_params(tool_name, arguments, meta);
+    let sent = client
+        .post(endpoint)
+        .header("Mcp-Session-Id", &session_id)
         .json(&json!({
             "jsonrpc": "2.0",
             "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "clientInfo": {
-                    "name": "dccmcp-cli",
-                    "version": env!("CARGO_PKG_VERSION")
-                }
-            }
+            "method": "tools/call",
+            "params": params,
         }))
+        // Apply the caller's timeout verbatim: do not raise short budgets.
+        .timeout(timeout)
         .send()
-        .await
-        .with_context(|| format!("failed to initialize dcc-cua host MCP at {}", record.url))?;
-    let session_id = init_resp
-        .headers()
-        .get("mcp-session-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
+        .await;
 
-    // 2. Dispatch tools/call to the shared resident host.
-    let mut req = client.post(&record.url).json(&json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/call",
-        "params": {
-            "name": tool_name,
-            "arguments": arguments
+    let response = match sent {
+        Ok(response) => response,
+        Err(error) => {
+            // A failed send may have created an upstream session; release it
+            // without masking the original error so slot 64 is not leaked.
+            delete_session(&client, endpoint, &session_id).await;
+            return Err(error)
+                .with_context(|| format!("failed to call {tool_name} on dcc-cua host {endpoint}"));
         }
-    }));
-    if let Some(ref sid) = session_id {
-        req = req.header("Mcp-Session-Id", sid);
-    }
-    let resp = req
-        .send()
-        .await
-        .with_context(|| format!("failed to call {tool_name} on dcc-cua host {}", record.url))?;
-    let body: Value = resp
-        .json()
-        .await
-        .context("dcc-cua host returned non-JSON MCP response")?;
+    };
+    let body: Value = match response.json().await {
+        Ok(body) => body,
+        Err(error) => {
+            delete_session(&client, endpoint, &session_id).await;
+            return Err(error).context("dcc-cua host returned non-JSON MCP response");
+        }
+    };
 
-    // 3. Best-effort session cleanup so short-lived CLI calls don't accumulate sessions.
-    if let Some(ref sid) = session_id {
-        let _ = client
-            .delete(&record.url)
-            .header("Mcp-Session-Id", sid)
-            .timeout(Duration::from_millis(250))
-            .send()
-            .await;
+    if end_session {
+        // Explicit teardown only — never implicitly close a task-bound session.
+        delete_session(&client, endpoint, &session_id).await;
     }
 
     if let Some(err) = body.get("error") {
         return Ok(json!({
             "ok": false,
             "dcc_type": "cua",
-            "endpoint": record.url,
+            "endpoint": endpoint,
             "error": err,
         }));
     }
@@ -171,32 +279,95 @@ pub async fn call_mcp_tool(
     Ok(json!({
         "ok": !is_error,
         "dcc_type": "cua",
-        "endpoint": record.url,
+        "endpoint": endpoint,
         "result": result,
     }))
 }
 
+/// Best-effort MCP session teardown. Upstream bounds session slots (64), so an
+/// explicit end must release them; failures are reported but never mask the
+/// original call result or error.
+async fn delete_session(client: &reqwest::Client, endpoint: &str, session_id: &str) {
+    if let Err(error) = client
+        .delete(endpoint)
+        .header("Mcp-Session-Id", session_id)
+        .timeout(MCP_SESSION_TEARDOWN_TIMEOUT)
+        .send()
+        .await
+    {
+        let _ = std::io::stderr().write_all(
+            format!("warning: failed to tear down dcc-cua session: {error}\n").as_bytes(),
+        );
+    }
+}
+
+/// Ensure a compatible resident `dcc-cua host` HTTP `/mcp` endpoint is live,
+/// spawning the host silently if installed. If the installed binary predates
+/// the HTTP endpoint, return `Unsupported` so the caller can use the gateway.
 async fn ensure_live_mcp_endpoint(
     client: &reqwest::Client,
     non_interactive: bool,
-) -> anyhow::Result<CuaMcpDiscovery> {
+) -> Result<CuaMcpDiscovery, String> {
     if let Some(record) = discover_live_mcp_endpoint(client).await {
         return Ok(record);
     }
-    let executable = resolve_or_guide_install(non_interactive).await?;
-    spawn_host_detached(&executable)?;
+    let executable = resolve_or_guide_install(non_interactive)
+        .await
+        .map_err(|error| error.to_string())?;
+    if let Some(version) = installed_version(&executable)
+        && !supports_mcp_http(&version.to_string())
+    {
+        return Err(unsupported_message(Some(&version.to_string())));
+    }
+    spawn_host_detached(&executable).map_err(|error| error.to_string())?;
 
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + MCP_HOST_START_TIMEOUT;
     while Instant::now() < deadline {
         if let Some(record) = discover_live_mcp_endpoint(client).await {
             return Ok(record);
         }
         tokio::time::sleep(Duration::from_millis(75)).await;
     }
-    anyhow::bail!(
-        "dcc-cua host was launched ({}) but its HTTP /mcp endpoint did not become ready within 4s",
-        executable.display()
+    Err(unsupported_message(None))
+}
+
+/// Invoke a tool on the shared resident dcc-cua host over Streamable HTTP.
+///
+/// `meta` is forwarded as `params._meta`. `session_seed` (typically the agent
+/// session id) binds this call to a logical task that later commands can
+/// continue; `end_session` explicitly tears the session down when the task is
+/// finished. Host readiness and the call itself use separate time budgets.
+pub(crate) async fn call_mcp_tool(
+    tool_name: &str,
+    arguments: Value,
+    meta: Option<Value>,
+    logical_session: Option<String>,
+    end_session: bool,
+    timeout: Duration,
+    non_interactive: bool,
+) -> anyhow::Result<CuaCall> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let record = match ensure_live_mcp_endpoint(&client, non_interactive).await {
+        Ok(record) => record,
+        Err(reason) => return Ok(CuaCall::Unsupported(reason)),
+    };
+    let session_id = match session_seed(meta.as_ref(), logical_session.as_deref()) {
+        Some(seed) => derived_session_id(&seed),
+        None => format!("cli-{}", uuid::Uuid::new_v4()),
+    };
+    let value = call_mcp_tool_at(
+        &record.url,
+        tool_name,
+        arguments,
+        meta,
+        session_id,
+        end_session,
+        timeout,
     )
+    .await?;
+    Ok(CuaCall::Handled(value))
 }
 
 fn spawn_host_detached(executable: &Path) -> anyhow::Result<()> {
@@ -410,6 +581,11 @@ fn versioned_installation() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::Router;
+    use axum::extract::Request;
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use std::sync::{Arc, Mutex};
     use tempfile::tempdir;
 
     #[test]
@@ -458,5 +634,133 @@ mod tests {
         let error = resolve_binary_from(Some(missing.as_os_str()), None, None, None).unwrap_err();
         let message = error.to_string();
         assert!(message.contains("DCC_MCP_CUA_BINARY does not name a file"));
+    }
+
+    #[test]
+    fn direct_route_is_limited_to_unconstrained_local_cua_calls() {
+        assert!(direct_route_allowed(Some("CUA"), true, false, None, false));
+        assert!(!direct_route_allowed(
+            Some("cua"),
+            false,
+            false,
+            None,
+            false
+        ));
+        assert!(!direct_route_allowed(Some("cua"), true, true, None, false));
+        assert!(!direct_route_allowed(
+            Some("cua"),
+            true,
+            false,
+            Some("instance-1"),
+            false
+        ));
+        assert!(!direct_route_allowed(Some("cua"), true, false, None, true));
+        assert!(!direct_route_allowed(
+            Some("maya"),
+            true,
+            false,
+            None,
+            false
+        ));
+        assert!(!direct_route_allowed(None, true, false, None, false));
+    }
+
+    #[test]
+    fn version_gate_requires_http_capable_release() {
+        assert!(!supports_mcp_http("1.25.0"));
+        assert!(!supports_mcp_http("not-a-version"));
+        assert!(supports_mcp_http("1.26.0"));
+        assert!(supports_mcp_http("1.27.0"));
+    }
+
+    #[test]
+    fn session_seed_is_stable_for_the_same_logical_session() {
+        let meta = json!({"agent_context": {"session_id": "task-42"}});
+        let first = session_seed(Some(&meta), None).unwrap();
+        let second = session_seed(Some(&meta), None).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(derived_session_id(&first), derived_session_id(&second));
+        assert!(derived_session_id(&first).starts_with("cli-"));
+    }
+
+    #[test]
+    fn explicit_session_seed_wins_over_metadata() {
+        let meta = json!({"agent_context": {"session_id": "task-42"}});
+        assert_eq!(
+            session_seed(Some(&meta), Some("explicit")).as_deref(),
+            Some("explicit")
+        );
+        assert_eq!(
+            derived_session_id("explicit"),
+            derived_session_id("explicit")
+        );
+        assert_ne!(derived_session_id("explicit"), derived_session_id("other"));
+    }
+
+    #[test]
+    fn call_params_forward_metadata_as_meta() {
+        let meta = json!({"agent_context": {"session_id": "task-42"}});
+        let params = call_params("start_task", json!({"task_id": "abc"}), Some(meta.clone()));
+        assert_eq!(params["name"], "start_task");
+        assert_eq!(params["arguments"]["task_id"], "abc");
+        assert_eq!(params["_meta"], meta);
+
+        let without = call_params("ping", json!({}), None);
+        assert!(without.get("_meta").is_none());
+    }
+
+    #[tokio::test]
+    async fn call_forwards_session_and_meta_without_closing_it() {
+        let seen: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&seen);
+        let app = Router::new().route(
+            "/mcp",
+            post(move |request: Request| {
+                let captured = Arc::clone(&captured);
+                async move {
+                    let session = request
+                        .headers()
+                        .get("mcp-session-id")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    let body = axum::body::to_bytes(request.into_body(), 64 * 1024)
+                        .await
+                        .unwrap();
+                    let payload: Value = serde_json::from_slice(&body).unwrap();
+                    captured.lock().unwrap().push((session.clone(), payload));
+                    (
+                        [("mcp-session-id", session.as_str())],
+                        axum::Json(json!({"jsonrpc": "2.0", "id": 1, "result": {"ok": true}})),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let endpoint = format!("http://{addr}/mcp");
+
+        let result = call_mcp_tool_at(
+            &endpoint,
+            "start_task",
+            json!({"task_id": "task-1"}),
+            Some(json!({"agent_context": {"session_id": "task-42"}})),
+            derived_session_id("task-42"),
+            false,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["ok"], true);
+
+        let captured = seen.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].0, derived_session_id("task-42"));
+        assert_eq!(
+            captured[0].1["params"]["_meta"]["agent_context"]["session_id"],
+            "task-42"
+        );
     }
 }
