@@ -70,3 +70,4 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage
 
 [build-dependencies]
 toml = "1"
+winresource = { version = "0.1.34", default-features = false }

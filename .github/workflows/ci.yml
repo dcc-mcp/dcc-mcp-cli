@@ -71,3 +71,10 @@ jobs:
           grep -E '(^| )host-install-consent-gate exercised baseline=missing$' host-consent.log
       - name: Verify command names
         run: vx just smoke ${{ matrix.target }}
+      - name: Verify both Windows commands embed the Client artwork
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          vx python scripts/release/verify_windows_artwork.py \
+            target/x86_64-pc-windows-msvc/debug/dccmcp.exe \
+            target/x86_64-pc-windows-msvc/debug/dcc-mcp-cli.exe
