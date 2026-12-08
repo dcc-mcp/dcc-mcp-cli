@@ -4,6 +4,8 @@
 //! every hook short-circuits on a relaxed atomic load (`< 2 ns` no-op)
 //! without allocating strings or `TargetRef` payloads.
 
+use std::sync::OnceLock;
+
 use dcc_buddy_client::BuddyClient;
 use dcc_buddy_protocol::{BuddyEvent, BuddyStatus, OravPhase, TargetRef};
 use serde_json::Value;
@@ -11,7 +13,22 @@ use serde_json::Value;
 const DEFAULT_CLI_SESSION_ID: &str = "dccmcp-cli";
 
 pub(crate) fn global_client() -> &'static BuddyClient {
-    BuddyClient::global()
+    static NOOP: OnceLock<BuddyClient> = OnceLock::new();
+    static SUPPRESSED: OnceLock<bool> = OnceLock::new();
+    let suppressed = *SUPPRESSED
+        .get_or_init(|| sidecarkit::evaluate_suppression(Some("DCC_BUDDY")).is_suppressed());
+    if suppressed {
+        NOOP.get_or_init(BuddyClient::noop)
+    } else {
+        BuddyClient::global()
+    }
+}
+
+/// Diagnostic summary of whether `dcc-buddy` presence is active or auto-suppressed
+/// (e.g. inside CI, `pytest`, `cargo test`, or `playwright`) via `sidecarkit`.
+#[allow(dead_code)]
+pub(crate) fn buddy_suppression_summary() -> String {
+    sidecarkit::evaluate_suppression(Some("DCC_BUDDY")).summary()
 }
 
 #[inline(always)]
@@ -354,5 +371,15 @@ pub(crate) mod test_support {
                 },
             )
             .collect()
+    }
+
+    #[test]
+    fn global_client_auto_suppresses_inside_cargo_test() {
+        let client = super::global_client();
+        assert!(
+            !client.is_connected(),
+            "sidecarkit test_guard must suppress global_client inside cargo test"
+        );
+        assert!(super::buddy_suppression_summary().contains("allow_ui=false"));
     }
 }
