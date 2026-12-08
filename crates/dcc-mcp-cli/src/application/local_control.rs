@@ -121,6 +121,7 @@ pub(crate) async fn search_local_inner(
         .filter(|value| !value.is_empty())
         .map(str::to_string);
 
+    let mut catalog_scan_truncated = false;
     for entry in &entries {
         let payload = if let Some(query) = query.as_deref() {
             search_entry_with_query(entry, query, limit).await?
@@ -135,6 +136,10 @@ pub(crate) async fn search_local_inner(
             })?;
             json!({ "tools": tools })
         };
+        catalog_scan_truncated |= payload
+            .get("catalog_scan_truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         extend_tool_hits(&mut hits, entry, &payload);
         extend_skill_hits(&mut hits, entry, &payload);
         if hits.len() >= limit {
@@ -149,6 +154,9 @@ pub(crate) async fn search_local_inner(
         "source": "local_mcp",
         "registry_dir": registry_dir,
         "query": request.query,
+        // A bounded catalog scan stopped with unread pages: results may be
+        // incomplete. Callers must not treat an empty hit list as complete.
+        "truncated": catalog_scan_truncated,
     }))
 }
 
@@ -266,7 +274,9 @@ async fn merge_candidates_for_dcc(
     query: &str,
     dcc_type: &str,
     payload: &mut Value,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
+    // Whether the bounded `list_skills` recall scan stopped with pages left.
+    let mut catalog_scan_truncated = false;
     // `any` covers universally compatible skills; empty DCC is handled by the
     // relevance-ranked `search_skills` call below.
     for dcc in [dcc_type, "any"] {
@@ -335,7 +345,8 @@ async fn merge_candidates_for_dcc(
         "tool_count"
     ]);
     let mut offset: u64 = 0;
-    for _ in 0..LIST_SKILLS_MAX_PAGES {
+    let mut pages_read = 0usize;
+    while pages_read < LIST_SKILLS_MAX_PAGES {
         let result = match mcp_call_tool(
             target_url,
             "list_skills",
@@ -351,6 +362,7 @@ async fn merge_candidates_for_dcc(
             Ok(result) if !tool_result_is_error(&result) => result,
             _ => break,
         };
+        pages_read += 1;
         let skill_payload = call_result_payload(&result).unwrap_or(result);
         if let Some(skills) = skill_payload.get("skills").and_then(Value::as_array) {
             let converted: Vec<Value> = skills
@@ -362,11 +374,18 @@ async fn merge_candidates_for_dcc(
             merge_skill_candidates(payload, &json!({ "skill_candidates": converted }));
         }
         match skill_payload.get("next_offset").and_then(Value::as_u64) {
-            Some(next) if next > offset => offset = next,
+            Some(next) if next > offset => {
+                offset = next;
+                if pages_read == LIST_SKILLS_MAX_PAGES {
+                    // The catalog still has rows we did not scan; surface
+                    // this instead of silently returning an empty result.
+                    catalog_scan_truncated = true;
+                }
+            }
             _ => break,
         }
     }
-    Ok(())
+    Ok(catalog_scan_truncated)
 }
 
 const CORE_META_TOOLS: &[&str] = &[
@@ -431,7 +450,12 @@ async fn search_entry_with_query(
                 // fully consumed by other DCCs before a compatible generic
                 // skill appears. Query each relevant shard separately, then
                 // union by skill name before applying DCC compatibility.
-                merge_candidates_for_dcc(&target_url, query, &entry.dcc_type, &mut payload).await?;
+                let catalog_truncated =
+                    merge_candidates_for_dcc(&target_url, query, &entry.dcc_type, &mut payload)
+                        .await?;
+                if catalog_truncated && let Some(obj) = payload.as_object_mut() {
+                    obj.insert("catalog_scan_truncated".to_string(), json!(true));
+                }
             }
             if let Some(discovery_url) = local_instance::discovery_mcp_url(entry)
                 && let Ok(tools) = list_mcp_tools(&discovery_url).await
@@ -550,11 +574,12 @@ fn tool_skill_binding(tool: &Value) -> Option<String> {
 ///
 /// Core's `tools/list` may emit a skill action under a bare name, while
 /// `search_tools` reports its registered `<skill>__<action>` name. Collapse
-/// only when the bare row explicitly declares the owning skill — Core does
-/// not attach `skill_name` to every bare alias, so an unbound bare name can
-/// be an independent standalone action (`paint_layer`) even when a registered
-/// `custom__paint_layer` ends in the same bare name. Exact wire names and
-/// explicit, matching bindings are the only safe identity signals.
+/// only when the bare row explicitly declares the owning skill and that
+/// binding matches the registered action's. An unbound bare name is kept as
+/// a separate row and ranked last when the page budget is tight, so it can
+/// fill a leftover slot without displacing a genuinely distinct action.
+/// Exact wire names and explicit, matching bindings are the only safe
+/// identity signals.
 fn same_registered_action(left: &Value, right: &Value) -> bool {
     // Exact dispatch names are authoritative. Compare originals, not
     // normalized forms: `paint-layer` and `paint_layer` are distinct tools.
@@ -615,11 +640,35 @@ fn same_registered_action(left: &Value, right: &Value) -> bool {
     registered_bare_name_raw(owner).as_deref() == Some(bare_raw)
 }
 
+/// Whether an inventory-only row is an unbound bare alias of a registered
+/// Core hit. Core's `tools/list` publishes skill actions under bare names
+/// without a skill binding; if a Core hit is registered as `<skill>__<action>`
+/// with an explicit binding and its published suffix equals this bare row's
+/// name, the row is a redundant spelling of an already-claimed action. Rank
+/// these last so they never consume a slot that belongs to another match.
+fn is_unbound_alias_of_core(tool: &Value, core_tools: &[Value]) -> bool {
+    if tool_skill_binding(tool).is_some() || normalized_name(tool).contains("__") {
+        return false;
+    }
+    let bare_raw = tool
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if bare_raw.is_empty() {
+        return false;
+    }
+    core_tools
+        .iter()
+        .any(|core| registered_bare_name_raw(core).as_deref() == Some(bare_raw))
+}
+
 /// Merge `tools/list` hits into the `search_tools` payload.
 ///
 /// Core's registered matches are authoritative and claim the page budget
-/// first; distinct inventory-only rows fill the remaining slots. This keeps a
-/// loose `tools/list` match from displacing a Core match under a tight limit.
+/// first; distinct inventory-only rows fill the remaining slots. Unbound
+/// alias rows of an already-claimed Core action rank last, so they cannot
+/// displace a genuinely distinct match under a tight limit.
 fn merge_tool_hits_into_payload(payload: &mut Value, matched_from_list: Vec<Value>, limit: usize) {
     let Some(obj) = payload.as_object_mut() else {
         *payload = json!({ "tools": matched_from_list });
@@ -643,30 +692,45 @@ fn merge_tool_hits_into_payload(payload: &mut Value, matched_from_list: Vec<Valu
         }
         merged.push(tool);
     }
-    // Core hits must keep the front of the page: an inventory-only row that
-    // happens to sort first must never displace a Core match at a tight limit.
-    // Use the original Core position for Core rows so their authority order
-    // survives, then append inventory-only rows by name.
+    // Three tiers under a tight limit: authoritative Core hits first, then
+    // distinct inventory matches, then unbound bare aliases of a Core hit
+    // already claimed. A redundant alias must never consume a slot that
+    // belongs to another inventory match. Use Core's original order for Core
+    // rows and names for the tie-break within a tier.
     let core_names: Vec<Option<&str>> = core_tools
         .iter()
         .map(|c| c.get("name").and_then(Value::as_str))
         .collect();
-    merged.sort_by(|left, right| {
-        let left_core = core_names
+    let tier = |tool: &Value| -> u8 {
+        if core_names
             .iter()
-            .position(|n| *n == left.get("name").and_then(Value::as_str));
-        let right_core = core_names
-            .iter()
-            .position(|n| *n == right.get("name").and_then(Value::as_str));
-        match (left_core, right_core) {
-            (Some(l), Some(r)) => l.cmp(&r),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => left
-                .get("name")
-                .and_then(Value::as_str)
-                .cmp(&right.get("name").and_then(Value::as_str)),
+            .any(|n| *n == tool.get("name").and_then(Value::as_str))
+        {
+            0
+        } else if is_unbound_alias_of_core(tool, &core_tools) {
+            2
+        } else {
+            1
         }
+    };
+    merged.sort_by(|left, right| {
+        let (lt, rt) = (tier(left), tier(right));
+        if lt == 0 && rt == 0 {
+            let l = core_names
+                .iter()
+                .position(|n| *n == left.get("name").and_then(Value::as_str))
+                .unwrap_or(usize::MAX);
+            let r = core_names
+                .iter()
+                .position(|n| *n == right.get("name").and_then(Value::as_str))
+                .unwrap_or(usize::MAX);
+            return l.cmp(&r);
+        }
+        lt.cmp(&rt).then_with(|| {
+            left.get("name")
+                .and_then(Value::as_str)
+                .cmp(&right.get("name").and_then(Value::as_str))
+        })
     });
     merged.truncate(limit);
     obj.insert("tools".to_string(), Value::Array(merged));
@@ -4044,9 +4108,13 @@ mod tests {
         let mut payload = json!({ "tools": [], "skill_candidates": [] });
         // `retopology` appears only in the requested `search_hint`, proving
         // the explicit projection is used and the second page is scanned.
-        merge_candidates_for_dcc(&url, "retopology", "maya", &mut payload)
+        let scan_complete = merge_candidates_for_dcc(&url, "retopology", "maya", &mut payload)
             .await
             .expect("candidate merge succeeds");
+        assert!(
+            !scan_complete,
+            "101 skills span three pages; the scan must report completion"
+        );
         let skills: Vec<&str> = payload["skill_candidates"]
             .as_array()
             .unwrap()
@@ -4056,6 +4124,138 @@ mod tests {
         assert!(
             skills.contains(&"generic-toolkit"),
             "empty-DCC skill missed when both pages capped: {payload}"
+        );
+
+        server.abort();
+    }
+
+    /// An unbound bare alias of an already-claimed Core action must rank
+    /// behind a genuinely distinct inventory match, so a tight limit keeps
+    /// both the Core hit and the independent tool.
+    #[test]
+    fn unbound_alias_does_not_displace_distinct_inventory_match() {
+        let mut payload = json!({
+            "tools": [
+                {
+                    "name": "shape__alpha_paint_layer",
+                    "skill_name": "shape"
+                }
+            ]
+        });
+        let from_list = vec![
+            // Unbound bare alias of the Core hit above.
+            json!({"name": "alpha_paint_layer", "description": "Bare alias"}),
+            // A distinct inventory-only action.
+            json!({"name": "zeta_paint_layer", "description": "Independent action"}),
+        ];
+        merge_tool_hits_into_payload(&mut payload, from_list, 2);
+        let names: Vec<&str> = payload["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert!(
+            names.contains(&"shape__alpha_paint_layer"),
+            "Core hit lost: {payload}"
+        );
+        assert!(
+            names.contains(&"zeta_paint_layer"),
+            "distinct action displaced by a bare alias: {payload}"
+        );
+        assert_eq!(names.len(), 2);
+        assert!(
+            !names.contains(&"alpha_paint_layer"),
+            "redundant alias consumed a slot: {payload}"
+        );
+    }
+
+    /// When the bounded catalog scan stops with pages still to read, the
+    /// helper must report truncation so callers can mark results incomplete.
+    #[tokio::test]
+    async fn merge_candidates_reports_truncation_at_page_budget() {
+        use axum::Json;
+        use axum::Router;
+        use axum::http::{HeaderMap, StatusCode, header};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::post;
+
+        async fn mcp_handler(headers: HeaderMap, Json(body): Json<Value>) -> Response {
+            let accept = headers
+                .get(header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            if !(accept.contains("application/json") && accept.contains("text/event-stream")) {
+                return StatusCode::NOT_ACCEPTABLE.into_response();
+            }
+            let id = body.get("id").cloned().unwrap_or(Value::Null);
+            let method = body
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if method == "initialize" {
+                return Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {"tools": {"listChanged": true}},
+                        "serverInfo": {"name": "mock-dcc", "version": "0.1.0"}
+                    }
+                }))
+                .into_response();
+            }
+            if method == "notifications/initialized" {
+                return (StatusCode::ACCEPTED, Json(json!({}))).into_response();
+            }
+            if method != "tools/call" {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            let name = body
+                .get("params")
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let payload = if name == "list_skills" {
+                let args = body.get("params").and_then(|p| p.get("arguments"));
+                let offset = args
+                    .and_then(|a| a.get("offset"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                // Always report another page, even past the budget.
+                json!({
+                    "skills": [],
+                    "total": 10_000,
+                    "offset": offset,
+                    "next_offset": offset + 50,
+                })
+            } else {
+                json!({ "tools": [], "skill_candidates": [] })
+            };
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "isError": false,
+                    "content": [{"type": "text", "text": payload.to_string()}]
+                }
+            }))
+            .into_response()
+        }
+
+        let app = Router::new().route("/mcp", post(mcp_handler));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let url = format!("http://{addr}/mcp");
+        let mut payload = json!({ "tools": [], "skill_candidates": [] });
+        let truncated = merge_candidates_for_dcc(&url, "toolkit", "maya", &mut payload)
+            .await
+            .expect("candidate merge succeeds");
+        assert!(
+            truncated,
+            "bounded catalog scan must report truncation when pages remain"
         );
 
         server.abort();
