@@ -12,6 +12,62 @@ use serde_json::Value;
 
 const DEFAULT_CLI_SESSION_ID: &str = "dccmcp-cli";
 
+/// Pre-migration companion IPC endpoint. The 0.3 protocol renamed the default
+/// Windows pipe from `dcc-buddy-v1` to `agent-buddy-v1`; during a staged
+/// migration the running companion may still listen on the old name. On Unix
+/// both releases use the same socket path, so the alias only exists on Windows.
+#[cfg(windows)]
+const LEGACY_ENDPOINT: &str = r"\\.\pipe\dcc-buddy-v1";
+#[cfg(not(windows))]
+const LEGACY_ENDPOINT: &str = "~/.dcc-mcp/buddy.sock";
+
+/// Legacy endpoint to probe when the canonical one is unavailable.
+///
+/// Returns `None` on platforms where both releases share an IPC path, so the
+/// probe is Windows-only in practice.
+#[cfg(windows)]
+fn legacy_endpoint_if_distinct(canonical: &str) -> Option<&'static str> {
+    (canonical != LEGACY_ENDPOINT).then_some(LEGACY_ENDPOINT)
+}
+
+#[cfg(not(windows))]
+fn legacy_endpoint_if_distinct(_canonical: &str) -> Option<&'static str> {
+    None
+}
+
+/// Whether the legacy companion endpoint must be tried after the canonical
+/// client failed to attach.
+///
+/// An explicit `AGENT_BUDDY_ENDPOINT` / `DCC_BUDDY_ENDPOINT` is always honored
+/// as-is, and an already-connected client never needs a fallback.
+fn needs_legacy_fallback(canonical: &str, explicit_endpoint: bool, connected: bool) -> bool {
+    !connected && !explicit_endpoint && legacy_endpoint_if_distinct(canonical).is_some()
+}
+
+/// Connect the process-wide buddy client, honoring an in-flight companion.
+///
+/// `BuddyClient::global()` keeps all upstream behavior (environment overrides,
+/// headless suppression, guardian auto-ensure, self-healing reconnect). When it
+/// is disconnected and no endpoint was explicitly configured, probe the legacy
+/// `dcc-buddy-v1` pipe so a 0.2.x companion keeps receiving CLI events during a
+/// staged migration. The wire protocol is unchanged (v2), so a successful
+/// legacy attach is fully compatible.
+fn connect_global_client() -> BuddyClient {
+    let primary = BuddyClient::global().clone();
+    let canonical = agent_buddy_protocol::resolve_endpoint();
+    let explicit_endpoint =
+        agent_buddy_protocol::config_env(agent_buddy_protocol::ENV_ENDPOINT).is_some();
+    if !needs_legacy_fallback(&canonical, explicit_endpoint, primary.is_connected()) {
+        return primary;
+    }
+    let legacy = BuddyClient::try_connect_to(LEGACY_ENDPOINT);
+    if legacy.is_connected() {
+        legacy
+    } else {
+        primary
+    }
+}
+
 /// Whether `global_client()` must select the no-op client for this report.
 ///
 /// A headless session reports `allow_ui=false` but `allow_connect=true`, so
@@ -26,10 +82,11 @@ fn suppress_buddy(report: &sidecarkit::SuppressionReport) -> bool {
 
 pub(crate) fn global_client() -> &'static BuddyClient {
     static NOOP: OnceLock<BuddyClient> = OnceLock::new();
+    static CONNECT: OnceLock<BuddyClient> = OnceLock::new();
     if suppress_buddy(&sidecarkit::suppression_report("AGENT_BUDDY")) {
         NOOP.get_or_init(BuddyClient::noop)
     } else {
-        BuddyClient::global()
+        CONNECT.get_or_init(connect_global_client)
     }
 }
 
@@ -345,6 +402,42 @@ pub(crate) mod test_support {
         fn read_line_timeout(&mut self, _timeout: Duration) -> std::io::Result<Option<String>> {
             Ok(None)
         }
+    }
+
+    #[test]
+    fn legacy_fallback_is_used_only_for_an_unconnected_default_client() {
+        // Disconnected default client on Windows has a distinct legacy pipe.
+        #[cfg(windows)]
+        assert!(needs_legacy_fallback(
+            agent_buddy_protocol::DEFAULT_ENDPOINT,
+            false,
+            false
+        ));
+        // An explicit endpoint override must always be honored as-is.
+        assert!(!needs_legacy_fallback(LEGACY_ENDPOINT, true, false));
+        // A connected client never needs a fallback.
+        assert!(!needs_legacy_fallback(LEGACY_ENDPOINT, false, true));
+        // When both releases share a path there is nothing to fall back to.
+        #[cfg(not(windows))]
+        assert!(!needs_legacy_fallback(
+            agent_buddy_protocol::DEFAULT_ENDPOINT,
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn legacy_endpoint_differs_from_canonical_only_on_windows() {
+        #[cfg(windows)]
+        assert_eq!(
+            legacy_endpoint_if_distinct(agent_buddy_protocol::DEFAULT_ENDPOINT),
+            Some(LEGACY_ENDPOINT)
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            legacy_endpoint_if_distinct(agent_buddy_protocol::DEFAULT_ENDPOINT),
+            None
+        );
     }
 
     pub(crate) fn recording_client() -> (BuddyClient, Arc<Mutex<Vec<String>>>) {
