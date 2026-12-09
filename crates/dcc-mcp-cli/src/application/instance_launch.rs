@@ -200,6 +200,20 @@ pub async fn start_instance(request: StartInstanceRequest) -> anyhow::Result<Val
                 json!({ "candidates": candidates, "launch_plan": plan.summary() }),
             ));
         }
+        Reuse::Blocked { reason, detail } => {
+            // A host already exists (pending registration or ambiguous). The
+            // shared rule refused to pick one; launching here would duplicate
+            // it. Return a structured stop, never reach the spawn stage.
+            return Ok(report.failure(
+                LaunchStage::Reuse,
+                BlockingState::InstancePending,
+                detail,
+                json!({
+                    "reuse_reason": reason,
+                    "launch_plan": plan.summary(),
+                }),
+            ));
+        }
         Reuse::PendingOwner { owning_operation } => {
             let mut value = report.failure(
                 LaunchStage::Reuse,
@@ -508,6 +522,12 @@ enum Reuse {
         entry: ServiceEntry,
         owning_operation: Option<LifecycleOperation>,
     },
+    /// The shared rule refused to reuse: a host is pending registration or
+    /// several unbound candidates are ambiguous. Never fall through to launch.
+    Blocked {
+        reason: String,
+        detail: String,
+    },
     Ambiguous(Vec<String>),
 }
 
@@ -544,43 +564,68 @@ fn find_reusable(
         // manually is still reusable: discover it and let the shared decision
         // rule decide whether to attach rather than launching a duplicate host.
         // Entries bound to a different project are never adopted.
+        // Feed every unbound row, including not-yet-routable ones, plus a
+        // short instance-id selector, so the rule can distinguish "one clean
+        // target" from "pending registration" or "ambiguous". The registry
+        // owner pid doubles as local process evidence for still-starting hosts.
         let unbound: Vec<ServiceEntry> =
             local_instance::select_entries(registry_dir, Some(dcc_type), instance_hint)?
                 .into_iter()
                 .filter(|entry| entry_project(entry).is_none())
-                .filter(local_instance::direct_control_ready)
                 .collect();
-        if !unbound.is_empty() {
-            let observations: Vec<ObservedInstance> = unbound
+        let observations: Vec<ObservedInstance> = unbound
+            .iter()
+            .map(|entry| ObservedInstance {
+                instance_id: entry.instance_id.to_string(),
+                dcc_type: entry.dcc_type.clone(),
+                pid: entry.pid.or(entry.host_pid).unwrap_or(0),
+                routable: local_instance::direct_control_ready(entry),
+                scene_dirty: false,
+            })
+            .collect();
+        let options = DecideOptions {
+            pinned_instance_id: instance_hint.map(str::to_owned),
+            local_processes: unbound
                 .iter()
-                .map(|entry| ObservedInstance {
-                    instance_id: entry.instance_id.to_string(),
+                .filter(|entry| entry.pid.or(entry.host_pid).is_some())
+                .map(|entry| crate::domain::instance_reuse::ObservedProcess {
                     dcc_type: entry.dcc_type.clone(),
                     pid: entry.pid.or(entry.host_pid).unwrap_or(0),
-                    routable: true,
-                    scene_dirty: false,
                 })
-                .collect();
-            let options = DecideOptions {
-                pinned_instance_id: instance_hint.map(str::to_owned),
-                ..DecideOptions::new()
-            };
-            let decision = decide_instance_reuse(&observations, dcc_type, &options);
-            let reusable = decision.action == crate::domain::instance_reuse::ATTACH
-                || decision.action == crate::domain::instance_reuse::NEW_SCENE;
-            if reusable
-                && let Some(entry) = unbound.iter().find(|entry| {
-                    decision
-                        .instance_id
-                        .as_ref()
-                        .is_some_and(|id| id.eq_ignore_ascii_case(&entry.instance_id.to_string()))
-                })
-            {
-                return Ok(Reuse::Instance {
-                    entry: entry.clone(),
-                    owning_operation: None,
+                .collect(),
+            ..DecideOptions::new()
+        };
+        let decision = decide_instance_reuse(&observations, dcc_type, &options);
+        if decision.action == crate::domain::instance_reuse::BLOCKED {
+            // A pinned missing instance keeps its existing, precise
+            // `instance_unavailable` reporting at the caller below. Only
+            // pending registration or ambiguity from *unbound* discovery is
+            // a block that must stop a duplicate launch.
+            if decision.reason != crate::domain::instance_reuse::PINNED_UNAVAILABLE {
+                return Ok(Reuse::Blocked {
+                    reason: decision.reason,
+                    detail: format!(
+                        "{} unbound {} instance(s) observed; no new host will be launched",
+                        unbound.len(),
+                        dcc_type
+                    ),
                 });
             }
+        }
+        let reusable = decision.action == crate::domain::instance_reuse::ATTACH
+            || decision.action == crate::domain::instance_reuse::NEW_SCENE;
+        if reusable
+            && let Some(entry) = unbound.iter().find(|entry| {
+                decision
+                    .instance_id
+                    .as_ref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(&entry.instance_id.to_string()))
+            })
+        {
+            return Ok(Reuse::Instance {
+                entry: entry.clone(),
+                owning_operation: None,
+            });
         }
 
         // A live owner may be awaiting its first registration or recovering a lost one.

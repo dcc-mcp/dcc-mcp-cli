@@ -41,6 +41,16 @@ fn write_project_plan(project: &Path, executable: &Path, argv: &[String]) {
     .unwrap();
 }
 
+/// Republish the validated project plan for a different DCC type so the reuse
+/// stage is reached before plan validation rejects the request.
+fn republish_plan_for_dcc(project: &Path, dcc_type: &str) {
+    let plan_path = project.join(".dcc-mcp").join("launch-plan.json");
+    let mut plan: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&plan_path).unwrap()).unwrap();
+    plan["dcc_type"] = serde_json::Value::String(dcc_type.to_owned());
+    std::fs::write(&plan_path, serde_json::to_string(&plan).unwrap()).unwrap();
+}
+
 /// A project directory carrying its adapter markers and a validated launch plan.
 fn project_with_plan(root: &Path, name: &str, argv: &[String]) -> std::path::PathBuf {
     let project = root.join(name);
@@ -432,13 +442,7 @@ async fn unbound_live_instance_is_reused_without_launching_another_host() {
     let dir = tempfile::tempdir().unwrap();
     let (executable, flag) = noop_executable();
     let project = project_with_plan(dir.path(), "MyProject", &argv_for(&executable, flag));
-    // Republish the validated plan for Maya so plan validation passes before
-    // the reuse stage sees the unbound live instance.
-    let plan_path = project.join(".dcc-mcp").join("launch-plan.json");
-    let mut plan: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&plan_path).unwrap()).unwrap();
-    plan["dcc_type"] = serde_json::Value::String("maya".to_owned());
-    std::fs::write(&plan_path, serde_json::to_string(&plan).unwrap()).unwrap();
+    republish_plan_for_dcc(&project, "maya");
     let registry = dir.path().join("registry");
     let entry = register(&registry, "maya", 18080, &[]);
 
@@ -456,6 +460,65 @@ async fn unbound_live_instance_is_reused_without_launching_another_host() {
         "{value}"
     );
     assert_eq!(value["stage"], "terminal", "{value}");
+}
+
+#[tokio::test]
+async fn multiple_unbound_instances_block_instead_of_launching_a_duplicate() {
+    // Review finding: two unbound rows make the rule return blocked; an
+    // authorized request must not then fall through and spawn a new host.
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "MyProject", &argv_for(&executable, flag));
+    republish_plan_for_dcc(&project, "maya");
+    let registry = dir.path().join("registry");
+    register(&registry, "maya", 18080, &[]);
+    register(&registry, "maya", 18081, &[]);
+
+    let mut req = request(&project, &registry, 300);
+    req.dcc_type = "maya".to_owned();
+    let value = start_instance(req).await.unwrap();
+
+    assert_eq!(value["ok"], false, "{value}");
+    assert_eq!(value["blocking_state"], "instance_pending", "{value}");
+    assert_eq!(value["stage"], "reuse", "{value}");
+    assert_eq!(value["launched"], false, "{value}");
+    assert_eq!(
+        value["diagnostics"]["reuse_reason"], "ambiguous_instances",
+        "{value}"
+    );
+}
+
+#[tokio::test]
+async fn unroutable_unbound_instance_blocks_instead_of_launching_a_duplicate() {
+    // Review finding: a live-but-not-yet-routable host is pending, not a
+    // confirmed zero-instance state; an authorized request must not spawn.
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "MyProject", &argv_for(&executable, flag));
+    republish_plan_for_dcc(&project, "maya");
+    let registry = dir.path().join("registry");
+    let registry_handle = registry_handle(&registry);
+    let mut entry =
+        dcc_mcp_transport::discovery::types::ServiceEntry::new("maya", "127.0.0.1", 18080);
+    entry
+        .metadata
+        .insert("dcc_mcp_role".to_owned(), "per-dcc-sidecar".to_owned());
+    entry
+        .metadata
+        .insert("dispatch_status".to_owned(), "booting".to_owned());
+    registry_handle.register(entry).unwrap();
+
+    let mut req = request(&project, &registry, 300);
+    req.dcc_type = "maya".to_owned();
+    let value = start_instance(req).await.unwrap();
+
+    assert_eq!(value["ok"], false, "{value}");
+    assert_eq!(value["blocking_state"], "instance_pending", "{value}");
+    assert_eq!(value["launched"], false, "{value}");
+    assert_eq!(
+        value["diagnostics"]["reuse_reason"], "pending_instance_registration",
+        "{value}"
+    );
 }
 
 #[tokio::test]

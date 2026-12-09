@@ -121,6 +121,9 @@ pub enum BlockingState {
     AmbiguousReuse,
     /// The selected instance has no live binding to the requested project.
     InstanceUnavailable,
+    /// A host already exists but is not ready to route; launching another
+    /// would duplicate it. Wait for registration or disambiguate.
+    InstancePending,
     /// No launch plan could be resolved for the DCC type + project.
     LaunchPlanMissing,
     /// The launch needs explicit operator authorization.
@@ -153,6 +156,7 @@ impl BlockingState {
             Self::VersionMismatch => "version_mismatch",
             Self::AmbiguousReuse => "ambiguous_reuse",
             Self::InstanceUnavailable => "instance_unavailable",
+            Self::InstancePending => "instance_pending",
             Self::LaunchPlanMissing => "launch_plan_missing",
             Self::AuthorizationRequired => "authorization_required",
             Self::Timeout => "timeout",
@@ -298,6 +302,12 @@ impl BlockingState {
             Self::InstanceUnavailable => json!({
                 "id": "reconcile_instance_binding",
                 "summary": "Check the selected instance, its project and its adapter registration before continuing the task.",
+                "requires_consent": false,
+                "command": ["dcc-mcp-cli", "--output", "json", "list"],
+            }),
+            Self::InstancePending => json!({
+                "id": "wait_for_instance_registration",
+                "summary": "A host is already running but not routable. Wait for it to register, or pass --instance-id to target one exactly; no new host is launched.",
                 "requires_consent": false,
                 "command": ["dcc-mcp-cli", "--output", "json", "list"],
             }),
@@ -1148,6 +1158,7 @@ mod tests {
             BlockingState::AdapterBootstrap,
             BlockingState::MissingExecutable,
             BlockingState::VersionMismatch,
+            BlockingState::InstancePending,
             BlockingState::AmbiguousReuse,
             BlockingState::LaunchPlanMissing,
             BlockingState::AuthorizationRequired,
