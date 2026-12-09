@@ -41,6 +41,16 @@ fn write_project_plan(project: &Path, executable: &Path, argv: &[String]) {
     .unwrap();
 }
 
+/// Republish the validated project plan for a different DCC type so the reuse
+/// stage is reached before plan validation rejects the request.
+fn republish_plan_for_dcc(project: &Path, dcc_type: &str) {
+    let plan_path = project.join(".dcc-mcp").join("launch-plan.json");
+    let mut plan: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&plan_path).unwrap()).unwrap();
+    plan["dcc_type"] = serde_json::Value::String(dcc_type.to_owned());
+    std::fs::write(&plan_path, serde_json::to_string(&plan).unwrap()).unwrap();
+}
+
 /// A project directory carrying its adapter markers and a validated launch plan.
 fn project_with_plan(root: &Path, name: &str, argv: &[String]) -> std::path::PathBuf {
     let project = root.join(name);
@@ -426,6 +436,122 @@ async fn existing_project_bound_instance_is_reused_without_launching() {
 }
 
 #[tokio::test]
+async fn unbound_live_instance_is_reused_without_launching_another_host() {
+    // Acceptance: a Maya opened without the project binding is reusable once
+    // discovery can see it; no second host is spawned and the same id is kept.
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "MyProject", &argv_for(&executable, flag));
+    republish_plan_for_dcc(&project, "maya");
+    let registry = dir.path().join("registry");
+    let entry = register(&registry, "maya", 18080, &[]);
+
+    let mut req = request(&project, &registry, 300);
+    req.dcc_type = "maya".to_owned();
+    req.authorized = false;
+    let value = start_instance(req).await.unwrap();
+
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(value["reused"], true, "{value}");
+    assert_eq!(value["launched"], false, "{value}");
+    assert_eq!(
+        value["instance_id"],
+        entry.instance_id.to_string(),
+        "{value}"
+    );
+    assert_eq!(value["stage"], "terminal", "{value}");
+}
+
+#[tokio::test]
+async fn reused_instance_honours_wait_ready_and_short_instance_hint() {
+    // Review findings: a reuse must still run the requested readiness check,
+    // and a short --instance-id must be resolved before reaching the rule.
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "MyProject", &argv_for(&executable, flag));
+    republish_plan_for_dcc(&project, "maya");
+    let registry = dir.path().join("registry");
+    let entry = register(&registry, "maya", 18080, &[]);
+
+    let mut req = request(&project, &registry, 300);
+    req.dcc_type = "maya".to_owned();
+    req.authorized = false;
+    req.wait_ready = true;
+    req.instance_id = Some(local_instance::instance_short(&entry));
+    let value = start_instance(req).await.unwrap();
+
+    assert_eq!(value["reused"], true, "{value}");
+    assert_eq!(value["launched"], false, "{value}");
+    assert_eq!(
+        value["instance_id"],
+        entry.instance_id.to_string(),
+        "{value}"
+    );
+    // --wait-ready must produce an observed readiness result, not just reuse.
+    assert!(value.get("readiness").is_some(), "{value}");
+    assert!(value.get("readiness_attempts").is_some(), "{value}");
+}
+
+#[tokio::test]
+async fn multiple_unbound_instances_block_instead_of_launching_a_duplicate() {
+    // Review finding: two unbound rows make the rule return blocked; an
+    // authorized request must not then fall through and spawn a new host.
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "MyProject", &argv_for(&executable, flag));
+    republish_plan_for_dcc(&project, "maya");
+    let registry = dir.path().join("registry");
+    register(&registry, "maya", 18080, &[]);
+    register(&registry, "maya", 18081, &[]);
+
+    let mut req = request(&project, &registry, 300);
+    req.dcc_type = "maya".to_owned();
+    let value = start_instance(req).await.unwrap();
+
+    assert_eq!(value["ok"], false, "{value}");
+    assert_eq!(value["blocking_state"], "instance_pending", "{value}");
+    assert_eq!(value["stage"], "reuse", "{value}");
+    assert_eq!(value["launched"], false, "{value}");
+    assert_eq!(
+        value["diagnostics"]["reuse_reason"], "ambiguous_instances",
+        "{value}"
+    );
+}
+
+#[tokio::test]
+async fn unroutable_unbound_instance_blocks_instead_of_launching_a_duplicate() {
+    // Review finding: a live-but-not-yet-routable host is pending, not a
+    // confirmed zero-instance state; an authorized request must not spawn.
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "MyProject", &argv_for(&executable, flag));
+    republish_plan_for_dcc(&project, "maya");
+    let registry = dir.path().join("registry");
+    let registry_handle = registry_handle(&registry);
+    let mut entry =
+        dcc_mcp_transport::discovery::types::ServiceEntry::new("maya", "127.0.0.1", 18080);
+    entry
+        .metadata
+        .insert("dcc_mcp_role".to_owned(), "per-dcc-sidecar".to_owned());
+    entry
+        .metadata
+        .insert("dispatch_status".to_owned(), "booting".to_owned());
+    registry_handle.register(entry).unwrap();
+
+    let mut req = request(&project, &registry, 300);
+    req.dcc_type = "maya".to_owned();
+    let value = start_instance(req).await.unwrap();
+
+    assert_eq!(value["ok"], false, "{value}");
+    assert_eq!(value["blocking_state"], "instance_pending", "{value}");
+    assert_eq!(value["launched"], false, "{value}");
+    assert_eq!(
+        value["diagnostics"]["reuse_reason"], "pending_instance_registration",
+        "{value}"
+    );
+}
+
+#[tokio::test]
 async fn second_identical_request_converges_on_the_same_instance() {
     let dir = tempfile::tempdir().unwrap();
     let (executable, flag) = noop_executable();
@@ -660,6 +786,49 @@ async fn unbound_reuse_preserves_pending_owner_after_registry_row_disappears() {
             .operation_id,
         "pending-op",
         "an unowned reuse record must not replace the owner index"
+    );
+}
+
+#[tokio::test]
+async fn live_owner_is_preserved_when_an_unbound_instance_is_available() {
+    // Review finding: an unbound candidate returned before the PendingOwner
+    // branch let store.save replace the live owner's project index entry.
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "ProjectA", &argv_for(&executable, flag));
+    let registry = dir.path().join("registry");
+    let store = LifecycleStore::new(&registry);
+    let mut owner = LifecycleOperation::new("live-owner", "unity", &project, &executable, None);
+    owner.launched = true;
+    owner.owned = true;
+    owner.pid = Some(std::process::id());
+    store.save(&owner).unwrap();
+    // A routable unbound row of the same type, owned by a *different* process,
+    // is concurrently available. It must not be adopted over the live owner.
+    register_with_process(
+        &registry,
+        "unity",
+        18080,
+        &[],
+        Some(std::process::id().saturating_add(1)),
+        None,
+    );
+
+    let value = start_instance(request(&project, &registry, 300))
+        .await
+        .unwrap();
+
+    assert_eq!(value["ok"], false, "{value}");
+    assert_eq!(value["launched"], false, "{value}");
+    assert_eq!(value["blocking_state"], "adapter_bootstrap", "{value}");
+    assert_eq!(
+        store
+            .find_owned("unity", &project)
+            .unwrap()
+            .unwrap()
+            .operation_id,
+        "live-owner",
+        "converging on an unbound row must not replace the live owner index"
     );
 }
 

@@ -401,7 +401,7 @@ fn normalize_instance_hint(instance_hint: Option<&str>) -> anyhow::Result<Option
     Ok(Some(hint.to_ascii_lowercase()))
 }
 
-fn instance_matches(entry: &ServiceEntry, expected: &str) -> bool {
+pub(crate) fn instance_matches(entry: &ServiceEntry, expected: &str) -> bool {
     let id = entry.instance_id.to_string().to_ascii_lowercase();
     let simple = entry.instance_id.simple().to_string().to_ascii_lowercase();
     id == expected

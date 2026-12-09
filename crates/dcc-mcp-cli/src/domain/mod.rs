@@ -7,6 +7,7 @@ pub mod feedback_projection;
 pub mod host;
 pub mod install;
 pub mod install_catalog;
+pub mod instance_reuse;
 pub mod marketplace;
 pub mod rest;
 pub mod start_instance;
