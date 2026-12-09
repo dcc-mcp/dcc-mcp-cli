@@ -1208,6 +1208,12 @@ pub(crate) fn spawn_local_mcp_fixture() -> LocalMcpFixture {
 /// Ambient `PYTHON` may point at an uninstalled or non-executable path in a
 /// shared runner, so verify the candidate actually starts and return its
 /// absolute path rather than trusting the environment verbatim.
+///
+/// The probe runs before `cli_command()` strips ambient Python variables and
+/// before a test injects its fake-pip `PYTHONPATH`. A stale `PYTHONHOME` in a
+/// shared environment makes the interpreter abort with a missing `encodings`
+/// module, so probe in a clean environment (`-E` plus explicit removals) and
+/// leave per-test `PYTHONPATH` injection to the caller.
 pub(crate) fn test_python() -> String {
     for candidate in std::env::var("PYTHON")
         .into_iter()
@@ -1216,9 +1222,12 @@ pub(crate) fn test_python() -> String {
         if candidate.trim().is_empty() {
             continue;
         }
-        if let Ok(output) = Command::new(&candidate)
-            .args(["-c", "import sys; print(sys.executable)"])
-            .output()
+        let mut command = Command::new(&candidate);
+        command.args(["-E", "-c", "import sys; print(sys.executable)"]);
+        for key in ["PYTHONHOME", "PYTHONPATH", "PYTHONSTARTUP"] {
+            command.env_remove(key);
+        }
+        if let Ok(output) = command.output()
             && output.status.success()
         {
             let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
