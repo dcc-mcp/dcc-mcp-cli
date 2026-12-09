@@ -444,6 +444,13 @@ pub(crate) mod test_support {
         // the parallel test suite, and an inherited `DCC_BUDDY_MODE=force` /
         // `SIDECARKIT_MODE=force` would either fail the default assertions or
         // connect the client to a real daemon.
+        //
+        // `CARGO_TEST=1` is a documented sidecarkit test-runner signal. Relying
+        // only on the `/deps/<hash>` binary-path heuristic is fragile: a harness
+        // may copy the test executable elsewhere, and with a live buddy daemon
+        // the default child would then see an interactive desktop and connect.
+        // Setting the explicit signal keeps the child hermetic while still
+        // exercising the real `global_client()` suppression path.
         let exe = std::env::current_exe().expect("current test executable");
         for (scenario, forced) in [("default", false), ("force", true)] {
             let mut cmd = std::process::Command::new(&exe);
@@ -451,6 +458,7 @@ pub(crate) mod test_support {
                 .arg(NAME)
                 .arg("--nocapture")
                 .env(CHILD, scenario)
+                .env("CARGO_TEST", "1")
                 .env_remove("DCC_BUDDY_MODE")
                 .env_remove("SIDECARKIT_MODE")
                 .env_remove("DCC_BUDDY_FORCE_SHOW")
@@ -458,7 +466,9 @@ pub(crate) mod test_support {
                 .env_remove("DCC_BUDDY_DISABLE")
                 .env_remove("SIDECARKIT_DISABLE")
                 .env_remove("DCC_BUDDY_HEADLESS")
-                .env_remove("SIDECARKIT_HEADLESS");
+                .env_remove("SIDECARKIT_HEADLESS")
+                .env_remove("DCC_BUDDY_ENDPOINT")
+                .env_remove("SIDECARKIT_ENDPOINT");
             if forced {
                 cmd.env("DCC_BUDDY_MODE", "force");
             }

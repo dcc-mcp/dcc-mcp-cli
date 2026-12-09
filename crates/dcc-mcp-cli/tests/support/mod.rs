@@ -1203,9 +1203,60 @@ pub(crate) fn spawn_local_mcp_fixture() -> LocalMcpFixture {
     }
 }
 
+/// Resolve a real, launchable Python interpreter for install/verify tests.
+///
+/// Ambient `PYTHON` may point at an uninstalled or non-executable path in a
+/// shared runner, so verify the candidate actually starts and return its
+/// absolute path rather than trusting the environment verbatim.
+///
+/// The probe runs before `cli_command()` strips ambient Python variables and
+/// before a test injects its fake-pip `PYTHONPATH`. A stale `PYTHONHOME` in a
+/// shared environment makes the interpreter abort with a missing `encodings`
+/// module, so probe in a clean environment (`-E` plus explicit removals) and
+/// leave per-test `PYTHONPATH` injection to the caller.
+pub(crate) fn test_python() -> String {
+    for candidate in std::env::var("PYTHON")
+        .into_iter()
+        .chain(["python3".into(), "python".into()])
+    {
+        if candidate.trim().is_empty() {
+            continue;
+        }
+        let mut command = Command::new(&candidate);
+        command.args(["-E", "-c", "import sys; print(sys.executable)"]);
+        for key in ["PYTHONHOME", "PYTHONPATH", "PYTHONSTARTUP"] {
+            command.env_remove(key);
+        }
+        if let Ok(output) = command.output()
+            && output.status.success()
+        {
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !path.is_empty() {
+                return path;
+            }
+        }
+    }
+    panic!("install regression tests require a working Python interpreter");
+}
+
 pub(crate) fn cli_command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_dcc-mcp-cli"));
     command.env("DCC_MCP_INSTALL_OFFLINE", "true");
+    // Fake pip modules are injected per-test through PYTHONPATH. An ambient
+    // PYTHONPATH (or a PIP_* override) would shadow those fixtures with real
+    // packages and turn a plan-only test into a pip-rollback preflight error.
+    for key in [
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PYTHONSTARTUP",
+        "PIP_INDEX_URL",
+        "PIP_EXTRA_INDEX_URL",
+        "PIP_FIND_LINKS",
+        "PIP_REQUIRE_VIRTUALENV",
+        "PIP_NO_INDEX",
+    ] {
+        command.env_remove(key);
+    }
     command.env(
         "DCC_MCP_INSTALL_CACHE",
         std::env::temp_dir()
