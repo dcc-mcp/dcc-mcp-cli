@@ -1047,7 +1047,7 @@ async fn gateway_only_is_rejected_outside_the_direct_local_path() {
 
 #[tokio::test]
 async fn gateway_search_call_and_batch_emit_buddy_status_and_orav_events() {
-    use dcc_buddy_protocol::{BuddyEvent, BuddyStatus, OravPhase};
+    use agent_buddy_protocol::{BuddyEvent, BuddyStatus, OravPhase};
 
     async fn search() -> Json<Value> {
         Json(json!({"total": 1, "hits": [{"slug": "maya.abc.ping"}]}))

@@ -820,7 +820,7 @@ async fn search_local_and_call_local_emit_buddy_status_and_orav_events() {
     use axum::http::{HeaderMap, StatusCode, header};
     use axum::response::{IntoResponse, Response};
     use axum::routing::post;
-    use dcc_buddy_protocol::{BuddyEvent, BuddyStatus, OravPhase};
+    use agent_buddy_protocol::{BuddyEvent, BuddyStatus, OravPhase};
 
     async fn local_mcp(headers: HeaderMap, Json(body): Json<Value>) -> Response {
         let accept = headers

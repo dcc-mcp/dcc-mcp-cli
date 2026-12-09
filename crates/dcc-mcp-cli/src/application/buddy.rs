@@ -6,8 +6,8 @@
 
 use std::sync::OnceLock;
 
-use dcc_buddy_client::BuddyClient;
-use dcc_buddy_protocol::{BuddyEvent, BuddyStatus, OravPhase, TargetRef};
+use agent_buddy_client::BuddyClient;
+use agent_buddy_protocol::{BuddyEvent, BuddyStatus, OravPhase, TargetRef};
 use serde_json::Value;
 
 const DEFAULT_CLI_SESSION_ID: &str = "dccmcp-cli";
@@ -26,7 +26,7 @@ fn suppress_buddy(report: &sidecarkit::SuppressionReport) -> bool {
 
 pub(crate) fn global_client() -> &'static BuddyClient {
     static NOOP: OnceLock<BuddyClient> = OnceLock::new();
-    if suppress_buddy(&sidecarkit::suppression_report("DCC_BUDDY")) {
+    if suppress_buddy(&sidecarkit::suppression_report("AGENT_BUDDY")) {
         NOOP.get_or_init(BuddyClient::noop)
     } else {
         BuddyClient::global()
@@ -37,7 +37,7 @@ pub(crate) fn global_client() -> &'static BuddyClient {
 /// (e.g. inside CI, `pytest`, `cargo test`, or `playwright`) via `sidecarkit`.
 #[allow(dead_code)]
 pub(crate) fn buddy_suppression_summary() -> String {
-    sidecarkit::suppression_report("DCC_BUDDY").summary()
+    sidecarkit::suppression_report("AGENT_BUDDY").summary()
 }
 
 #[inline(always)]
@@ -329,8 +329,8 @@ fn build_target(app: Option<&str>, label: Option<&str>) -> Option<TargetRef> {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    use dcc_buddy_client::BuddyTransport;
-    use dcc_buddy_protocol::BuddyCommand;
+    use agent_buddy_client::BuddyTransport;
+    use agent_buddy_protocol::BuddyCommand;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -459,18 +459,23 @@ pub(crate) mod test_support {
                 .arg("--nocapture")
                 .env(CHILD, scenario)
                 .env("CARGO_TEST", "1")
+                .env_remove("AGENT_BUDDY_MODE")
                 .env_remove("DCC_BUDDY_MODE")
                 .env_remove("SIDECARKIT_MODE")
+                .env_remove("AGENT_BUDDY_FORCE_SHOW")
                 .env_remove("DCC_BUDDY_FORCE_SHOW")
                 .env_remove("SIDECARKIT_FORCE_SHOW")
+                .env_remove("AGENT_BUDDY_DISABLE")
                 .env_remove("DCC_BUDDY_DISABLE")
                 .env_remove("SIDECARKIT_DISABLE")
+                .env_remove("AGENT_BUDDY_HEADLESS")
                 .env_remove("DCC_BUDDY_HEADLESS")
                 .env_remove("SIDECARKIT_HEADLESS")
+                .env_remove("AGENT_BUDDY_ENDPOINT")
                 .env_remove("DCC_BUDDY_ENDPOINT")
                 .env_remove("SIDECARKIT_ENDPOINT");
             if forced {
-                cmd.env("DCC_BUDDY_MODE", "force");
+                cmd.env("AGENT_BUDDY_MODE", "force");
             }
             let output = cmd.output().expect("spawn suppression child process");
             let combined = format!(

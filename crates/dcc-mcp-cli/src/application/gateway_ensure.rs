@@ -11,8 +11,8 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use agent_buddy_client::BuddyClient;
 use anyhow::Context;
-use dcc_buddy_client::BuddyClient;
 use dcc_mcp_gateway_ensure as ensure;
 use serde::Serialize;
 
@@ -265,8 +265,8 @@ mod tests {
 
     #[tokio::test]
     async fn ensure_gateway_emits_connecting_and_idle_or_failed_to_buddy() {
+        use agent_buddy_protocol::{BuddyEvent, BuddyStatus};
         use axum::{Json, Router, routing::get};
-        use dcc_buddy_protocol::{BuddyEvent, BuddyStatus};
         use serde_json::json;
 
         let app = Router::new().route("/health", get(|| async { Json(json!({"ok": true})) }));
