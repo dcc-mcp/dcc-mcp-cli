@@ -5,7 +5,7 @@
 //! short-circuits on a relaxed atomic load (`< 2 ns` no-op) without
 //! allocating strings or `TargetRef` payloads.
 
-use std::sync::OnceLock;
+use std::sync::{Once, OnceLock};
 
 use agent_buddy_client::BuddyClient;
 use agent_buddy_protocol::{BuddyEvent, BuddyStatus, OravPhase, TargetRef};
@@ -67,6 +67,58 @@ fn connect_global_client() -> BuddyClient {
     } else {
         primary
     }
+}
+
+/// Bridge the CLI's normalized suppression decision into the upstream client.
+///
+/// `agent-buddy-client 0.3.0` hardcodes the `AGENT_BUDDY` prefix and a plain
+/// [`sidecarkit::ProcessEnv`] in `BuddyClient::global()` / `try_connect()`.
+/// That wrapper cannot see the CLI's legacy `DCC_BUDDY_*` flags: under CI or a
+/// test runner the upstream policy reports `allow_connect=false`, so even a
+/// normalized `DCC_BUDDY_MODE=force` would reach a no-op client that is cached
+/// forever by the process-wide `CONNECT` slot. Project the already-normalized
+/// `MODE` as the canonical `AGENT_BUDDY_MODE` into the process environment
+/// *before* `connect_global_client()` runs, so the upstream policy observes the
+/// same force/disable decision the CLI gate made. No other variable is touched:
+/// endpoint, disable, headless, auto-ensure and every passthrough flag stay
+/// exactly as the upstream client resolves them.
+fn project_mode_to_upstream_env(report: &sidecarkit::SuppressionReport) {
+    const UPSTREAM_MODE_KEY: &str = "AGENT_BUDDY_MODE";
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        if !matches!(
+            report.mode,
+            sidecarkit::SidecarMode::Force | sidecarkit::SidecarMode::Off
+        ) {
+            return;
+        }
+        // Only an explicit *canonical* value stays authoritative. Check it
+        // directly rather than via `config_env`, whose legacy fallback would
+        // treat the `DCC_BUDDY_MODE` we are trying to bridge as already present
+        // and wrongly skip the projection. The CLI gate has already resolved
+        // precedence between the two spellings, so filling the canonical key
+        // from a legacy-only value preserves that decision.
+        if std::env::var(UPSTREAM_MODE_KEY)
+            .ok()
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            return;
+        }
+        let value = match report.mode {
+            sidecarkit::SidecarMode::Force => "force",
+            sidecarkit::SidecarMode::Off => "off",
+            _ => unreachable!(),
+        };
+        // SAFETY: `set_var` is unsafe in edition 2024 because concurrent reads
+        // of the environment are undefined behavior. This call happens once,
+        // from the first `global_client()` caller, before the upstream client
+        // is constructed, and writes a single key we just verified is absent.
+        // The buddy client is a process-lazy CLI hook: no other task reads this
+        // key while it is written, and the value is derived only from the
+        // already-normalized suppression decision. No user-specified canonical
+        // setting is ever changed.
+        unsafe { std::env::set_var(UPSTREAM_MODE_KEY, value) };
+    });
 }
 
 /// Suppression prefix used by the 0.3 `agent-buddy` toolchain.
@@ -139,9 +191,16 @@ fn suppress_buddy(report: &sidecarkit::SuppressionReport) -> bool {
 pub(crate) fn global_client() -> &'static BuddyClient {
     static NOOP: OnceLock<BuddyClient> = OnceLock::new();
     static CONNECT: OnceLock<BuddyClient> = OnceLock::new();
-    if suppress_buddy(&evaluate_suppression()) {
+    let report = evaluate_suppression();
+    if suppress_buddy(&report) {
         NOOP.get_or_init(BuddyClient::noop)
     } else {
+        // Make the normalized suppression decision visible to the upstream
+        // client before it resolves its own connect policy (see the doc comment
+        // on `project_mode_to_upstream_env`). Without this, a legacy
+        // `DCC_BUDDY_MODE=force` under CI/test would be suppressed only on the
+        // upstream side, leaving the client disconnected.
+        project_mode_to_upstream_env(&report);
         CONNECT.get_or_init(connect_global_client)
     }
 }
@@ -656,6 +715,48 @@ pub(crate) mod test_support {
     }
 
     #[test]
+    fn normalized_mode_is_projected_to_the_upstream_env_key() {
+        use sidecarkit::MapEnv;
+
+        // A legacy force/off decision must normalize into a mode the upstream
+        // client can consume; the attach path itself is covered by the
+        // child-process regression below.
+        let report = super::evaluate_suppression_with_env(
+            &MapEnv::default()
+                .with_exe("/opt/bin/dccmcp")
+                .with_var("DCC_BUDDY_MODE", "force"),
+        );
+        assert!(matches!(report.mode, sidecarkit::SidecarMode::Force));
+        assert!(report.allow_ui && report.allow_connect);
+
+        let off = super::evaluate_suppression_with_env(
+            &MapEnv::default()
+                .with_exe("/opt/bin/dccmcp")
+                .with_var("DCC_BUDDY_MODE", "off"),
+        );
+        assert!(matches!(off.mode, sidecarkit::SidecarMode::Off));
+        assert!(!off.allow_ui && !off.allow_connect);
+
+        // The upstream policy must honor the projected canonical MODE even in
+        // CI: without the projection this reports allow_connect=false.
+        let upstream_ci = MapEnv::default()
+            .with_var("CI", "1")
+            .with_var("AGENT_BUDDY_MODE", "force");
+        let upstream = sidecarkit::evaluate_suppression_with(Some("AGENT_BUDDY"), &upstream_ci);
+        assert!(
+            upstream.allow_connect,
+            "canonical force must override CI suppression upstream"
+        );
+        let upstream_off = sidecarkit::evaluate_suppression_with(
+            Some("AGENT_BUDDY"),
+            &MapEnv::default()
+                .with_exe("/opt/bin/dccmcp")
+                .with_var("AGENT_BUDDY_MODE", "off"),
+        );
+        assert!(!upstream_off.allow_connect, "canonical off must suppress");
+    }
+
+    #[test]
     fn global_client_auto_suppresses_inside_cargo_test() {
         const CHILD: &str = "DCCMCP_TEST_BUDDY_SUPPRESSION_CHILD";
         const NAME: &str =
@@ -731,5 +832,89 @@ pub(crate) mod test_support {
                 "{scenario} scenario did not pass.\n{combined}"
             );
         }
+    }
+
+    /// Regression for the migration NACK: under CI, a legacy
+    /// `DCC_BUDDY_MODE=force` must reach the upstream client and actually attach.
+    /// The CLI gate normalizes the flag, but `agent-buddy-client 0.3.0` hardcodes
+    /// `AGENT_BUDDY` + `ProcessEnv`, so without projecting the normalized mode
+    /// the upstream policy reports `allow_connect=false` and caches a no-op.
+    #[test]
+    fn legacy_force_attaches_to_upstream_client_under_ci() {
+        const CHILD: &str = "DCCMCP_TEST_LEGACY_FORCE_CHILD";
+        const NAME: &str =
+            "application::buddy::test_support::legacy_force_attaches_to_upstream_client_under_ci";
+        const SENTINEL: &str = "LEGACY_FORCE_ATTACHED";
+
+        if std::env::var(CHILD).unwrap_or_default() == "1" {
+            let client = super::global_client();
+            assert!(
+                client.is_connected(),
+                "legacy DCC_BUDDY_MODE=force must attach upstream under CI"
+            );
+            println!("{SENTINEL}");
+            return;
+        }
+
+        // Unique endpoint so parallel test runs never collide.
+        let endpoint = if cfg!(windows) {
+            format!(r"\\.\pipe\agent-buddy-legacy-force-{}", std::process::id())
+        } else {
+            format!(
+                "{}/agent-buddy-legacy-force-{}.sock",
+                std::env::temp_dir().to_string_lossy().trim_end_matches('/'),
+                std::process::id()
+            )
+        };
+
+        // Fake companion: two accepts (emit + sync), held open for the child.
+        let listener =
+            ipckit::LocalFrameListener::bind(&endpoint).expect("bind fake companion endpoint");
+        let server = std::thread::spawn(move || {
+            let first = listener.accept_timeout(Duration::from_secs(5));
+            let second = listener.accept_timeout(Duration::from_secs(5));
+            let _held = (first, second);
+            std::thread::sleep(Duration::from_millis(500));
+        });
+
+        let exe = std::env::current_exe().expect("current test executable");
+        let output = std::process::Command::new(&exe)
+            .arg("--exact")
+            .arg(NAME)
+            .arg("--nocapture")
+            .env(CHILD, "1")
+            .env("CI", "1")
+            .env("CARGO_TEST", "1")
+            .env("DCC_BUDDY_MODE", "force")
+            .env("AGENT_BUDDY_ENDPOINT", &endpoint)
+            .env_remove("AGENT_BUDDY_MODE")
+            .env_remove("SIDECARKIT_MODE")
+            .env_remove("AGENT_BUDDY_FORCE_SHOW")
+            .env_remove("DCC_BUDDY_FORCE_SHOW")
+            .env_remove("SIDECARKIT_FORCE_SHOW")
+            .env_remove("AGENT_BUDDY_DISABLE")
+            .env_remove("DCC_BUDDY_DISABLE")
+            .env_remove("SIDECARKIT_DISABLE")
+            .env_remove("AGENT_BUDDY_HEADLESS")
+            .env_remove("DCC_BUDDY_HEADLESS")
+            .env_remove("SIDECARKIT_HEADLESS")
+            .env_remove("DCC_BUDDY_ENDPOINT")
+            .env_remove("SIDECARKIT_ENDPOINT")
+            .output()
+            .expect("spawn legacy-force child process");
+
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let _ = server.join();
+        assert!(
+            output.status.success() && combined.contains(SENTINEL),
+            "legacy force did not attach upstream under CI.\n{combined}"
+        );
+
+        #[cfg(not(windows))]
+        let _ = std::fs::remove_file(&endpoint);
     }
 }
