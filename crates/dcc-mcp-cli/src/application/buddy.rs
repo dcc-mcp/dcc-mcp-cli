@@ -1,8 +1,9 @@
-//! Optional zero-overhead `dcc-buddy` producer hooks for `dcc-mcp-cli`.
+//! Optional zero-overhead buddy producer hooks for `dcc-mcp-cli`.
 //!
-//! When `dcc-buddy-daemon` is absent or `DCC_BUDDY_DISABLE=1` is active,
-//! every hook short-circuits on a relaxed atomic load (`< 2 ns` no-op)
-//! without allocating strings or `TargetRef` payloads.
+//! When the companion daemon is absent or suppression is active
+//! (`AGENT_BUDDY_DISABLE=1` / legacy `DCC_BUDDY_DISABLE=1`), every hook
+//! short-circuits on a relaxed atomic load (`< 2 ns` no-op) without
+//! allocating strings or `TargetRef` payloads.
 
 use std::sync::OnceLock;
 
@@ -68,6 +69,61 @@ fn connect_global_client() -> BuddyClient {
     }
 }
 
+/// Suppression prefix used by the 0.3 `agent-buddy` toolchain.
+const SUPPRESSION_PREFIX: &str = "AGENT_BUDDY";
+/// Pre-migration prefix still widely used by 0.2.x companions and users.
+const LEGACY_SUPPRESSION_PREFIX: &str = "DCC_BUDDY";
+/// Flags `sidecarkit::evaluate_suppression_with` reads under an env prefix.
+/// The CLI passes the prefix explicitly, so sidecarkit's own `config_env`
+/// fallback (which covers endpoints and similar settings) does not apply here.
+const SUPPRESSION_FLAGS: &[&str] = &["MODE", "FORCE_SHOW", "DISABLE", "HEADLESS"];
+
+/// Maps an `AGENT_BUDDY_<FLAG>` lookup to its legacy `DCC_BUDDY_<FLAG>` name.
+fn legacy_suppression_key(key: &str) -> Option<String> {
+    let flag = key.strip_prefix(SUPPRESSION_PREFIX)?.strip_prefix('_')?;
+    SUPPRESSION_FLAGS
+        .contains(&flag)
+        .then(|| format!("{LEGACY_SUPPRESSION_PREFIX}_{flag}"))
+}
+
+/// Env source that keeps legacy `DCC_BUDDY_*` suppression flags working while
+/// giving the canonical `AGENT_BUDDY_*` variables priority.
+///
+/// The 0.3 protocol renamed the prefix, but its config fallback only covers
+/// variables resolved inside the protocol crate. Suppression is evaluated by
+/// the CLI with an explicit prefix, so without this wrapper a legacy
+/// `DCC_BUDDY_MODE=off` / `DCC_BUDDY_DISABLE=1` would silently stop selecting
+/// the no-op client and a `DCC_BUDDY_MODE=force` would no longer connect.
+struct LegacySuppressionEnv<'a, E: sidecarkit::EnvSource>(&'a E);
+
+impl<E: sidecarkit::EnvSource> sidecarkit::EnvSource for LegacySuppressionEnv<'_, E> {
+    fn get(&self, key: &str) -> Option<String> {
+        self.0
+            .get(key)
+            .or_else(|| legacy_suppression_key(key).and_then(|legacy| self.0.get(&legacy)))
+    }
+
+    fn current_exe_str(&self) -> Option<String> {
+        self.0.current_exe_str()
+    }
+
+    fn is_headless_os_session(&self) -> Option<String> {
+        self.0.is_headless_os_session()
+    }
+}
+
+/// Evaluate suppression with both the canonical and legacy env prefixes.
+fn evaluate_suppression() -> sidecarkit::SuppressionReport {
+    evaluate_suppression_with_env(&sidecarkit::ProcessEnv)
+}
+
+/// Evaluate suppression against a custom env source (deterministic in tests).
+fn evaluate_suppression_with_env<E: sidecarkit::EnvSource>(
+    env: &E,
+) -> sidecarkit::SuppressionReport {
+    sidecarkit::evaluate_suppression_with(Some(SUPPRESSION_PREFIX), &LegacySuppressionEnv(env))
+}
+
 /// Whether `global_client()` must select the no-op client for this report.
 ///
 /// A headless session reports `allow_ui=false` but `allow_connect=true`, so
@@ -83,18 +139,18 @@ fn suppress_buddy(report: &sidecarkit::SuppressionReport) -> bool {
 pub(crate) fn global_client() -> &'static BuddyClient {
     static NOOP: OnceLock<BuddyClient> = OnceLock::new();
     static CONNECT: OnceLock<BuddyClient> = OnceLock::new();
-    if suppress_buddy(&sidecarkit::suppression_report("AGENT_BUDDY")) {
+    if suppress_buddy(&evaluate_suppression()) {
         NOOP.get_or_init(BuddyClient::noop)
     } else {
         CONNECT.get_or_init(connect_global_client)
     }
 }
 
-/// Diagnostic summary of whether `dcc-buddy` presence is active or auto-suppressed
+/// Diagnostic summary of whether buddy presence is active or auto-suppressed
 /// (e.g. inside CI, `pytest`, `cargo test`, or `playwright`) via `sidecarkit`.
 #[allow(dead_code)]
 pub(crate) fn buddy_suppression_summary() -> String {
-    sidecarkit::suppression_report("AGENT_BUDDY").summary()
+    evaluate_suppression().summary()
 }
 
 #[inline(always)]
@@ -503,6 +559,100 @@ pub(crate) mod test_support {
             !super::suppress_buddy(&report),
             "interactive desktop must allow the buddy client"
         );
+    }
+
+    #[test]
+    fn legacy_suppression_flags_are_normalized_to_agent_buddy() {
+        use sidecarkit::MapEnv;
+
+        // A legacy DCC_BUDDY_MODE=off on an interactive desktop must still
+        // select the no-op client after the 0.3 prefix rename.
+        let off = evaluate_suppression_with_env(
+            &MapEnv::default()
+                .with_exe("/opt/bin/dccmcp")
+                .with_var("DCC_BUDDY_MODE", "off"),
+        );
+        assert!(super::suppress_buddy(&off), "legacy MODE=off must no-op");
+        assert!(off.summary().contains("ExplicitDisable"));
+
+        // The canonical AGENT_BUDDY_* variable takes precedence over the legacy
+        // one: a force override re-enables the client even if DCC_BUDDY says off.
+        let forced = evaluate_suppression_with_env(
+            &MapEnv::default()
+                .with_exe("/opt/bin/dccmcp")
+                .with_var("DCC_BUDDY_MODE", "off")
+                .with_var("AGENT_BUDDY_MODE", "force"),
+        );
+        assert!(
+            !super::suppress_buddy(&forced),
+            "AGENT_BUDDY_MODE=force must win over legacy DCC_BUDDY_MODE=off"
+        );
+        assert!(forced.summary().contains("AGENT_BUDDY_MODE=force"));
+    }
+
+    #[test]
+    fn legacy_suppression_disable_headless_and_force_show_are_honored() {
+        use sidecarkit::MapEnv;
+
+        // Legacy DISABLE=1 must suppress UI even in an interactive session.
+        let disabled = evaluate_suppression_with_env(
+            &MapEnv::default()
+                .with_exe("/opt/bin/dccmcp")
+                .with_var("DCC_BUDDY_DISABLE", "1"),
+        );
+        assert!(
+            super::suppress_buddy(&disabled),
+            "legacy DISABLE=1 must no-op"
+        );
+
+        // Legacy HEADLESS=1 suppresses UI but allows connecting to a daemon.
+        let headless = evaluate_suppression_with_env(
+            &MapEnv::default()
+                .with_exe("/opt/bin/dccmcp")
+                .with_var("DCC_BUDDY_HEADLESS", "1"),
+        );
+        assert!(
+            super::suppress_buddy(&headless),
+            "legacy HEADLESS=1 must suppress the UI"
+        );
+        assert!(
+            headless.allow_connect,
+            "headless must still allow IPC connect"
+        );
+
+        // Legacy FORCE_SHOW=1 must re-enable the client in a CI-like context.
+        let forced = evaluate_suppression_with_env(
+            &MapEnv::default()
+                .with_var("DCC_BUDDY_FORCE_SHOW", "1")
+                .with_var("CI", "1"),
+        );
+        assert!(
+            !super::suppress_buddy(&forced),
+            "legacy FORCE_SHOW=1 must be honored"
+        );
+    }
+
+    #[test]
+    fn legacy_suppression_key_maps_only_known_flags() {
+        assert_eq!(
+            super::legacy_suppression_key("AGENT_BUDDY_MODE"),
+            Some("DCC_BUDDY_MODE".to_owned())
+        );
+        assert_eq!(
+            super::legacy_suppression_key("AGENT_BUDDY_FORCE_SHOW"),
+            Some("DCC_BUDDY_FORCE_SHOW".to_owned())
+        );
+        assert_eq!(
+            super::legacy_suppression_key("AGENT_BUDDY_DISABLE"),
+            Some("DCC_BUDDY_DISABLE".to_owned())
+        );
+        assert_eq!(
+            super::legacy_suppression_key("AGENT_BUDDY_HEADLESS"),
+            Some("DCC_BUDDY_HEADLESS".to_owned())
+        );
+        // Unknown prefixes and non-suppression flags must not be remapped.
+        assert_eq!(super::legacy_suppression_key("OTHER_MODE"), None);
+        assert_eq!(super::legacy_suppression_key("AGENT_BUDDY_ENDPOINT"), None);
     }
 
     #[test]
