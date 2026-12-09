@@ -270,6 +270,11 @@ pub async fn start_instance(request: StartInstanceRequest) -> anyhow::Result<Val
                 store.save(&operation)?;
             }
 
+            // The owner is already durable. Release the project lock before a
+            // potentially long readiness wait so a second request is not
+            // starved by this project's reuse.
+            drop(launch_lock);
+
             // An explicit --wait-ready request must still perform the
             // readiness check on a reused instance; registration alone is not
             // adapter readiness. Reuse short-circuits the launch path, so this
@@ -303,10 +308,16 @@ pub async fn start_instance(request: StartInstanceRequest) -> anyhow::Result<Val
             } else {
                 blocking == BlockingState::None && local_instance::direct_control_ready(&entry)
             };
-            let blocking = if request.wait_ready && !observed_ready {
-                match blocking {
-                    BlockingState::None => BlockingState::Timeout,
-                    other => other,
+            let blocking = if request.wait_ready {
+                if observed_ready {
+                    // Observed readiness supersedes a stale pre-readiness
+                    // classification such as modal_dialog.
+                    BlockingState::None
+                } else {
+                    match blocking {
+                        BlockingState::None => BlockingState::Timeout,
+                        other => other,
+                    }
                 }
             } else {
                 blocking
@@ -614,6 +625,20 @@ fn find_reusable(
         .collect();
 
     if matched.is_empty() {
+        // A live owner may be awaiting its first registration or recovering a
+        // lost one. Check this *before* adopting any unbound row: convergence
+        // must not replace the owner's project index with an unrelated reuse
+        // record, even when an unbound instance is concurrently available.
+        // An explicit selector must be reconciled against a matching live row.
+        if let Some(operation) = owning_operation.as_ref()
+            && operation.owned
+            && instance_hint.is_none()
+            && owned_pid.is_some_and(crate::application::gateway_ensure::is_process_alive)
+        {
+            return Ok(Reuse::PendingOwner {
+                owning_operation: operation.clone(),
+            });
+        }
         // No project-bound or owned row. A routable, unbound instance opened
         // manually is still reusable: discover it and let the shared decision
         // rule decide whether to attach rather than launching a duplicate host.
@@ -638,13 +663,15 @@ fn find_reusable(
             })
             .collect();
         // The rule accepts only canonical UUID pins. Resolve a short
-        // `--instance-id` selector against the rows that actually matched
-        // before passing it, so a valid selector is not reported unavailable.
+        // `--instance-id` selector against the rows that actually matched.
+        // Only a *unique* match may become a pin: an ambiguous prefix must not
+        // collapse into a successful reuse through the first row in list order.
         let canonical_pin = instance_hint.and_then(|hint| {
-            unbound
+            let mut hits = unbound
                 .iter()
-                .find(|entry| local_instance::instance_matches(entry, hint))
-                .map(|entry| entry.instance_id.to_string())
+                .filter(|entry| local_instance::instance_matches(entry, hint));
+            let first = hits.next()?;
+            (hits.next().is_none()).then(|| first.instance_id.to_string())
         });
         let options = DecideOptions {
             pinned_instance_id: canonical_pin,
@@ -691,17 +718,6 @@ fn find_reusable(
             });
         }
 
-        // A live owner may be awaiting its first registration or recovering a lost one.
-        // An explicit selector must be reconciled against a matching live row.
-        if let Some(operation) = owning_operation.as_ref()
-            && operation.owned
-            && instance_hint.is_none()
-            && owned_pid.is_some_and(crate::application::gateway_ensure::is_process_alive)
-        {
-            return Ok(Reuse::PendingOwner {
-                owning_operation: operation.clone(),
-            });
-        }
         return Ok(Reuse::None);
     }
 

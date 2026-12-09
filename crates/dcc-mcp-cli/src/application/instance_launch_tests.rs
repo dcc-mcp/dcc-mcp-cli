@@ -790,6 +790,49 @@ async fn unbound_reuse_preserves_pending_owner_after_registry_row_disappears() {
 }
 
 #[tokio::test]
+async fn live_owner_is_preserved_when_an_unbound_instance_is_available() {
+    // Review finding: an unbound candidate returned before the PendingOwner
+    // branch let store.save replace the live owner's project index entry.
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "ProjectA", &argv_for(&executable, flag));
+    let registry = dir.path().join("registry");
+    let store = LifecycleStore::new(&registry);
+    let mut owner = LifecycleOperation::new("live-owner", "unity", &project, &executable, None);
+    owner.launched = true;
+    owner.owned = true;
+    owner.pid = Some(std::process::id());
+    store.save(&owner).unwrap();
+    // A routable unbound row of the same type, owned by a *different* process,
+    // is concurrently available. It must not be adopted over the live owner.
+    register_with_process(
+        &registry,
+        "unity",
+        18080,
+        &[],
+        Some(std::process::id().saturating_add(1)),
+        None,
+    );
+
+    let value = start_instance(request(&project, &registry, 300))
+        .await
+        .unwrap();
+
+    assert_eq!(value["ok"], false, "{value}");
+    assert_eq!(value["launched"], false, "{value}");
+    assert_eq!(value["blocking_state"], "adapter_bootstrap", "{value}");
+    assert_eq!(
+        store
+            .find_owned("unity", &project)
+            .unwrap()
+            .unwrap()
+            .operation_id,
+        "live-owner",
+        "converging on an unbound row must not replace the live owner index"
+    );
+}
+
+#[tokio::test]
 async fn ambiguous_project_binding_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let (executable, flag) = noop_executable();
