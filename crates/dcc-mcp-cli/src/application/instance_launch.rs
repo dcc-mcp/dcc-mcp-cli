@@ -270,11 +270,65 @@ pub async fn start_instance(request: StartInstanceRequest) -> anyhow::Result<Val
                 store.save(&operation)?;
             }
 
-            let ready =
-                blocking == BlockingState::None && local_instance::direct_control_ready(&entry);
+            // An explicit --wait-ready request must still perform the
+            // readiness check on a reused instance; registration alone is not
+            // adapter readiness. Reuse short-circuits the launch path, so this
+            // is the only place that check can run for this branch.
+            let mut readiness = None;
+            if request.wait_ready {
+                let remaining = request
+                    .timeout
+                    .saturating_sub(started.elapsed())
+                    .max(Duration::from_secs(1));
+                readiness = Some(
+                    local_control::wait_ready_local(
+                        request.registry_dir.clone(),
+                        WaitReadyRequest {
+                            dcc_type: Some(dcc_type.clone()),
+                            instance_id: Some(entry.instance_id.to_string()),
+                            required: request.required.clone(),
+                            timeout: remaining,
+                            interval: request.interval,
+                        },
+                    )
+                    .await?,
+                );
+            }
+            let observed_ready = readiness
+                .as_ref()
+                .and_then(|value| value.get("ready").and_then(Value::as_bool))
+                .unwrap_or(false);
+            let ready = if request.wait_ready {
+                observed_ready
+            } else {
+                blocking == BlockingState::None && local_instance::direct_control_ready(&entry)
+            };
+            let blocking = if request.wait_ready && !observed_ready {
+                match blocking {
+                    BlockingState::None => BlockingState::Timeout,
+                    other => other,
+                }
+            } else {
+                blocking
+            };
+            if request.wait_ready {
+                // Persist the readiness-derived state only for an explicit
+                // wait; otherwise the unbound reuse record already saved above
+                // must keep the pending owner index intact.
+                operation.blocking_state = Some(blocking.as_str().to_string());
+                store.save_unbound(&operation)?;
+            }
 
-            let mut value =
-                report.terminal(&entry, true, blocking, ready, &plan, &operation, 1, None);
+            let mut value = report.terminal(
+                &entry,
+                true,
+                blocking,
+                ready,
+                &plan,
+                &operation,
+                1,
+                readiness.as_ref(),
+            );
             value["converged_on_operation_id"] =
                 converged.map(Value::String).unwrap_or(Value::Null);
             return Ok(value);
@@ -583,8 +637,17 @@ fn find_reusable(
                 scene_dirty: false,
             })
             .collect();
+        // The rule accepts only canonical UUID pins. Resolve a short
+        // `--instance-id` selector against the rows that actually matched
+        // before passing it, so a valid selector is not reported unavailable.
+        let canonical_pin = instance_hint.and_then(|hint| {
+            unbound
+                .iter()
+                .find(|entry| local_instance::instance_matches(entry, hint))
+                .map(|entry| entry.instance_id.to_string())
+        });
         let options = DecideOptions {
-            pinned_instance_id: instance_hint.map(str::to_owned),
+            pinned_instance_id: canonical_pin,
             local_processes: unbound
                 .iter()
                 .filter(|entry| entry.pid.or(entry.host_pid).is_some())

@@ -463,6 +463,36 @@ async fn unbound_live_instance_is_reused_without_launching_another_host() {
 }
 
 #[tokio::test]
+async fn reused_instance_honours_wait_ready_and_short_instance_hint() {
+    // Review findings: a reuse must still run the requested readiness check,
+    // and a short --instance-id must be resolved before reaching the rule.
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "MyProject", &argv_for(&executable, flag));
+    republish_plan_for_dcc(&project, "maya");
+    let registry = dir.path().join("registry");
+    let entry = register(&registry, "maya", 18080, &[]);
+
+    let mut req = request(&project, &registry, 300);
+    req.dcc_type = "maya".to_owned();
+    req.authorized = false;
+    req.wait_ready = true;
+    req.instance_id = Some(local_instance::instance_short(&entry));
+    let value = start_instance(req).await.unwrap();
+
+    assert_eq!(value["reused"], true, "{value}");
+    assert_eq!(value["launched"], false, "{value}");
+    assert_eq!(
+        value["instance_id"],
+        entry.instance_id.to_string(),
+        "{value}"
+    );
+    // --wait-ready must produce an observed readiness result, not just reuse.
+    assert!(value.get("readiness").is_some(), "{value}");
+    assert!(value.get("readiness_attempts").is_some(), "{value}");
+}
+
+#[tokio::test]
 async fn multiple_unbound_instances_block_instead_of_launching_a_duplicate() {
     // Review finding: two unbound rows make the rule return blocked; an
     // authorized request must not then fall through and spawn a new host.
