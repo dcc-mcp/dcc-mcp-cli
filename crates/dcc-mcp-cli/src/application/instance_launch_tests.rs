@@ -426,6 +426,39 @@ async fn existing_project_bound_instance_is_reused_without_launching() {
 }
 
 #[tokio::test]
+async fn unbound_live_instance_is_reused_without_launching_another_host() {
+    // Acceptance: a Maya opened without the project binding is reusable once
+    // discovery can see it; no second host is spawned and the same id is kept.
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "MyProject", &argv_for(&executable, flag));
+    // Republish the validated plan for Maya so plan validation passes before
+    // the reuse stage sees the unbound live instance.
+    let plan_path = project.join(".dcc-mcp").join("launch-plan.json");
+    let mut plan: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&plan_path).unwrap()).unwrap();
+    plan["dcc_type"] = serde_json::Value::String("maya".to_owned());
+    std::fs::write(&plan_path, serde_json::to_string(&plan).unwrap()).unwrap();
+    let registry = dir.path().join("registry");
+    let entry = register(&registry, "maya", 18080, &[]);
+
+    let mut req = request(&project, &registry, 300);
+    req.dcc_type = "maya".to_owned();
+    req.authorized = false;
+    let value = start_instance(req).await.unwrap();
+
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(value["reused"], true, "{value}");
+    assert_eq!(value["launched"], false, "{value}");
+    assert_eq!(
+        value["instance_id"],
+        entry.instance_id.to_string(),
+        "{value}"
+    );
+    assert_eq!(value["stage"], "terminal", "{value}");
+}
+
+#[tokio::test]
 async fn second_identical_request_converges_on_the_same_instance() {
     let dir = tempfile::tempdir().unwrap();
     let (executable, flag) = noop_executable();

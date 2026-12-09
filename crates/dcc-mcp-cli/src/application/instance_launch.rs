@@ -23,6 +23,9 @@ use serde_json::{Value, json};
 
 use crate::application::local_control;
 use crate::application::local_instance;
+use crate::domain::instance_reuse::DecideOptions;
+use crate::domain::instance_reuse::ObservedInstance;
+use crate::domain::instance_reuse::decide_instance_reuse;
 use crate::domain::rest::WaitReadyRequest;
 use crate::domain::start_instance::{
     BlockingState, DCC_TYPE_ENV, LIFECYCLE_OPERATION_SCHEMA_VERSION, LaunchPlan, LaunchStage,
@@ -535,7 +538,51 @@ fn find_reusable(
                 .is_some_and(|owner| entry_matches_operation(entry, owner))
         })
         .collect();
+
     if matched.is_empty() {
+        // No project-bound or owned row. A routable, unbound instance opened
+        // manually is still reusable: discover it and let the shared decision
+        // rule decide whether to attach rather than launching a duplicate host.
+        // Entries bound to a different project are never adopted.
+        let unbound: Vec<ServiceEntry> =
+            local_instance::select_entries(registry_dir, Some(dcc_type), instance_hint)?
+                .into_iter()
+                .filter(|entry| entry_project(entry).is_none())
+                .filter(local_instance::direct_control_ready)
+                .collect();
+        if !unbound.is_empty() {
+            let observations: Vec<ObservedInstance> = unbound
+                .iter()
+                .map(|entry| ObservedInstance {
+                    instance_id: entry.instance_id.to_string(),
+                    dcc_type: entry.dcc_type.clone(),
+                    pid: entry.pid.or(entry.host_pid).unwrap_or(0),
+                    routable: true,
+                    scene_dirty: false,
+                })
+                .collect();
+            let options = DecideOptions {
+                pinned_instance_id: instance_hint.map(str::to_owned),
+                ..DecideOptions::new()
+            };
+            let decision = decide_instance_reuse(&observations, dcc_type, &options);
+            let reusable = decision.action == crate::domain::instance_reuse::ATTACH
+                || decision.action == crate::domain::instance_reuse::NEW_SCENE;
+            if reusable
+                && let Some(entry) = unbound.iter().find(|entry| {
+                    decision
+                        .instance_id
+                        .as_ref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(&entry.instance_id.to_string()))
+                })
+            {
+                return Ok(Reuse::Instance {
+                    entry: entry.clone(),
+                    owning_operation: None,
+                });
+            }
+        }
+
         // A live owner may be awaiting its first registration or recovering a lost one.
         // An explicit selector must be reconciled against a matching live row.
         if let Some(operation) = owning_operation.as_ref()
