@@ -48,14 +48,16 @@ fn needs_legacy_fallback(canonical: &str, explicit_endpoint: bool, connected: bo
 /// Connect the process-wide buddy client, honoring an in-flight companion.
 ///
 /// The `force` flag means the CLI suppression gate resolved an explicit
-/// `MODE=force` / `FORCE_SHOW=1` override (canonical or legacy). In that case
-/// `BuddyClient::global()` cannot be used: `agent-buddy-client 0.3.0` re-checks
-/// its own hardcoded `AGENT_BUDDY` prefix with a plain `ProcessEnv` and would
-/// re-suppress under CI/test, caching a no-op forever. `try_connect_to()` skips
-/// that policy while still honoring `AGENT_BUDDY_DISABLE` and keeping the
-/// self-healing reconnect, so the normalized force decision reaches the
-/// companion. The auto path keeps all upstream behavior (environment overrides,
-/// headless suppression, guardian auto-ensure, self-healing reconnect).
+/// `MODE=force` / `FORCE_SHOW=1` override (canonical or legacy). When the
+/// upstream client's own re-check accepts that override, keep using
+/// `BuddyClient::global()`: it is the only path that honors an explicit
+/// `AGENT_BUDDY_AUTO_ENSURE=1` (guardian auto-ensure) alongside endpoint
+/// overrides and self-healing reconnect. Only when the upstream re-check would
+/// discard the normalized decision (a legacy flag under CI/test, which
+/// `agent-buddy-client 0.3.0` cannot see with its hardcoded `AGENT_BUDDY`
+/// prefix) do we attach directly with `try_connect_to()` instead of caching the
+/// upstream no-op. That upstream path would not start a guardian anyway under
+/// CI/test, so the direct attach preserves the CLI's force decision.
 ///
 /// When the client is disconnected and no endpoint was explicitly configured,
 /// probe the legacy `dcc-buddy-v1` pipe so a 0.2.x companion keeps receiving CLI
@@ -63,7 +65,7 @@ fn needs_legacy_fallback(canonical: &str, explicit_endpoint: bool, connected: bo
 /// successful legacy attach is fully compatible.
 fn connect_global_client(force: bool) -> BuddyClient {
     let canonical = agent_buddy_protocol::resolve_endpoint();
-    let primary = if force {
+    let primary = if force && upstream_rejects_force(&sidecarkit::ProcessEnv) {
         BuddyClient::try_connect_to(canonical.clone())
     } else {
         BuddyClient::global().clone()
@@ -156,6 +158,26 @@ fn suppress_buddy(report: &sidecarkit::SuppressionReport) -> bool {
 /// [`connect_global_client`].
 fn force_attach(report: &sidecarkit::SuppressionReport) -> bool {
     matches!(report.mode, sidecarkit::SidecarMode::Force)
+}
+
+/// Whether the upstream `agent-buddy-client 0.3.0` policy would reject a force
+/// override that the CLI gate already accepted.
+///
+/// The client re-checks suppression with a hardcoded `AGENT_BUDDY` prefix and a
+/// plain [`sidecarkit::ProcessEnv`], so legacy-only overrides (for example
+/// `DCC_BUDDY_MODE=force`) are invisible to it and are suppressed under CI/test.
+/// `global()` would then cache a no-op forever. In that case only, attach
+/// directly via `try_connect_to()` instead. Keep using `global()` whenever the
+/// upstream re-check already allows connecting, so guardian auto-ensure and the
+/// other upstream policies stay intact.
+fn upstream_rejects_force<E: sidecarkit::EnvSource>(env: &E) -> bool {
+    // `global()` re-checks with a hardcoded `AGENT_BUDDY` prefix and a plain
+    // process env, so evaluate exactly that view. In an explicit force mode
+    // sidecarkit decides at the first step (MODE/FORCE_SHOW) and returns early,
+    // so a direct `sidecarkit::ProcessEnv` is a faithful prediction of whether
+    // the upstream client would connect or cache a no-op.
+    let report = sidecarkit::evaluate_suppression_with(Some(SUPPRESSION_PREFIX), env);
+    !report.allow_connect
 }
 
 pub(crate) fn global_client() -> &'static BuddyClient {
@@ -730,6 +752,49 @@ pub(crate) mod test_support {
     }
 
     #[test]
+    fn upstream_accepts_canonical_force_to_preserve_auto_ensure() {
+        use sidecarkit::MapEnv;
+
+        // A canonical AGENT_BUDDY_MODE=force is visible to the upstream client's
+        // hardcoded AGENT_BUDDY re-check even under CI. The CLI must keep the
+        // global() path so an explicit AGENT_BUDDY_AUTO_ENSURE=1 still selects
+        // EnsureGuardian when no companion is running.
+        let env = MapEnv::default()
+            .with_var("CI", "1")
+            .with_var("AGENT_BUDDY_MODE", "force");
+        assert!(
+            !super::upstream_rejects_force(&env),
+            "canonical force must stay on the upstream path so auto-ensure works"
+        );
+
+        // The same force decision on an interactive desktop is also accepted.
+        let desktop = MapEnv::default().with_var("AGENT_BUDDY_MODE", "force");
+        assert!(!super::upstream_rejects_force(&desktop));
+    }
+
+    #[test]
+    fn upstream_rejects_legacy_force_under_ci() {
+        use sidecarkit::MapEnv;
+
+        // A legacy DCC_BUDDY_MODE=force is normalized by the CLI gate but is
+        // invisible to the upstream AGENT_BUDDY re-check under CI; global()
+        // would cache a no-op, so the direct-attach path must be used.
+        let legacy = MapEnv::default()
+            .with_var("CI", "1")
+            .with_var("DCC_BUDDY_MODE", "force");
+        assert!(
+            super::upstream_rejects_force(&legacy),
+            "legacy force under CI must bypass the upstream no-op"
+        );
+
+        // A legacy FORCE_SHOW=1 is invisible upstream for the same reason.
+        let force_show = MapEnv::default()
+            .with_var("CI", "1")
+            .with_var("DCC_BUDDY_FORCE_SHOW", "1");
+        assert!(super::upstream_rejects_force(&force_show));
+    }
+
+    #[test]
     fn global_client_auto_suppresses_inside_cargo_test() {
         const CHILD: &str = "DCCMCP_TEST_BUDDY_SUPPRESSION_CHILD";
         const NAME: &str =
@@ -808,11 +873,10 @@ pub(crate) mod test_support {
     }
 
     /// Regression for the migration NACK: under CI, an explicit force override
-    /// must reach the upstream client and actually attach, even when the
-    /// override is a legacy flag or uses a different spelling than MODE. The
-    /// CLI gate resolves both, but `agent-buddy-client 0.3.0` hardcodes
-    /// `AGENT_BUDDY` + `ProcessEnv`; using its `global()` path would re-suppress
-    /// under CI and cache a no-op forever. Direct attach avoids that policy.
+    /// must reach the companion and actually attach. Canonical force stays on
+    /// the upstream `global()` path (preserving guardian auto-ensure); legacy
+    /// flags take a direct attach because `agent-buddy-client 0.3.0` hardcodes
+    /// `AGENT_BUDDY` + `ProcessEnv` and would otherwise cache a no-op.
     #[test]
     fn force_overrides_attach_to_upstream_client_under_ci() {
         const CHILD: &str = "DCCMCP_TEST_FORCE_OVERRIDE_CHILD";
@@ -831,9 +895,13 @@ pub(crate) mod test_support {
         }
 
         // Each scenario gets a unique endpoint so parallel runs never collide.
-        for (index, scenario) in ["legacy_mode_force", "legacy_force_show_with_auto_mode"]
-            .into_iter()
-            .enumerate()
+        for (index, scenario) in [
+            "legacy_mode_force",
+            "legacy_force_show_with_auto_mode",
+            "canonical_mode_force",
+        ]
+        .into_iter()
+        .enumerate()
         {
             let endpoint = if cfg!(windows) {
                 format!(
@@ -882,9 +950,11 @@ pub(crate) mod test_support {
                 .env_remove("AGENT_BUDDY_HEADLESS")
                 .env_remove("DCC_BUDDY_HEADLESS")
                 .env_remove("SIDECARKIT_HEADLESS")
-                .env_remove("AGENT_BUDDY_ENDPOINT")
                 .env_remove("DCC_BUDDY_ENDPOINT")
                 .env_remove("SIDECARKIT_ENDPOINT");
+            // Keep the explicit AGENT_BUDDY_ENDPOINT set above: removing it here
+            // would make the child fall back to the default endpoint and never
+            // reach this test's fake companion.
             match scenario {
                 "legacy_mode_force" => {
                     cmd.env("DCC_BUDDY_MODE", "force");
@@ -894,6 +964,11 @@ pub(crate) mod test_support {
                     // legacy FORCE_SHOW=1 must still win the gate and attach.
                     cmd.env("AGENT_BUDDY_MODE", "auto")
                         .env("DCC_BUDDY_FORCE_SHOW", "1");
+                }
+                "canonical_mode_force" => {
+                    // A canonical force is visible to the upstream re-check,
+                    // so it stays on the global() path and must still attach.
+                    cmd.env("AGENT_BUDDY_MODE", "force");
                 }
                 other => panic!("unexpected scenario: {other}"),
             }
