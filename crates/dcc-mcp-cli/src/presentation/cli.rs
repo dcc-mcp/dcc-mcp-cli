@@ -425,7 +425,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
     let mut human_capabilities_view = None;
     let mut value = match command {
         Command::Cua { .. } => unreachable!("CUA was forwarded before setup"),
-        Command::Mcp { action } => mcp::run(action, &base_url).await?,
+        Command::Mcp { action } => mcp::run(action, &base_url, agent_session_id.as_deref()).await?,
         Command::Discover { dcc_type, paths } => to_json(
             crate::application::dcc_discovery::discover_dcc_installations(
                 dcc_type.as_deref(),

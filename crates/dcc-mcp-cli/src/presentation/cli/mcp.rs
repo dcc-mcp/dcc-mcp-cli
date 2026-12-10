@@ -108,7 +108,11 @@ pub(crate) struct McpPromptGetArgs {
     arguments_json: String,
 }
 
-pub(crate) async fn run(action: McpAction, default_base_url: &str) -> anyhow::Result<Value> {
+pub(crate) async fn run(
+    action: McpAction,
+    default_base_url: &str,
+    agent_session_id: Option<&str>,
+) -> anyhow::Result<Value> {
     match action {
         McpAction::Initialize(args) => {
             let mut client = new_mcp_client(&args.connection, default_base_url)?
@@ -133,7 +137,14 @@ pub(crate) async fn run(action: McpAction, default_base_url: &str) -> anyhow::Re
                     .transpose()?;
                 let mut client = new_mcp_client(&args.connection, default_base_url)?;
                 let companion = crate::application::buddy::global_client();
-                let feedback_meta = companion.is_connected().then(|| meta.clone()).flatten();
+                let feedback_meta = if companion.is_connected() {
+                    crate::application::call_attribution::attach_agent_session_id(
+                        meta.clone(),
+                        agent_session_id,
+                    )?
+                } else {
+                    None
+                };
                 let tool = args.name.clone();
                 crate::application::buddy::emit_call_begin(
                     companion,

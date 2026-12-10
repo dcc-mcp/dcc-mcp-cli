@@ -635,10 +635,16 @@ pub(crate) mod test_support {
                 42
             },
         );
-        let (value, _) = tokio::join!(pending, async {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            release.send(()).unwrap();
-        });
+        let (value, _) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(pending, async {
+                while frames.lock().unwrap().len() < 2 {
+                    tokio::task::yield_now().await;
+                }
+                release.send(()).unwrap();
+            })
+        })
+        .await
+        .expect("pending feedback must precede the response");
         assert_eq!(value, 42);
         let events = decode_events(&frames, 2);
         assert!(matches!(
