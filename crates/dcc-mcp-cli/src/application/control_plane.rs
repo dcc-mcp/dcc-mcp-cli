@@ -380,29 +380,39 @@ impl DccControlPlane {
         let client =
             DccMcpClient::with_gateway(self.endpoint.clone(), HttpGateway::with_timeout(timeout))
                 .with_transport(self.transport);
-        let result = match (dcc_type, instance_id) {
-            (Some(dcc_type), Some(instance_id)) => client
-                .direct_call(DirectCallRequest {
-                    dcc_type,
-                    instance_id,
-                    backend_tool: tool_slug,
-                    arguments,
-                    meta,
-                })
-                .await
-                .map_err(anyhow::Error::from),
-            (None, None) => client
-                .call(CallRequest {
-                    tool_slug,
-                    arguments,
-                    meta,
-                })
-                .await
-                .map_err(anyhow::Error::from),
-            _ => Err(anyhow::anyhow!(
-                "call requires both --dcc-type and --instance-id for direct backend-tool calls"
-            )),
+        let request = async {
+            match (dcc_type, instance_id) {
+                (Some(dcc_type), Some(instance_id)) => client
+                    .direct_call(DirectCallRequest {
+                        dcc_type,
+                        instance_id,
+                        backend_tool: tool_slug,
+                        arguments,
+                        meta,
+                    })
+                    .await
+                    .map_err(anyhow::Error::from),
+                (None, None) => client
+                    .call(CallRequest {
+                        tool_slug,
+                        arguments,
+                        meta,
+                    })
+                    .await
+                    .map_err(anyhow::Error::from),
+                _ => Err(anyhow::anyhow!(
+                    "call requires both --dcc-type and --instance-id for direct backend-tool calls"
+                )),
+            }
         };
+        let result = buddy::observe_call(
+            buddy_client,
+            buddy_meta.as_ref(),
+            buddy_dcc.as_deref(),
+            buddy_slug.as_deref().unwrap_or_default(),
+            request,
+        )
+        .await;
         if buddy_connected {
             let ok = result
                 .as_ref()
@@ -819,12 +829,18 @@ impl DccControlPlane {
         }
         // Local mode owns and auto-starts the machine gateway, so batches use
         // its REST endpoint even though single calls can take the direct MCP path.
-        let result =
+        let client =
             DccMcpClient::with_gateway(self.endpoint.clone(), HttpGateway::with_timeout(timeout))
-                .with_transport(self.transport)
-                .call_batch(body)
-                .await
-                .map_err(anyhow::Error::from);
+                .with_transport(self.transport);
+        let result = buddy::observe_call(
+            buddy_client,
+            buddy_meta.as_ref(),
+            None,
+            "call_batch",
+            client.call_batch(body),
+        )
+        .await
+        .map_err(anyhow::Error::from);
         if buddy_connected {
             let ok = result
                 .as_ref()

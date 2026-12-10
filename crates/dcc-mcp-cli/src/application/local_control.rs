@@ -460,7 +460,7 @@ pub(crate) async fn call_local_with_buddy(
             buddy_slug.as_deref().unwrap_or_default(),
         );
     }
-    let result = call_local_inner(
+    let request = call_local_inner(
         registry_dir,
         tool_slug,
         dcc_type,
@@ -468,6 +468,13 @@ pub(crate) async fn call_local_with_buddy(
         arguments,
         meta,
         timeout,
+    );
+    let result = buddy::observe_call(
+        buddy,
+        buddy_meta.as_ref(),
+        buddy_dcc.as_deref(),
+        buddy_slug.as_deref().unwrap_or_default(),
+        request,
     )
     .await;
     if buddy_connected {
