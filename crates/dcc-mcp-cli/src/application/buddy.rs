@@ -20,7 +20,15 @@ const TERMINAL_ACK_TIMEOUT: Duration = Duration::from_secs(1);
 /// CLI processes can exit immediately after a result or cancellation. Use one
 /// ordered channel with acknowledgements so no queued begin can outlive its end.
 fn emit(client: &BuddyClient, event: BuddyEvent) {
-    let _ = client.emit_sync(event, FEEDBACK_ACK_TIMEOUT);
+    // The process can exit as soon as a terminal status is emitted.
+    let timeout = match &event {
+        BuddyEvent::Status {
+            status: BuddyStatus::Done | BuddyStatus::Failed,
+            ..
+        } => TERMINAL_ACK_TIMEOUT,
+        _ => FEEDBACK_ACK_TIMEOUT,
+    };
+    let _ = client.emit_sync(event, timeout);
 }
 
 /// Report pending responses without retrying work or inventing progress.
@@ -432,9 +440,8 @@ fn emit_search_end_inner(
             target: target.clone(),
         },
     );
-    // The CLI can exit immediately after this status. Allow a busy companion
-    // to acknowledge it without extending the budget for intermediate events.
-    let _ = client.emit_sync(
+    emit(
+        client,
         BuddyEvent::Status {
             session,
             status: if ok {
@@ -446,7 +453,6 @@ fn emit_search_end_inner(
             progress: None,
             target,
         },
-        TERMINAL_ACK_TIMEOUT,
     );
 }
 
@@ -631,6 +637,7 @@ pub(crate) mod test_support {
     struct RecordingTransport {
         frames: Arc<Mutex<Vec<String>>>,
         pong: Option<u64>,
+        ack_budgets: Arc<Mutex<Vec<Duration>>>,
     }
 
     impl BuddyTransport for RecordingTransport {
@@ -642,7 +649,8 @@ pub(crate) mod test_support {
             Ok(())
         }
 
-        fn read_line_timeout(&mut self, _timeout: Duration) -> std::io::Result<Option<String>> {
+        fn read_line_timeout(&mut self, timeout: Duration) -> std::io::Result<Option<String>> {
+            self.ack_budgets.lock().unwrap().push(timeout);
             Ok(self.pong.take().map(|token| {
                 serde_json::json!({
                     "pong": token, "protocol_version": 2, "version": "test", "pid": 1
@@ -778,19 +786,41 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn recording_client() -> (BuddyClient, Arc<Mutex<Vec<String>>>) {
+        recording_client_with_budgets(Arc::default())
+    }
+
+    fn recording_client_with_budgets(
+        ack_budgets: Arc<Mutex<Vec<Duration>>>,
+    ) -> (BuddyClient, Arc<Mutex<Vec<String>>>) {
         let frames = Arc::new(Mutex::new(Vec::new()));
         let client = BuddyClient::from_transports(
             "mock://cli-test",
             Box::new(RecordingTransport {
                 frames: Arc::clone(&frames),
                 pong: None,
+                ack_budgets: Arc::clone(&ack_budgets),
             }),
             Box::new(RecordingTransport {
                 frames: Arc::clone(&frames),
                 pong: None,
+                ack_budgets,
             }),
         );
         (client, frames)
+    }
+
+    #[test]
+    fn call_completion_allows_a_delayed_terminal_ack() {
+        for ok in [true, false] {
+            let budgets = Arc::default();
+            let (client, _) = recording_client_with_budgets(Arc::clone(&budgets));
+            emit_call_end(&client, None, Some("maya"), "publish", ok, None);
+            let observed = budgets.lock().unwrap();
+            assert_eq!(observed.len(), 2);
+            assert!(observed[0] <= FEEDBACK_ACK_TIMEOUT);
+            assert!(observed[1] >= Duration::from_millis(200));
+            assert!(observed[1] <= TERMINAL_ACK_TIMEOUT);
+        }
     }
 
     pub(crate) fn decode_events(
