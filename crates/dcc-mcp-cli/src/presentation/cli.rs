@@ -168,10 +168,12 @@ impl Args {
             Command::Verify { .. }
                 | Command::Components {
                     action: super::components_cmd::ComponentsAction::InstallVerified(_)
+                        | super::components_cmd::ComponentsAction::CheckUpdate { .. }
                 }
         ) {
-            // A fixed-byte offline installation cannot apply an unrelated staged
-            // update, launch a gateway, or refresh an update cache on entry.
+            // A fixed-byte offline installation or a read-only version check
+            // cannot apply an unrelated staged update, launch a gateway, or
+            // refresh an update cache on entry.
             args.no_update_maintenance = true;
             args.no_auto_gateway = true;
         }

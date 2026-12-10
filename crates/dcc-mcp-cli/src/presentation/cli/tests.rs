@@ -32,6 +32,21 @@ fn verification_disables_automatic_maintenance_and_gateway_startup() {
 }
 
 #[test]
+fn check_update_disables_automatic_maintenance_and_gateway_startup() {
+    for component in ["dcc-cua", "dcc-buddy"] {
+        let args = Args::try_parse_annotated_from([
+            "dcc-mcp-cli",
+            "components",
+            "check-update",
+            component,
+        ])
+        .unwrap();
+        assert!(args.no_auto_gateway);
+        assert!(args.no_update_maintenance);
+    }
+}
+
+#[test]
 fn result_view_flags_are_global_and_invalid_pointers_fail_before_dispatch() {
     let args = Args::try_parse_from([
         "dcc-mcp-cli",

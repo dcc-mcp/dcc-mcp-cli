@@ -1,5 +1,6 @@
 //! Installation boundary for independently released companion executables.
 
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io::Write;
@@ -229,7 +230,19 @@ impl ComponentService {
         }
     }
 
-    pub async fn ensure(&self, requested_version: Option<&str>) -> anyhow::Result<Value> {
+    /// Compare the installed component with its official stable manifest.
+    pub async fn check_update(&self) -> anyhow::Result<Value> {
+        let status = self.status()?;
+        let manifest = tokio::time::timeout(Duration::from_secs(6), self.fetch_manifest(None))
+            .await
+            .context("Timed out checking the official companion version")??;
+        component_update_status(status, &manifest.version, self.spec.name)
+    }
+
+    async fn fetch_manifest(
+        &self,
+        requested_version: Option<&str>,
+    ) -> anyhow::Result<InstallManifest> {
         let name = self.spec.name;
         let manifest_url = manifest_url(self.spec, self.target, requested_version)?;
         let manifest_bytes =
@@ -237,6 +250,12 @@ impl ComponentService {
         let manifest: InstallManifest = serde_json::from_slice(&manifest_bytes)
             .with_context(|| format!("official {name} install manifest is invalid JSON"))?;
         validate_install_manifest(self.spec, &manifest, self.target, requested_version)?;
+        Ok(manifest)
+    }
+
+    pub async fn ensure(&self, requested_version: Option<&str>) -> anyhow::Result<Value> {
+        let name = self.spec.name;
+        let manifest = self.fetch_manifest(requested_version).await?;
 
         let install_dir = self
             .current_exe
@@ -348,6 +367,73 @@ impl ComponentService {
             .parent()
             .context("dcc-mcp-cli executable has no parent directory")?
             .join(self.spec.component_file_name()))
+    }
+}
+
+fn component_update_status(
+    mut status: Value,
+    latest: &str,
+    component: &str,
+) -> anyhow::Result<Value> {
+    let latest = Version::parse(latest)?;
+    let current = status["version"].as_str().map(Version::parse).transpose()?;
+    // Semantic-version precedence ignores build metadata. Two versions that
+    // differ only in metadata are the same release, not an upgrade.
+    let update_available = current
+        .as_ref()
+        .is_some_and(|version| version.cmp_precedence(&latest) == Ordering::Less);
+    let install_recommended = current.is_none() || update_available;
+    let update_command =
+        install_recommended.then(|| format!("dccmcp components ensure {component} --yes"));
+    status["latest_version"] = json!(latest.to_string());
+    status["update_available"] = json!(update_available);
+    status["update_command"] = json!(update_command);
+    Ok(status)
+}
+
+#[cfg(test)]
+mod update_status_contract {
+    use super::*;
+
+    #[test]
+    fn guidance_tracks_installed_versions_and_missing_components() {
+        let old =
+            component_update_status(json!({"version":"1.2.0"}), "1.3.0", "dcc-buddy").unwrap();
+        assert_eq!(old["update_available"], true);
+        assert_eq!(
+            old["update_command"],
+            "dccmcp components ensure dcc-buddy --yes"
+        );
+        let new =
+            component_update_status(json!({"version":"1.4.0"}), "1.3.0", "dcc-buddy").unwrap();
+        assert_eq!(new["update_available"], false);
+        assert!(new["update_command"].is_null());
+        let missing =
+            component_update_status(json!({"status":"missing"}), "1.3.0", "dcc-cua").unwrap();
+        assert_eq!(missing["status"], "missing");
+        assert_eq!(
+            missing["update_command"],
+            "dccmcp components ensure dcc-cua --yes"
+        );
+    }
+
+    #[test]
+    fn build_metadata_does_not_trigger_an_update() {
+        // Build metadata is ignored by semver precedence, so a version that
+        // differs only in metadata must not be reported as an upgrade.
+        let same_release = component_update_status(
+            json!({"version":"1.3.0+build.7"}),
+            "1.3.0+build.1",
+            "dcc-cua",
+        )
+        .unwrap();
+        assert_eq!(same_release["update_available"], false);
+        assert!(same_release["update_command"].is_null());
+
+        // A genuine lower precedence with metadata must still be detected.
+        let older = component_update_status(json!({"version":"1.2.9+build.7"}), "1.3.0", "dcc-cua")
+            .unwrap();
+        assert_eq!(older["update_available"], true);
     }
 }
 
