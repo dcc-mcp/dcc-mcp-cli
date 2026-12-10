@@ -74,7 +74,7 @@ const DEFAULT_WAIT_READY_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_START_INSTANCE_TIMEOUT_SECS: u64 = 300;
 
 #[derive(Debug, Parser)]
-#[command(name = "dccmcp", about, version)]
+#[command(name = "dccmcp", bin_name = "dccmcp", about, version)]
 pub struct Args {
     #[arg(long, global = true, env = "DCC_MCP_BASE_URL")]
     base_url: Option<String>,
@@ -309,7 +309,7 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
     } = args;
 
     if let Command::Cua { args } = &command {
-        std::process::exit(crate::application::cua::run(args)?);
+        std::process::exit(crate::application::cua::run_async(args, non_interactive).await?);
     }
     let transport = transport_args.transport;
     let output = match &command {
@@ -388,6 +388,9 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
         );
     }
 
+    // An explicitly selected gateway (`--gateway`/`--base-url`, including
+    // `local`) is a routing constraint: CUA auto-discovery must never bypass it.
+    let gateway_explicit = gateway.is_some() || base_url.is_some();
     let profile_path = gateway_profile::default_profile_path();
     let profile_store = gateway_profile::GatewayProfileStore::load(&profile_path)?;
     let gateway_target = profile_store.resolve(gateway.as_deref(), base_url.as_deref())?;
@@ -655,7 +658,38 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
                     .transpose()?;
                 let meta = attach_agent_session_id(meta, agent_session_id.as_deref())?;
                 let request_timeout = Duration::from_secs(effective_timeout.max(1));
-                if wait {
+                let direct_cua = crate::application::cua::direct_route_allowed(
+                    dcc_type.as_deref(),
+                    gateway_target.is_local(),
+                    gateway_explicit,
+                    require_gateway,
+                    instance_id.as_deref(),
+                    transport == crate::application::client::TransportMode::Rest,
+                );
+                let cua_result = if direct_cua {
+                    match crate::application::cua::call_mcp_tool(
+                        &tool_slug,
+                        arguments.clone(),
+                        meta.clone(),
+                        agent_session_id.clone(),
+                        false,
+                        request_timeout,
+                        non_interactive,
+                    )
+                    .await?
+                    {
+                        crate::application::cua::CuaCall::Handled(value) => Some(value),
+                        crate::application::cua::CuaCall::Unsupported(reason) => {
+                            let _ = writer.diagnostic(&reason);
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some(value) = cua_result {
+                    value
+                } else if wait {
                     let mut progress = JobProgressReporter::default();
                     control
                         .call_and_wait_with_progress(

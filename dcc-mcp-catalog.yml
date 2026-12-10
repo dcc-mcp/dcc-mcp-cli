@@ -177,15 +177,16 @@ entries:
     url: "https://github.com/dcc-mcp/dcc-mcp-nuke"
     issues_url: "https://github.com/dcc-mcp/dcc-mcp-nuke/issues"
     tags: ["adapter", "nuke", "official", "pip", "compositing"]
-    version: "0.13.1"
-    min_core_version: "0.19.45"
+    version: "0.21.1"
+    min_core_version: "0.22.2"
+    core_requirement: ">=0.22.2,<0.23.0"
     maintainer: "dcc-mcp"
     install:
       type: pip
       pip_package: "dcc-mcp-nuke"
-      url: "https://files.pythonhosted.org/packages/2f/33/84bbba6cff8bd69d6e33eb2a62fbef678c3d2e18b37e134a809e7cf305df/dcc_mcp_nuke-0.13.1-py3-none-any.whl"
-      sha256: "c00aef395d6b6c50724acb093ece25063cc2c50d64348059b334e562fc9a67bf"
-      instructions_url: "https://raw.githubusercontent.com/dcc-mcp/dcc-mcp-nuke/main/install.md"
+      url: "https://files.pythonhosted.org/packages/9f/10/4e611cc77c909e7d81b11085776e4abf8218e2bd7ab2ccccde5c3925f9fa/dcc_mcp_nuke-0.21.1-py3-none-any.whl"
+      sha256: "8de29447e6f027fbd01c95942ca4b3c539950cefc9c14da1b413442be77571b0"
+      instructions_url: "https://raw.githubusercontent.com/dcc-mcp/dcc-mcp-nuke/4d379877772cadb3e3350b0a0cc78e1e1b9aa337/install.md"
 
   - name: "dcc-mcp-unreal"
     description: "Unreal Engine plugin and adapter for DCC-MCP"
@@ -294,16 +295,17 @@ entries:
     url: "https://github.com/dcc-mcp/dcc-mcp-gimp"
     issues_url: "https://github.com/dcc-mcp/dcc-mcp-gimp/issues"
     tags: ["adapter", "gimp", "official", "pip", "image-editing", "painting"]
-    version: "0.4.1"
-    min_core_version: "0.19.91"
+    version: "0.6.1"
+    min_core_version: "0.22.2"
+    core_requirement: ">=0.22.2,<0.23.0"
     maintainer: "dcc-mcp"
     install:
       type: pip
       pip_package: "dcc-mcp-gimp"
-      url: "https://files.pythonhosted.org/packages/94/08/2e79c3a888f161bbd43263da3b5ca0d5702cf5c8fd0ce37d6cb492c1cb0f/dcc_mcp_gimp-0.4.1-py3-none-any.whl"
-      sha256: "5cbc37af4a927f4d29f9b036e4961caa08b9b0c477d737534e206f01d4333614"
+      url: "https://files.pythonhosted.org/packages/2a/bd/ec9227528fa5c5a25531e4d10759350193148ca48ee32b0e022b7ec49b63/dcc_mcp_gimp-0.6.1-py3-none-any.whl"
+      sha256: "ef4d3d4bc92e8e03702650d6ea6f968129868d1cbfa4ca517f94fdf3b2eb5caa"
       entry_point: "dcc_mcp_gimp.server:main"
-      instructions_url: "https://raw.githubusercontent.com/dcc-mcp/dcc-mcp-gimp/05bbd132993b937ea33cbca798e21f7b4193fc52/install.md"
+      instructions_url: "https://raw.githubusercontent.com/dcc-mcp/dcc-mcp-gimp/0552c023b93940dbc07d5c0b37e3702275917b7b/install.md"
 
   - name: "dcc-mcp-krita"
     description: "Krita adapter with typed document, layer, painting, save, and export workflows"

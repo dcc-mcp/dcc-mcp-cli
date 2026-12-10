@@ -3,7 +3,7 @@ mod support;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use support::cli_command;
+use support::{cli_command, test_python};
 
 fn pip_entry(name: &str, dcc_type: &str) -> Value {
     json!({
@@ -46,7 +46,7 @@ fn pip_execution_sentinel(root: &TempDir) -> std::path::PathBuf {
 }
 
 fn execute_catalog(root: &TempDir, sentinel: &std::path::Path) -> std::process::Output {
-    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python".to_string());
+    let python = test_python();
     cli_command()
         .args([
             "install",

@@ -9,6 +9,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "agent-buddy-client"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8583f280fec088099dc2f1708beb05cf3a6e1794f1b10b7e83b9d913a7b5cb61"
+dependencies = [
+ "agent-buddy-protocol",
+ "ipckit",
+ "serde_json",
+ "sidecarkit",
+]
+
+[[package]]
+name = "agent-buddy-protocol"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fcf683972011276d967b8612826851b49053036ec0ec622dfc04a391ec974e7b"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -912,14 +934,14 @@ dependencies = [
 
 [[package]]
 name = "dcc-mcp-cli"
-version = "0.23.3"
+version = "0.23.4"
 dependencies = [
+ "agent-buddy-client",
+ "agent-buddy-protocol",
  "anyhow",
  "axum",
  "base64 0.22.1",
  "clap",
- "dcc-buddy-client",
- "dcc-buddy-protocol",
  "dcc-mcp-actions",
  "dcc-mcp-attestation",
  "dcc-mcp-catalog",
@@ -939,6 +961,7 @@ dependencies = [
  "flate2",
  "fs4",
  "hex",
+ "ipckit",
  "jsonschema",
  "libc",
  "reqwest 0.13.5",
@@ -948,6 +971,7 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "sha2 0.11.2",
+ "sidecarkit",
  "tar",
  "tempfile",
  "thiserror",
@@ -956,6 +980,7 @@ dependencies = [
  "toon-format",
  "uuid",
  "windows-sys 0.61.2",
+ "winresource",
  "zip",
 ]
 
@@ -1584,7 +1609,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -4272,6 +4297,10 @@ name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
+dependencies = [
+ "serde",
+ "serde_core",
+]
 
 [[package]]
 name = "serde"
@@ -4438,6 +4467,20 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "sidecarkit"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13ffcc7094e0149e147c0bd208c37355173cebb8da2d5d2968ed9da219ecc0ca"
+dependencies = [
+ "ipckit",
+ "semver",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+]
 
 [[package]]
 name = "signal-hook-registry"
@@ -5917,6 +5960,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "winresource"
+version = "0.1.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2bc6d36480b829272a5bdabf08e6dca8004761c1da7e35efef800540c66221b"
+dependencies = [
+ "version_check",
 ]
 
 [[package]]

@@ -22,6 +22,8 @@ jobs:
     name: Build ${{ matrix.platform }}
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     env:
       DCC_MCP_ADMIN_UI_PREBUILT: "1"
     strategy:
@@ -118,6 +120,17 @@ jobs:
           python scripts/release/build_cli_bundle.py --version "$version" --platform "${{ matrix.platform }}" --cli-bin "dcc-mcp-cli-${{ matrix.platform }}${{ matrix.executable_suffix }}" --name-prefix dcc-mcp-cli --out-dir .
           python scripts/release/generate_update_manifest.py --version "$version" --platform "${{ matrix.platform }}" --release-tag "$RELEASE_TAG" --dccmcp-bin "dccmcp-${{ matrix.platform }}${{ matrix.executable_suffix }}" --compatibility-bin "dcc-mcp-cli-${{ matrix.platform }}${{ matrix.executable_suffix }}" --out-dir .
           python scripts/release/generate_asset_checksums.py --output "dcc-mcp-cli-release-checksums-${{ matrix.platform }}.txt" --asset "dccmcp-${{ matrix.platform }}${{ matrix.executable_suffix }}" --asset "dcc-mcp-cli-${{ matrix.platform }}${{ matrix.executable_suffix }}" --asset "dccmcp-${version}-${{ matrix.platform }}.zip" --asset "dcc-mcp-cli-${version}-${{ matrix.platform }}.zip" --asset "dcc-mcp-update-manifest-${{ matrix.platform }}.json"
+      - name: Attest update manifest
+        id: attest-update-manifest
+        uses: actions/attest@v4
+        with:
+          subject-path: dcc-mcp-update-manifest-${{ matrix.platform }}.json
+      - name: Publish detached update-manifest bundle
+        env:
+          ATTEST_BUNDLE: ${{ steps.attest-update-manifest.outputs.bundle-path }}
+          PLATFORM: ${{ matrix.platform }}
+        shell: bash
+        run: cp "$ATTEST_BUNDLE" "dcc-mcp-update-manifest-${PLATFORM}.sigstore.json"
       - name: Validate Windows WinGet archive
         if: runner.os == 'Windows'
         env:
@@ -163,6 +176,24 @@ jobs:
           python scripts/release/build_cli_wrapper_wheel.py --version "$version" --platform "$PLATFORM" --zip "dcc-mcp-cli-$version-$PLATFORM.zip" --out-dir dist
           python scripts/release/cli_wheel_tags.py retag --wheel-dir dist
           python scripts/release/cli_wheel_tags.py validate --wheel-dir dist --version "$version"
+      # Manual packaging of older tags uses the artwork contract of that tag.
+      - name: Verify Client artwork in published Windows payloads
+        if: runner.os == 'Windows' && (github.event_name != 'workflow_dispatch' || hashFiles('scripts/release/verify_windows_artwork.py') != '')
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          PLATFORM: ${{ matrix.platform }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          for name in dccmcp dcc-mcp-cli; do
+            python scripts/release/verify_windows_artwork.py "${name}-${PLATFORM}.exe" \
+              "${name}-${version}-${PLATFORM}.zip!${name}.exe"
+          done
+          for wheel in dist/*.whl; do
+            python scripts/release/verify_windows_artwork.py \
+              "${wheel}!dcc_mcp_cli/_payload/dcc-mcp-cli-${version}-${PLATFORM}.zip!dcc-mcp-cli.exe"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: cli-wheel-${{ matrix.platform }}
@@ -178,6 +209,7 @@ jobs:
             dccmcp-*.zip
             dcc-mcp-cli-*.zip
             dcc-mcp-update-manifest-${{ matrix.platform }}.json
+            dcc-mcp-update-manifest-${{ matrix.platform }}.sigstore.json
             dcc-mcp-cli-release-checksums-${{ matrix.platform }}.txt
             *.sha256
             dist/*.whl

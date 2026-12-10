@@ -49,6 +49,10 @@ This release completes the post-boundary CLI maintenance flow.
 The `dcc-mcp-cli` executable remains a compatibility alias. The DCC-CUA
 runtime keeps its own version line and release process.
 
+## Version 0.23.4
+
+Direct local calls to a sidecar host now receive a full MCP `CallToolResult`, because the sidecar wraps its `tools/call` response in `content` (dcc-mcp/dcc-mcp-core#2998). `DCC_MCP_CLI_REQUIRE_GATEWAY` is no longer needed to route around the bare envelope. The bundled Core also centralizes the registry location and reads the legacy temp registry read-only while the shared `~/.dcc-mcp/registry-live` is in use (dcc-mcp/dcc-mcp-core#3054). The adapter catalog pins `dcc-mcp-nuke` 0.21.1.
+
 ## Version 0.23.3
 
 Resuming a task with an explicit instance ID now returns `instance_unavailable` if that instance has lost its registration. Concurrent requests for the same project share a single host launch. The Python package reports the same version as its wheel metadata.
@@ -80,7 +84,7 @@ first-party adapter.
 
 ## Install
 
-Installing `dcc-mcp-core` (for example `pip install dcc-mcp-core==0.22.2`)
+Installing `dcc-mcp-core` (for example `pip install dcc-mcp-core==0.22.5`)
 installs only `dcc-mcp-core` and `dcc-mcp-server`. Install the CLI separately
 using any of the channels below. Every channel provides the primary `dccmcp`
 command; PyPI (`dcc-mcp-cli`) and the standalone installers also install the
@@ -144,7 +148,8 @@ the corresponding `dcc-mcp-cli` release line:
 
 | `dcc-mcp-cli` | Pinned `dcc-mcp-core` | Notes |
 |---|---|---|
-| `0.23.2` – `0.23.3` | `0.22.2` | Current release line compatible with `dcc-mcp-core==0.22.2` |
+| `0.23.4` | `0.22.5` | Current release line; direct sidecar calls need no gateway override |
+| `0.23.2` – `0.23.3` | `0.22.2` | Previous release line |
 | `0.23.0` – `0.23.1` | `0.22.1` | Migrated Core CLI surface into standalone CLI |
 | `0.21.3` | `0.21.0` | Bundled adapter catalog aligned with Core `0.22.0` |
 | `0.21.0` – `0.21.2` | `0.21.0` | Initial standalone CLI split |
@@ -207,6 +212,56 @@ and UI safety boundary. It is released and updated independently. The CLI
 resolves it from `DCC_MCP_CUA_BINARY`, beside the current CLI, the standard
 installation directories, versioned installs, and then `PATH`. The structured
 `ui-control` command remains the DCC-MCP route for scoped DCC calls.
+
+## Quickstart (CLI and Gateway REST)
+
+Use the CLI for shell workflows:
+
+```bash
+dccmcp list
+dccmcp search --query echo --dcc-type python
+dccmcp describe python.a1b2c3d4.test_echo__echo_sphere
+dccmcp call python.a1b2c3d4.test_echo__echo_sphere --json '{"message":"hello"}'
+```
+
+Tool slugs use `<dcc>.<instance-short-id>.<skill>__<action>` (hyphens `-` in
+skill names become `_`, for example `test-echo` -> `test_echo__echo_sphere`).
+Copy exact slugs from `dccmcp search` instead of constructing them by hand.
+
+### Gateway REST quickstart (`curl`)
+
+> **Default REST output is compact TOON (not YAML, not JSON):**
+> `POST /v1/search`, `POST /v1/describe`, `POST /v1/call`, and
+> `POST /v1/call_batch` return compact **TOON** (`Content-Type: application/toon`)
+> by default to save agent tokens. In `curl`, TOON text looks like YAML.
+>
+> Opt out to standard JSON with any of:
+> - Request header: `-H "Accept: application/json"`
+> - Request body field: `"response_format": "json"`
+> - Gateway environment variable: `DCC_MCP_GATEWAY_RESPONSE_FORMAT=json`
+
+```bash
+# Default compact TOON response (application/toon)
+curl -sS -X POST http://127.0.0.1:9765/v1/search \
+  -H "Content-Type: application/json" \
+  -d '{"query":"echo","limit":10}'
+
+# Request standard JSON instead of compact TOON
+curl -sS -X POST http://127.0.0.1:9765/v1/search \
+  -H "Accept: application/json" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"echo","limit":10}'
+
+curl -sS -X POST http://127.0.0.1:9765/v1/describe \
+  -H "Accept: application/json" \
+  -H "Content-Type: application/json" \
+  -d '{"tool_slug":"python.a1b2c3d4.test_echo__echo_sphere"}'
+
+curl -sS -X POST http://127.0.0.1:9765/v1/call \
+  -H "Accept: application/json" \
+  -H "Content-Type: application/json" \
+  -d '{"tool_slug":"python.a1b2c3d4.test_echo__echo_sphere","arguments":{"message":"hello"}}'
+```
 
 ## MCP calls
 

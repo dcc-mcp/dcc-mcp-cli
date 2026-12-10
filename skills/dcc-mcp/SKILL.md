@@ -62,8 +62,11 @@ requires the gateway), and gateway REST (`/v1/search`, `/v1/describe`, `/v1/call
 for named remote profiles.
 
 The CLI returns JSON by default. The bundled Python fallback is gateway-REST
-only and sends `Accept: application/json` because the gateway REST API itself
-now defaults to compact TOON for agent-facing routes.
+only and sends `Accept: application/json` because the gateway REST API
+(`POST /v1/search`, `/v1/describe`, `/v1/call`, and `/v1/call_batch`) defaults
+to compact TOON (`application/toon`, which looks like YAML in `curl`). Raw HTTP
+callers that need JSON can pass `-H "Accept: application/json"`, set body
+`"response_format": "json"`, or set `DCC_MCP_GATEWAY_RESPONSE_FORMAT=json`.
 
 ## DCC Intent Routing — Use This Skill First
 
@@ -153,8 +156,8 @@ or when the user explicitly chooses that integration.
 Installing `dcc-mcp-core` does **not** install `dccmcp` (Core ships only the
 library and `dcc-mcp-server`). The CLI is distributed separately as
 `dcc-mcp-cli` (there is no `dccmcp` package on PyPI), and its version line
-advances independently from `dcc-mcp-core` (`dcc-mcp-cli` `0.23.2`–`0.23.3`
-pairs with `dcc-mcp-core==0.22.2`; there is no `dcc-mcp-cli==0.22.2`).
+advances independently from `dcc-mcp-core` (`dcc-mcp-cli` `0.23.4`
+pairs with `dcc-mcp-core==0.22.5`; there is no `dcc-mcp-cli==0.22.5`).
 
 If both `dccmcp` and its `dcc-mcp-cli` compatibility alias are missing, obtain the user's consent before installing the
 latest official release:

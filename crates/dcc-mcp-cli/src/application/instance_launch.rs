@@ -23,6 +23,9 @@ use serde_json::{Value, json};
 
 use crate::application::local_control;
 use crate::application::local_instance;
+use crate::domain::instance_reuse::DecideOptions;
+use crate::domain::instance_reuse::ObservedInstance;
+use crate::domain::instance_reuse::decide_instance_reuse;
 use crate::domain::rest::WaitReadyRequest;
 use crate::domain::start_instance::{
     BlockingState, DCC_TYPE_ENV, LIFECYCLE_OPERATION_SCHEMA_VERSION, LaunchPlan, LaunchStage,
@@ -197,6 +200,20 @@ pub async fn start_instance(request: StartInstanceRequest) -> anyhow::Result<Val
                 json!({ "candidates": candidates, "launch_plan": plan.summary() }),
             ));
         }
+        Reuse::Blocked { reason, detail } => {
+            // A host already exists (pending registration or ambiguous). The
+            // shared rule refused to pick one; launching here would duplicate
+            // it. Return a structured stop, never reach the spawn stage.
+            return Ok(report.failure(
+                LaunchStage::Reuse,
+                BlockingState::InstancePending,
+                detail,
+                json!({
+                    "reuse_reason": reason,
+                    "launch_plan": plan.summary(),
+                }),
+            ));
+        }
         Reuse::PendingOwner { owning_operation } => {
             let mut value = report.failure(
                 LaunchStage::Reuse,
@@ -253,11 +270,76 @@ pub async fn start_instance(request: StartInstanceRequest) -> anyhow::Result<Val
                 store.save(&operation)?;
             }
 
-            let ready =
-                blocking == BlockingState::None && local_instance::direct_control_ready(&entry);
+            // The owner is already durable. Release the project lock before a
+            // potentially long readiness wait so a second request is not
+            // starved by this project's reuse.
+            drop(launch_lock);
 
-            let mut value =
-                report.terminal(&entry, true, blocking, ready, &plan, &operation, 1, None);
+            // An explicit --wait-ready request must still perform the
+            // readiness check on a reused instance; registration alone is not
+            // adapter readiness. Reuse short-circuits the launch path, so this
+            // is the only place that check can run for this branch.
+            let mut readiness = None;
+            if request.wait_ready {
+                let remaining = request
+                    .timeout
+                    .saturating_sub(started.elapsed())
+                    .max(Duration::from_secs(1));
+                readiness = Some(
+                    local_control::wait_ready_local(
+                        request.registry_dir.clone(),
+                        WaitReadyRequest {
+                            dcc_type: Some(dcc_type.clone()),
+                            instance_id: Some(entry.instance_id.to_string()),
+                            required: request.required.clone(),
+                            timeout: remaining,
+                            interval: request.interval,
+                        },
+                    )
+                    .await?,
+                );
+            }
+            let observed_ready = readiness
+                .as_ref()
+                .and_then(|value| value.get("ready").and_then(Value::as_bool))
+                .unwrap_or(false);
+            let ready = if request.wait_ready {
+                observed_ready
+            } else {
+                blocking == BlockingState::None && local_instance::direct_control_ready(&entry)
+            };
+            let blocking = if request.wait_ready {
+                if observed_ready {
+                    // Observed readiness supersedes a stale pre-readiness
+                    // classification such as modal_dialog.
+                    BlockingState::None
+                } else {
+                    match blocking {
+                        BlockingState::None => BlockingState::Timeout,
+                        other => other,
+                    }
+                }
+            } else {
+                blocking
+            };
+            if request.wait_ready {
+                // Persist the readiness-derived state only for an explicit
+                // wait; otherwise the unbound reuse record already saved above
+                // must keep the pending owner index intact.
+                operation.blocking_state = Some(blocking.as_str().to_string());
+                store.save_unbound(&operation)?;
+            }
+
+            let mut value = report.terminal(
+                &entry,
+                true,
+                blocking,
+                ready,
+                &plan,
+                &operation,
+                1,
+                readiness.as_ref(),
+            );
             value["converged_on_operation_id"] =
                 converged.map(Value::String).unwrap_or(Value::Null);
             return Ok(value);
@@ -505,6 +587,12 @@ enum Reuse {
         entry: ServiceEntry,
         owning_operation: Option<LifecycleOperation>,
     },
+    /// The shared rule refused to reuse: a host is pending registration or
+    /// several unbound candidates are ambiguous. Never fall through to launch.
+    Blocked {
+        reason: String,
+        detail: String,
+    },
     Ambiguous(Vec<String>),
 }
 
@@ -535,8 +623,12 @@ fn find_reusable(
                 .is_some_and(|owner| entry_matches_operation(entry, owner))
         })
         .collect();
+
     if matched.is_empty() {
-        // A live owner may be awaiting its first registration or recovering a lost one.
+        // A live owner may be awaiting its first registration or recovering a
+        // lost one. Check this *before* adopting any unbound row: convergence
+        // must not replace the owner's project index with an unrelated reuse
+        // record, even when an unbound instance is concurrently available.
         // An explicit selector must be reconciled against a matching live row.
         if let Some(operation) = owning_operation.as_ref()
             && operation.owned
@@ -547,6 +639,85 @@ fn find_reusable(
                 owning_operation: operation.clone(),
             });
         }
+        // No project-bound or owned row. A routable, unbound instance opened
+        // manually is still reusable: discover it and let the shared decision
+        // rule decide whether to attach rather than launching a duplicate host.
+        // Entries bound to a different project are never adopted.
+        // Feed every unbound row, including not-yet-routable ones, plus a
+        // short instance-id selector, so the rule can distinguish "one clean
+        // target" from "pending registration" or "ambiguous". The registry
+        // owner pid doubles as local process evidence for still-starting hosts.
+        let unbound: Vec<ServiceEntry> =
+            local_instance::select_entries(registry_dir, Some(dcc_type), instance_hint)?
+                .into_iter()
+                .filter(|entry| entry_project(entry).is_none())
+                .collect();
+        let observations: Vec<ObservedInstance> = unbound
+            .iter()
+            .map(|entry| ObservedInstance {
+                instance_id: entry.instance_id.to_string(),
+                dcc_type: entry.dcc_type.clone(),
+                pid: entry.pid.or(entry.host_pid).unwrap_or(0),
+                routable: local_instance::direct_control_ready(entry),
+                scene_dirty: false,
+            })
+            .collect();
+        // The rule accepts only canonical UUID pins. Resolve a short
+        // `--instance-id` selector against the rows that actually matched.
+        // Only a *unique* match may become a pin: an ambiguous prefix must not
+        // collapse into a successful reuse through the first row in list order.
+        let canonical_pin = instance_hint.and_then(|hint| {
+            let mut hits = unbound
+                .iter()
+                .filter(|entry| local_instance::instance_matches(entry, hint));
+            let first = hits.next()?;
+            (hits.next().is_none()).then(|| first.instance_id.to_string())
+        });
+        let options = DecideOptions {
+            pinned_instance_id: canonical_pin,
+            local_processes: unbound
+                .iter()
+                .filter(|entry| entry.pid.or(entry.host_pid).is_some())
+                .map(|entry| crate::domain::instance_reuse::ObservedProcess {
+                    dcc_type: entry.dcc_type.clone(),
+                    pid: entry.pid.or(entry.host_pid).unwrap_or(0),
+                })
+                .collect(),
+            ..DecideOptions::new()
+        };
+        let decision = decide_instance_reuse(&observations, dcc_type, &options);
+        if decision.action == crate::domain::instance_reuse::BLOCKED {
+            // A pinned missing instance keeps its existing, precise
+            // `instance_unavailable` reporting at the caller below. Only
+            // pending registration or ambiguity from *unbound* discovery is
+            // a block that must stop a duplicate launch.
+            if decision.reason != crate::domain::instance_reuse::PINNED_UNAVAILABLE {
+                return Ok(Reuse::Blocked {
+                    reason: decision.reason,
+                    detail: format!(
+                        "{} unbound {} instance(s) observed; no new host will be launched",
+                        unbound.len(),
+                        dcc_type
+                    ),
+                });
+            }
+        }
+        let reusable = decision.action == crate::domain::instance_reuse::ATTACH
+            || decision.action == crate::domain::instance_reuse::NEW_SCENE;
+        if reusable
+            && let Some(entry) = unbound.iter().find(|entry| {
+                decision
+                    .instance_id
+                    .as_ref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(&entry.instance_id.to_string()))
+            })
+        {
+            return Ok(Reuse::Instance {
+                entry: entry.clone(),
+                owning_operation: None,
+            });
+        }
+
         return Ok(Reuse::None);
     }
 

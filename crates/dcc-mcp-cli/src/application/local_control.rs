@@ -13,13 +13,13 @@ use dcc_mcp_jsonrpc::{CallToolResult, ToolContent};
 use dcc_mcp_transport::discovery::types::ServiceEntry;
 use serde_json::{Value, json};
 
-use dcc_buddy_client::BuddyClient;
+use agent_buddy_client::BuddyClient;
 
 use crate::application::{buddy, local_instance};
 use crate::domain::rest::{
     Endpoint, ReloadSkillsRequest, SearchRequest, StopInstanceRequest, WaitReadyRequest,
 };
-use crate::infra::http::HttpGateway;
+use crate::infra::http::{HttpError, HttpGateway};
 
 const DEFAULT_REQUIRED_READINESS_FIELDS: &[&str] =
     &["process", "dcc", "skill_catalog", "dispatcher"];
@@ -281,8 +281,36 @@ fn filter_mcp_tools_by_query(tools: Vec<Value>, query: &str, limit: usize) -> Ve
     matched
 }
 
+pub(crate) fn describe_slug_guidance(tool_slug: &str) -> String {
+    let hyphen_hint = if tool_slug.contains('-') {
+        " (note: '-' in skill names becomes '_', e.g. 'test-echo' -> 'test_echo')"
+    } else {
+        " (hyphens '-' in skill names become '_')"
+    };
+    format!(
+        "expected '<dcc>.<instance-short-id>.<skill>__<action>', \
+         for example 'python.<instance-short-id>.test_echo__echo_sphere'{hyphen_hint}. \
+         Run `dccmcp search` to copy a valid slug."
+    )
+}
+
+pub(crate) fn is_describe_slug_http_error(status: reqwest::StatusCode, body: &str) -> bool {
+    matches!(
+        status,
+        reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::NOT_FOUND
+    ) && (body.contains("invalid tool slug")
+        || body.contains("unknown-slug")
+        || body.contains("<dcc>.<skill>.<action>")
+        || body.contains("<dcc>.<instance-id-prefix>.<tool>"))
+}
+
 pub async fn describe_local(registry_dir: PathBuf, tool_slug: String) -> anyhow::Result<Value> {
-    let route = resolve_tool_route(&registry_dir, &tool_slug, None, None)?;
+    let route = resolve_tool_route(&registry_dir, &tool_slug, None, None).with_context(|| {
+        format!(
+            "invalid or unmatched describe slug '{tool_slug}': {}",
+            describe_slug_guidance(&tool_slug)
+        )
+    })?;
     let mcp_url = require_discovery_mcp_url(&route.entry, "describing tools")?;
     let tools = list_mcp_tools(&mcp_url).await?;
     let gateway = HttpGateway::default();
@@ -294,18 +322,35 @@ pub async fn describe_local(registry_dir: PathBuf, tool_slug: String) -> anyhow:
         tool
     } else {
         let endpoint = Endpoint::from_mcp_url(mcp_url);
-        let described = gateway
+        let described = match gateway
             .post_json(
                 &endpoint.path("/v1/describe"),
                 &json!({"tool_slug": route.backend_tool, "include_schema": true}),
             )
             .await
-            .with_context(|| {
-                format!(
-                    "tool '{}' was not found in tools/list and the local describe fallback failed",
-                    route.backend_tool
-                )
-            })?;
+        {
+            Ok(described) => described,
+            Err(HttpError::Status { status, ref body })
+                if is_describe_slug_http_error(status, body) =>
+            {
+                anyhow::bail!(
+                    "tool '{}' (from slug '{}') was not found on {} instance {} — {}",
+                    route.backend_tool,
+                    tool_slug,
+                    route.entry.dcc_type,
+                    local_instance::instance_short(&route.entry),
+                    describe_slug_guidance(&tool_slug),
+                );
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "tool '{}' was not found in tools/list and the local describe fallback failed",
+                        route.backend_tool
+                    )
+                });
+            }
+        };
         json!({
             "name": route.backend_tool,
             "description": described.get("description").cloned().unwrap_or(Value::Null),
@@ -1583,6 +1628,84 @@ mod tests {
         .expect("fallback on -32601 succeeds");
         assert_eq!(result["total"], 1);
         assert_eq!(result["hits"][0]["backend_tool"], "test_echo__echo");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn describe_local_preserves_non_slug_404_error_on_rest_fallback() {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use dcc_mcp_transport::discovery::file_registry::FileRegistry;
+        use tempfile::TempDir;
+
+        async fn mcp_handler(Json(body): Json<Value>) -> impl IntoResponse {
+            match body.get("method").and_then(Value::as_str) {
+                Some("initialize") => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": body.get("id").cloned().unwrap_or(json!(1)),
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "mock", "version": "0.1.0"}
+                    }
+                }))
+                .into_response(),
+                Some("notifications/initialized") => StatusCode::ACCEPTED.into_response(),
+                Some("tools/list") => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": body.get("id").cloned().unwrap_or(json!(2)),
+                    "result": {"tools": []}
+                }))
+                .into_response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+
+        async fn rest_describe_404() -> impl IntoResponse {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({
+                    "kind": "instance-not-found",
+                    "message": "instance 'py-1' is no longer available"
+                })),
+            )
+        }
+
+        let app = Router::new()
+            .route("/mcp", post(mcp_handler))
+            .route("/v1/describe", post(rest_describe_404));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let registry_dir = TempDir::new().unwrap();
+        let file_registry = FileRegistry::new(registry_dir.path()).unwrap();
+        let mut entry = ServiceEntry::new("python", "127.0.0.1", addr.port());
+        entry
+            .metadata
+            .insert("mcp_url".to_string(), format!("http://{addr}/mcp"));
+        let short_id = local_instance::instance_short(&entry);
+        file_registry.register(entry).unwrap();
+
+        let err = describe_local(
+            registry_dir.path().to_path_buf(),
+            format!("python.{short_id}.test_echo__echo_sphere"),
+        )
+        .await
+        .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("instance-not-found")
+                && message.contains("instance 'py-1' is no longer available"),
+            "non-slug 404 fallback must preserve server kind and message: {message}"
+        );
+        assert!(
+            !message.contains("Run `dccmcp search` to copy a valid slug"),
+            "non-slug 404 fallback must not be rewritten into slug guidance: {message}"
+        );
 
         server.abort();
     }
