@@ -18,6 +18,7 @@ mod legacy;
 pub mod verified_local;
 
 const MANIFEST_SCHEMA_VERSION: u64 = 1;
+const AGENT_BUDDY_BINARY: &str = "agent-buddy-daemon";
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_ARCHIVE_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 4096;
@@ -199,7 +200,17 @@ impl ComponentService {
     }
 
     pub fn status(&self) -> anyhow::Result<Value> {
-        let path = self.component_path()?;
+        let mut path = self.component_path()?;
+        // Prefer the managed component path when both names are installed.
+        if !path.is_file() && self.spec.kind == ComponentKind::DccBuddy {
+            let canonical = path.with_file_name(format!(
+                "{AGENT_BUDDY_BINARY}{}",
+                std::env::consts::EXE_SUFFIX
+            ));
+            if canonical.is_file() {
+                path = canonical;
+            }
+        }
         if !path.is_file() {
             return Ok(json!({
                 "schema_version": 1,
@@ -209,7 +220,10 @@ impl ComponentService {
                 "path": path,
             }));
         }
-        match validate_candidate(self.spec, &path, None) {
+        let observed = read_runtime_manifest(self.spec, &path).and_then(|bytes| {
+            validate_runtime_manifest(self.spec, &bytes, RuntimeProbe::Installed)
+        });
+        match observed {
             Ok(version) => Ok(json!({
                 "schema_version": 1,
                 "component": self.spec.name,
@@ -797,6 +811,10 @@ fn validate_candidate(
     path: &Path,
     expected_version: Option<&str>,
 ) -> anyhow::Result<String> {
+    validate_candidate_manifest_json(spec, &read_runtime_manifest(spec, path)?, expected_version)
+}
+
+fn read_runtime_manifest(spec: ComponentSpec, path: &Path) -> anyhow::Result<Vec<u8>> {
     let name = spec.name;
     if !path.is_file() {
         bail!("{name} archive does not contain the expected executable");
@@ -826,13 +844,31 @@ fn validate_candidate(
     if !status.success() || output.len() > MAX_MANIFEST_BYTES {
         bail!("candidate {name} manifest command failed");
     }
-    validate_candidate_manifest_json(spec, &output, expected_version)
+    Ok(output)
+}
+
+#[derive(Clone, Copy)]
+enum RuntimeProbe<'a> {
+    Installed,
+    OfficialPackage(Option<&'a str>),
 }
 
 pub(crate) fn validate_candidate_manifest_json(
     spec: ComponentSpec,
     output: &[u8],
     expected_version: Option<&str>,
+) -> anyhow::Result<String> {
+    validate_runtime_manifest(
+        spec,
+        output,
+        RuntimeProbe::OfficialPackage(expected_version),
+    )
+}
+
+fn validate_runtime_manifest(
+    spec: ComponentSpec,
+    output: &[u8],
+    probe: RuntimeProbe<'_>,
 ) -> anyhow::Result<String> {
     let name = spec.name;
     if output.len() > MAX_MANIFEST_BYTES {
@@ -850,10 +886,14 @@ pub(crate) fn validate_candidate_manifest_json(
                 && manifest.pointer("/runtime/separate_driver_required") == Some(&json!(false))
         }
         ComponentKind::DccBuddy => {
-            manifest["schema_version"] == 1
-                && manifest["name"] == name
-                && manifest["protocol_version"] == 2
-                && manifest.pointer("/daemon/binary") == Some(&json!("dcc-buddy-daemon"))
+            let identity = (
+                manifest["name"].as_str(),
+                manifest.pointer("/daemon/binary").and_then(Value::as_str),
+            );
+            let supported = identity == (Some(name), Some(spec.binary_stem))
+                || (matches!(probe, RuntimeProbe::Installed)
+                    && identity == (Some("agent-buddy"), Some(AGENT_BUDDY_BINARY)));
+            manifest["schema_version"] == 1 && manifest["protocol_version"] == 2 && supported
         }
     };
     if !contract_ok {
@@ -862,6 +902,10 @@ pub(crate) fn validate_candidate_manifest_json(
     let version = manifest["version"]
         .as_str()
         .with_context(|| format!("candidate {name} manifest is missing its version"))?;
+    let expected_version = match probe {
+        RuntimeProbe::Installed => None,
+        RuntimeProbe::OfficialPackage(expected) => expected,
+    };
     let parsed = parse_stable_version(spec, version)?;
     if let Some(expected) = expected_version
         && parsed != parse_stable_version(spec, expected)?
@@ -1153,6 +1197,57 @@ mod tests {
         }))
         .unwrap();
         assert!(validate_candidate_manifest_json(buddy, &wrong_proto, None).is_err());
+    }
+
+    #[test]
+    fn installed_buddy_accepts_the_canonical_v2_pair_without_relaxing_package_admission() {
+        let spec = ComponentSpec::dcc_buddy();
+        let contract = |name: &str, binary: &str, schema: u8, protocol: u8| {
+            serde_json::to_vec(&json!({
+            "schema_version":schema,"name":name,"version":"0.3.0","protocol_version":protocol,"daemon":{"binary":binary}
+        })).unwrap()
+        };
+        let modern = contract("agent-buddy", "agent-buddy-daemon", 1, 2);
+        assert_eq!(
+            validate_runtime_manifest(spec, &modern, RuntimeProbe::Installed).unwrap(),
+            "0.3.0"
+        );
+        assert!(validate_candidate_manifest_json(spec, &modern, Some("0.3.0")).is_err());
+        for malformed in [
+            contract("agent-buddy", "dcc-buddy-daemon", 1, 2),
+            contract("dcc-buddy", "agent-buddy-daemon", 1, 2),
+            contract("agent-buddy", "agent-buddy-daemon", 1, 1),
+            contract("agent-buddy", "agent-buddy-daemon", 2, 2),
+        ] {
+            assert!(validate_runtime_manifest(spec, &malformed, RuntimeProbe::Installed).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_finds_a_canonical_only_buddy_installation() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let executable = root.path().join(AGENT_BUDDY_BINARY);
+        let manifest = json!({"schema_version":1,"name":"agent-buddy","version":"0.3.0",
+            "protocol_version":2,"daemon":{"binary":"agent-buddy-daemon"}});
+        std::fs::write(
+            &executable,
+            format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", manifest),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let core = root.path().join("dccmcp");
+        let svc = ComponentService::new(
+            "dcc-buddy",
+            core,
+            current_target(ComponentSpec::dcc_buddy()).unwrap(),
+        )
+        .unwrap();
+        let status = svc.status().unwrap();
+        assert_eq!(status["status"], "ready");
+        assert_eq!(status["version"], "0.3.0");
+        assert_eq!(status["path"], json!(executable));
     }
 
     #[test]

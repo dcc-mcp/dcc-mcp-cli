@@ -10,6 +10,7 @@ pub(crate) enum ComponentsAction {
     /// Install an externally qualified local package with exact byte admission.
     InstallVerified(Box<VerifiedInstallArgs>),
     /// Inspect one installed companion executable without downloading anything.
+    /// Buddy status also recognizes a local Agent Buddy v2 runtime.
     Status {
         #[arg(value_parser = ["dcc-cua", "dcc-buddy"])]
         component: String,
