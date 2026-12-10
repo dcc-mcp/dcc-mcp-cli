@@ -890,7 +890,7 @@ fn validate_runtime_manifest(
                 manifest["name"].as_str(),
                 manifest.pointer("/daemon/binary").and_then(Value::as_str),
             );
-            let supported = identity == (Some(name), Some(spec.binary_stem))
+            let supported = identity == (Some(name), Some("dcc-buddy-daemon"))
                 || (matches!(probe, RuntimeProbe::Installed)
                     && identity == (Some("agent-buddy"), Some(AGENT_BUDDY_BINARY)));
             manifest["schema_version"] == 1 && manifest["protocol_version"] == 2 && supported
@@ -1213,6 +1213,13 @@ mod tests {
             "0.3.0"
         );
         assert!(validate_candidate_manifest_json(spec, &modern, Some("0.3.0")).is_err());
+        let changed_spec = ComponentSpec {
+            binary_stem: "other-daemon",
+            ..spec
+        };
+        let other = contract("dcc-buddy", "other-daemon", 1, 2);
+        assert!(validate_candidate_manifest_json(changed_spec, &other, Some("0.3.0")).is_err());
+
         for malformed in [
             contract("agent-buddy", "dcc-buddy-daemon", 1, 2),
             contract("dcc-buddy", "agent-buddy-daemon", 1, 2),
