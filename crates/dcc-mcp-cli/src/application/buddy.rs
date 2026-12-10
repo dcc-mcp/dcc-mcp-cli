@@ -15,6 +15,7 @@ use serde_json::Value;
 
 const DEFAULT_CLI_SESSION_ID: &str = "dccmcp-cli";
 const FEEDBACK_ACK_TIMEOUT: Duration = Duration::from_millis(100);
+const TERMINAL_ACK_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// CLI processes can exit immediately after a result or cancellation. Use one
 /// ordered channel with acknowledgements so no queued begin can outlive its end.
@@ -431,8 +432,9 @@ fn emit_search_end_inner(
             target: target.clone(),
         },
     );
-    emit(
-        client,
+    // The CLI can exit immediately after this status. Allow a busy companion
+    // to acknowledge it without extending the budget for intermediate events.
+    let _ = client.emit_sync(
         BuddyEvent::Status {
             session,
             status: if ok {
@@ -444,6 +446,7 @@ fn emit_search_end_inner(
             progress: None,
             target,
         },
+        TERMINAL_ACK_TIMEOUT,
     );
 }
 

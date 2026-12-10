@@ -65,7 +65,9 @@ impl BuddyServer {
                                     sender.send(value["event"].clone()).unwrap();
                                 } else if value["cmd"] == "ping" {
                                     if terminal {
-                                        std::thread::sleep(Duration::from_millis(25));
+                                        // Exercise a slow terminal acknowledgement beyond the
+                                        // normal progress-event budget.
+                                        std::thread::sleep(Duration::from_millis(200));
                                         // Publish the receipt before releasing the child from
                                         // its acknowledgement wait, so exit cannot race it.
                                         sender.send(json!({"type":"terminal_ack"})).unwrap();
