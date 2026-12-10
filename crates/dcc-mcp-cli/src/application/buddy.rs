@@ -5,13 +5,109 @@
 //! short-circuits on a relaxed atomic load (`< 2 ns` no-op) without
 //! allocating strings or `TargetRef` payloads.
 
+use std::future::Future;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use agent_buddy_client::BuddyClient;
 use agent_buddy_protocol::{BuddyEvent, BuddyStatus, OravPhase, TargetRef};
 use serde_json::Value;
 
 const DEFAULT_CLI_SESSION_ID: &str = "dccmcp-cli";
+const FEEDBACK_ACK_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// CLI processes can exit immediately after a result or cancellation. Use one
+/// ordered channel with acknowledgements so no queued begin can outlive its end.
+fn emit(client: &BuddyClient, event: BuddyEvent) {
+    let _ = client.emit_sync(event, FEEDBACK_ACK_TIMEOUT);
+}
+
+/// Report pending responses without retrying work or inventing progress.
+pub(crate) async fn observe_call<F: Future>(
+    client: &BuddyClient,
+    meta: Option<&Value>,
+    dcc_type: Option<&str>,
+    tool_slug: &str,
+    future: F,
+) -> F::Output {
+    observe_call_with_delay(
+        client,
+        meta,
+        dcc_type,
+        tool_slug,
+        Duration::from_millis(350),
+        future,
+    )
+    .await
+}
+
+async fn observe_call_with_delay<F: Future>(
+    client: &BuddyClient,
+    meta: Option<&Value>,
+    dcc_type: Option<&str>,
+    tool_slug: &str,
+    delay: Duration,
+    future: F,
+) -> F::Output {
+    if !client.is_connected() {
+        return future.await;
+    }
+    let mut guard = PendingCall {
+        client,
+        meta,
+        dcc_type,
+        tool_slug,
+        finished: false,
+    };
+    tokio::pin!(future);
+    let result = tokio::select! {
+        biased;
+        value = &mut future => value,
+        _ = tokio::time::sleep(delay) => {
+            let target = build_target(dcc_type, Some(tool_slug));
+            emit(client, BuddyEvent::Status {
+                session: resolve_session_id(meta),
+                status: BuddyStatus::Busy,
+                detail: Some("Waiting for application".to_owned()),
+                progress: None,
+                target: target.clone(),
+            });
+            emit(client, BuddyEvent::Orav {
+                session: resolve_session_id(meta),
+                phase: OravPhase::Verify,
+                ok: None,
+                detail: Some(tool_slug.to_owned()),
+                target,
+            });
+            future.await
+        }
+    };
+    guard.finished = true;
+    result
+}
+
+struct PendingCall<'a> {
+    client: &'a BuddyClient,
+    meta: Option<&'a Value>,
+    dcc_type: Option<&'a str>,
+    tool_slug: &'a str,
+    finished: bool,
+}
+
+impl Drop for PendingCall<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            emit_call_end(
+                self.client,
+                self.meta,
+                self.dcc_type,
+                self.tool_slug,
+                false,
+                Some("Call interrupted; result not verified"),
+            );
+        }
+    }
+}
 
 /// Pre-migration companion IPC endpoint. The 0.3 protocol renamed the default
 /// Windows pipe from `dcc-buddy-v1` to `agent-buddy-v1`; during a staged
@@ -289,20 +385,26 @@ fn emit_search_begin_inner(client: &BuddyClient, dcc_type: Option<&str>, query: 
         .filter(|value| !value.is_empty())
         .map(str::to_string);
     let target = build_target(dcc_type, Some("search"));
-    client.emit(BuddyEvent::Status {
-        session: session.clone(),
-        status: BuddyStatus::Search,
-        detail: detail.clone(),
-        progress: None,
-        target: target.clone(),
-    });
-    client.emit(BuddyEvent::Orav {
-        session,
-        phase: OravPhase::Observe,
-        ok: None,
-        detail,
-        target,
-    });
+    emit(
+        client,
+        BuddyEvent::Status {
+            session: session.clone(),
+            status: BuddyStatus::Search,
+            detail: detail.clone(),
+            progress: None,
+            target: target.clone(),
+        },
+    );
+    emit(
+        client,
+        BuddyEvent::Orav {
+            session,
+            phase: OravPhase::Observe,
+            ok: None,
+            detail,
+            target,
+        },
+    );
 }
 
 #[cold]
@@ -319,24 +421,30 @@ fn emit_search_end_inner(
         .filter(|value| !value.is_empty())
         .map(str::to_string);
     let target = build_target(dcc_type, Some("search"));
-    client.emit(BuddyEvent::Orav {
-        session: session.clone(),
-        phase: OravPhase::Observe,
-        ok: Some(ok),
-        detail: detail.clone(),
-        target: target.clone(),
-    });
-    client.emit(BuddyEvent::Status {
-        session,
-        status: if ok {
-            BuddyStatus::Done
-        } else {
-            BuddyStatus::Failed
+    emit(
+        client,
+        BuddyEvent::Orav {
+            session: session.clone(),
+            phase: OravPhase::Observe,
+            ok: Some(ok),
+            detail: detail.clone(),
+            target: target.clone(),
         },
-        detail,
-        progress: None,
-        target,
-    });
+    );
+    emit(
+        client,
+        BuddyEvent::Status {
+            session,
+            status: if ok {
+                BuddyStatus::Done
+            } else {
+                BuddyStatus::Failed
+            },
+            detail,
+            progress: None,
+            target,
+        },
+    );
 }
 
 #[cold]
@@ -350,20 +458,26 @@ fn emit_call_begin_inner(
     let session = resolve_session_id(meta);
     let detail = Some(tool_slug.to_string());
     let target = build_target(dcc_type, Some(tool_slug));
-    client.emit(BuddyEvent::Status {
-        session: session.clone(),
-        status: BuddyStatus::Busy,
-        detail: detail.clone(),
-        progress: None,
-        target: target.clone(),
-    });
-    client.emit(BuddyEvent::Orav {
-        session,
-        phase: OravPhase::Act,
-        ok: None,
-        detail,
-        target,
-    });
+    emit(
+        client,
+        BuddyEvent::Status {
+            session: session.clone(),
+            status: BuddyStatus::Busy,
+            detail: detail.clone(),
+            progress: None,
+            target: target.clone(),
+        },
+    );
+    emit(
+        client,
+        BuddyEvent::Orav {
+            session,
+            phase: OravPhase::Act,
+            ok: None,
+            detail,
+            target,
+        },
+    );
 }
 
 #[cold]
@@ -383,64 +497,79 @@ fn emit_call_end_inner(
         .map(str::to_string)
         .or_else(|| Some(tool_slug.to_string()));
     let target = build_target(dcc_type, Some(tool_slug));
-    client.emit(BuddyEvent::Orav {
-        session: session.clone(),
-        phase: OravPhase::Verify,
-        ok: Some(ok),
-        detail: detail.clone(),
-        target: target.clone(),
-    });
-    client.emit(BuddyEvent::Status {
-        session,
-        status: if ok {
-            BuddyStatus::Done
-        } else {
-            BuddyStatus::Failed
+    emit(
+        client,
+        BuddyEvent::Orav {
+            session: session.clone(),
+            phase: OravPhase::Verify,
+            ok: Some(ok),
+            detail: detail.clone(),
+            target: target.clone(),
         },
-        detail,
-        progress: None,
-        target,
-    });
+    );
+    emit(
+        client,
+        BuddyEvent::Status {
+            session,
+            status: if ok {
+                BuddyStatus::Done
+            } else {
+                BuddyStatus::Failed
+            },
+            detail,
+            progress: None,
+            target,
+        },
+    );
 }
 
 #[cold]
 #[inline(never)]
 fn emit_gateway_connecting_inner(client: &BuddyClient, host: &str, port: u16) {
-    client.emit(BuddyEvent::Status {
-        session: resolve_session_id(None),
-        status: BuddyStatus::Connecting,
-        detail: Some(format!("{host}:{port}")),
-        progress: None,
-        target: build_target(Some("gateway"), Some("ensure")),
-    });
+    emit(
+        client,
+        BuddyEvent::Status {
+            session: resolve_session_id(None),
+            status: BuddyStatus::Connecting,
+            detail: Some(format!("{host}:{port}")),
+            progress: None,
+            target: build_target(Some("gateway"), Some("ensure")),
+        },
+    );
 }
 
 #[cold]
 #[inline(never)]
 fn emit_gateway_healthy_inner(client: &BuddyClient, host: &str, port: u16, already_running: bool) {
-    client.emit(BuddyEvent::Status {
-        session: resolve_session_id(None),
-        status: if already_running {
-            BuddyStatus::Idle
-        } else {
-            BuddyStatus::Done
+    emit(
+        client,
+        BuddyEvent::Status {
+            session: resolve_session_id(None),
+            status: if already_running {
+                BuddyStatus::Idle
+            } else {
+                BuddyStatus::Done
+            },
+            detail: Some(format!("{host}:{port}")),
+            progress: None,
+            target: build_target(Some("gateway"), Some("ensure")),
         },
-        detail: Some(format!("{host}:{port}")),
-        progress: None,
-        target: build_target(Some("gateway"), Some("ensure")),
-    });
+    );
 }
 
 #[cold]
 #[inline(never)]
 fn emit_gateway_failed_inner(client: &BuddyClient, host: &str, port: u16, error: &str) {
-    client.emit(BuddyEvent::Status {
-        session: resolve_session_id(None),
-        status: BuddyStatus::Failed,
-        detail: Some(format!("{host}:{port}: {error}")),
-        progress: None,
-        target: build_target(Some("gateway"), Some("ensure")),
-    });
+    emit(
+        client,
+        BuddyEvent::Status {
+            session: resolve_session_id(None),
+            status: BuddyStatus::Failed,
+            detail: Some(format!("{host}:{port}: {error}")),
+            progress: None,
+            target: build_target(Some("gateway"), Some("ensure")),
+        },
+    );
 }
 
 fn resolve_session_id(meta: Option<&Value>) -> String {
@@ -496,16 +625,27 @@ pub(crate) mod test_support {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    struct RecordingTransport(Arc<Mutex<Vec<String>>>);
+    struct RecordingTransport {
+        frames: Arc<Mutex<Vec<String>>>,
+        pong: Option<u64>,
+    }
 
     impl BuddyTransport for RecordingTransport {
         fn write_frame(&mut self, jsonl: &str) -> std::io::Result<()> {
-            self.0.lock().unwrap().push(jsonl.to_string());
+            if let Ok(BuddyCommand::Ping { token }) = BuddyCommand::from_jsonl(jsonl) {
+                self.pong = Some(token);
+            }
+            self.frames.lock().unwrap().push(jsonl.to_string());
             Ok(())
         }
 
         fn read_line_timeout(&mut self, _timeout: Duration) -> std::io::Result<Option<String>> {
-            Ok(None)
+            Ok(self.pong.take().map(|token| {
+                serde_json::json!({
+                    "pong": token, "protocol_version": 2, "version": "test", "pid": 1
+                })
+                .to_string()
+            }))
         }
     }
 
@@ -531,6 +671,95 @@ pub(crate) mod test_support {
         ));
     }
 
+    #[tokio::test]
+    async fn pending_tool_response_is_reported_without_changing_result() {
+        let (client, frames) = recording_client();
+        let (release, response) = tokio::sync::oneshot::channel();
+        let pending = observe_call_with_delay(
+            &client,
+            None,
+            Some("maya"),
+            "publish",
+            Duration::from_millis(1),
+            async {
+                response.await.unwrap();
+                42
+            },
+        );
+        let (value, _) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(pending, async {
+                while frames.lock().unwrap().len() < 2 {
+                    tokio::task::yield_now().await;
+                }
+                release.send(()).unwrap();
+            })
+        })
+        .await
+        .expect("pending feedback must precede the response");
+        assert_eq!(value, 42);
+        let events = decode_events(&frames, 2);
+        assert!(matches!(
+            &events[0],
+            BuddyEvent::Status {
+                status: BuddyStatus::Busy,
+                progress: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &events[1],
+            BuddyEvent::Orav {
+                phase: OravPhase::Verify,
+                ok: None,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn ready_response_does_not_flash_waiting() {
+        let (client, frames) = recording_client();
+        let result = observe_call(&client, None, None, "publish", std::future::ready(9)).await;
+        assert_eq!(result, 9);
+        assert!(frames.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn interrupted_response_does_not_leave_companion_busy() {
+        let (client, frames) = recording_client();
+        let result = tokio::time::timeout(
+            Duration::from_millis(15),
+            observe_call_with_delay(
+                &client,
+                None,
+                Some("houdini"),
+                "publish",
+                Duration::from_millis(1),
+                std::future::pending::<()>(),
+            ),
+        )
+        .await;
+        assert!(result.is_err());
+        let events = decode_events(&frames, 4);
+        assert!(events.len() >= 2);
+        let terminal = &events[events.len() - 2..];
+        assert!(matches!(
+            &terminal[0],
+            BuddyEvent::Orav {
+                phase: OravPhase::Verify,
+                ok: Some(false),
+                ..
+            }
+        ));
+        assert!(matches!(
+            &terminal[1],
+            BuddyEvent::Status {
+                status: BuddyStatus::Failed,
+                ..
+            }
+        ));
+    }
+
     #[test]
     fn legacy_endpoint_differs_from_canonical_only_on_windows() {
         #[cfg(windows)]
@@ -549,8 +778,14 @@ pub(crate) mod test_support {
         let frames = Arc::new(Mutex::new(Vec::new()));
         let client = BuddyClient::from_transports(
             "mock://cli-test",
-            Box::new(RecordingTransport(Arc::clone(&frames))),
-            Box::new(RecordingTransport(Arc::clone(&frames))),
+            Box::new(RecordingTransport {
+                frames: Arc::clone(&frames),
+                pong: None,
+            }),
+            Box::new(RecordingTransport {
+                frames: Arc::clone(&frames),
+                pong: None,
+            }),
         );
         (client, frames)
     }
@@ -571,9 +806,10 @@ pub(crate) mod test_support {
             .lock()
             .unwrap()
             .iter()
-            .map(
+            .filter_map(
                 |line| match BuddyCommand::from_jsonl(line).expect("valid buddy jsonl") {
-                    BuddyCommand::Emit { event, .. } => event,
+                    BuddyCommand::Emit { event, .. } => Some(event),
+                    BuddyCommand::Ping { .. } => None,
                     other => panic!("unexpected buddy command: {other:?}"),
                 },
             )

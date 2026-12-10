@@ -1,3 +1,4 @@
+pub mod cancellation;
 pub mod cli;
 pub(crate) mod components_cmd;
 pub(crate) mod feedback_cmd;

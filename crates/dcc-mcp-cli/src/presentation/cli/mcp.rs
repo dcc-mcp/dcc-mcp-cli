@@ -108,7 +108,11 @@ pub(crate) struct McpPromptGetArgs {
     arguments_json: String,
 }
 
-pub(crate) async fn run(action: McpAction, default_base_url: &str) -> anyhow::Result<Value> {
+pub(crate) async fn run(
+    action: McpAction,
+    default_base_url: &str,
+    agent_session_id: Option<&str>,
+) -> anyhow::Result<Value> {
     match action {
         McpAction::Initialize(args) => {
             let mut client = new_mcp_client(&args.connection, default_base_url)?
@@ -132,7 +136,42 @@ pub(crate) async fn run(action: McpAction, default_base_url: &str) -> anyhow::Re
                     .map(|raw| parse_json_object(raw, "--meta"))
                     .transpose()?;
                 let mut client = new_mcp_client(&args.connection, default_base_url)?;
-                to_json(client.tools_call(args.name, arguments, meta).await?)
+                let companion = crate::application::buddy::global_client();
+                let feedback_meta = if companion.is_connected() {
+                    crate::application::call_attribution::attach_agent_session_id(
+                        meta.clone(),
+                        agent_session_id,
+                    )?
+                } else {
+                    None
+                };
+                let tool = args.name.clone();
+                crate::application::buddy::emit_call_begin(
+                    companion,
+                    feedback_meta.as_ref(),
+                    None,
+                    &tool,
+                );
+                let result = crate::application::buddy::observe_call(
+                    companion,
+                    feedback_meta.as_ref(),
+                    None,
+                    &tool,
+                    async { to_json(client.tools_call(args.name, arguments, meta).await?) },
+                )
+                .await;
+                let ok = result
+                    .as_ref()
+                    .is_ok_and(crate::application::local_control::call_result_succeeded);
+                crate::application::buddy::emit_call_end(
+                    companion,
+                    feedback_meta.as_ref(),
+                    None,
+                    &tool,
+                    ok,
+                    None,
+                );
+                result
             }
         },
         McpAction::Resources { action } => match action {
