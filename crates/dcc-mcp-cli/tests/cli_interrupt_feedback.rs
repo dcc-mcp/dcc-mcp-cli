@@ -66,13 +66,13 @@ impl BuddyServer {
                                 } else if value["cmd"] == "ping" {
                                     if terminal {
                                         std::thread::sleep(Duration::from_millis(25));
+                                        // Publish the receipt before releasing the child from
+                                        // its acknowledgement wait, so exit cannot race it.
+                                        sender.send(json!({"type":"terminal_ack"})).unwrap();
                                     }
                                     let reply = json!({"pong":value["token"], "version":"test", "protocol_version":2, "pid":std::process::id()});
                                     if writeln!(reader.get_mut(), "{reply}").is_err() {
                                         break;
-                                    }
-                                    if terminal {
-                                        sender.send(json!({"type":"terminal_ack"})).unwrap();
                                     }
                                 }
                             }
