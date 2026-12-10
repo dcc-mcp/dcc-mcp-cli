@@ -21,8 +21,8 @@ dcc-mcp-sidecar = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "
 dcc-mcp-skills = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.5" }
 dcc-mcp-transport = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.5" }
 dcc-mcp-updater = { git = "https://github.com/dcc-mcp/dcc-mcp-core.git", tag = "v0.22.5" }
-dcc-buddy-protocol = "0.2.2"
-dcc-buddy-client = "0.2.2"
+agent-buddy-protocol = "0.3"
+agent-buddy-client = "0.3"
 sidecarkit = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

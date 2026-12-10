@@ -33,7 +33,7 @@ use job_wait::*;
 const RELOAD_SKILLS_TOOL: &str = "dcc_admin__reload_skills";
 
 #[derive(Clone, Default)]
-struct BuddyHandle(Option<dcc_buddy_client::BuddyClient>);
+struct BuddyHandle(Option<agent_buddy_client::BuddyClient>);
 
 impl std::fmt::Debug for BuddyHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -45,7 +45,7 @@ impl std::fmt::Debug for BuddyHandle {
 
 impl BuddyHandle {
     #[inline(always)]
-    fn as_client(&self) -> &dcc_buddy_client::BuddyClient {
+    fn as_client(&self) -> &agent_buddy_client::BuddyClient {
         match &self.0 {
             Some(client) => client,
             None => buddy::global_client(),
@@ -97,7 +97,7 @@ impl DccControlPlane {
     }
 
     #[must_use]
-    pub fn with_buddy_client(mut self, buddy: dcc_buddy_client::BuddyClient) -> Self {
+    pub fn with_buddy_client(mut self, buddy: agent_buddy_client::BuddyClient) -> Self {
         self.buddy = BuddyHandle(Some(buddy));
         self
     }
@@ -358,7 +358,7 @@ impl DccControlPlane {
         arguments: Value,
         meta: Option<Value>,
         timeout: Duration,
-        buddy_client: &dcc_buddy_client::BuddyClient,
+        buddy_client: &agent_buddy_client::BuddyClient,
     ) -> anyhow::Result<Value> {
         if self.transport == TransportMode::Mcp && (dcc_type.is_some() || instance_id.is_some()) {
             anyhow::bail!(

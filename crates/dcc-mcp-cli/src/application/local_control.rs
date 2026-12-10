@@ -13,7 +13,7 @@ use dcc_mcp_jsonrpc::{CallToolResult, ToolContent};
 use dcc_mcp_transport::discovery::types::ServiceEntry;
 use serde_json::{Value, json};
 
-use dcc_buddy_client::BuddyClient;
+use agent_buddy_client::BuddyClient;
 
 use crate::application::{buddy, local_instance};
 use crate::domain::rest::{
