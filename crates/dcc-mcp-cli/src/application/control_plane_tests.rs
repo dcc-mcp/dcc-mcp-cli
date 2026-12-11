@@ -2014,7 +2014,7 @@ async fn local_search_gateway_fallback_rejects_gateway_only_flags() {
 
 #[tokio::test]
 async fn local_search_gateway_fallback_emits_buddy_success_after_recovery() {
-    use dcc_buddy_protocol::{BuddyEvent, BuddyStatus, OravPhase};
+    use agent_buddy_protocol::{BuddyEvent, BuddyStatus, OravPhase};
 
     async fn gateway_search() -> Json<Value> {
         Json(json!({"total": 1, "hits": [{"slug": "maya.abc.ping"}]}))
@@ -2093,6 +2093,73 @@ async fn local_search_gateway_fallback_emits_buddy_success_after_recovery() {
             ..
         }
     ));
+
+    gateway_server.abort();
+}
+
+/// When a dispatch-only sidecar's direct discovery fails and the gateway
+/// retry also fails, the error must retain the gateway's status/message
+/// instead of reporting only the dispatch-only hint.
+#[tokio::test]
+async fn local_search_failed_gateway_recovery_retains_gateway_error() {
+    async fn gateway_search() -> (StatusCode, Json<Value>) {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "kind": "instance-not-found",
+                "message": "gateway instance is gone"
+            })),
+        )
+    }
+
+    let app = Router::new()
+        .route("/v1/search", post(gateway_search))
+        .layer(middleware::from_fn(echo_request_id));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gateway_addr = listener.local_addr().unwrap();
+    let gateway_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let registry = tempdir().unwrap();
+    let file_registry = FileRegistry::new(registry.path()).unwrap();
+    let mut entry = ServiceEntry::new("maya", "127.0.0.1", 0);
+    entry
+        .metadata
+        .insert("dcc_mcp_role".to_string(), "per-dcc-sidecar".to_string());
+    entry
+        .metadata
+        .insert("dispatch_status".to_string(), "ready".to_string());
+    entry
+        .metadata
+        .insert("mcp_url".to_string(), "http://127.0.0.1:1/mcp".to_string());
+    file_registry.register(entry).unwrap();
+
+    let control = DccControlPlane::new(
+        GatewayTarget::Local,
+        Endpoint::new(format!("http://{gateway_addr}")),
+        Some(registry.path().to_path_buf()),
+        false, // require_gateway: false so the direct-local path runs first
+    );
+
+    let err = control
+        .search(SearchRequest {
+            query: Some("scene".into()),
+            dcc_type: Some("maya".into()),
+            instance_id: None,
+            limit: Some(5),
+            gateway_only: None,
+        })
+        .await
+        .expect_err("both direct discovery and gateway recovery fail");
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("dispatch-only sidecar"),
+        "local dispatch-only hint should be retained: {message}"
+    );
+    assert!(
+        message.contains("gateway fallback also failed")
+            && message.contains("gateway instance is gone"),
+        "gateway error status/message must be retained: {message}"
+    );
 
     gateway_server.abort();
 }

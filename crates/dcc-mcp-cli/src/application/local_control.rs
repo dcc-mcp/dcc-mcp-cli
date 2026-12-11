@@ -360,7 +360,15 @@ async fn merge_candidates_for_dcc(
         .await
         {
             Ok(result) if !tool_result_is_error(&result) => result,
-            _ => break,
+            // `offset > 0` means a known next page was requested and failed:
+            // the scan is incomplete, not empty. The first call stays
+            // best-effort so servers without `list_skills` are unaffected.
+            _ => {
+                if pages_read > 0 {
+                    catalog_scan_truncated = true;
+                }
+                break;
+            }
         };
         pages_read += 1;
         let skill_payload = call_result_payload(&result).unwrap_or(result);
@@ -409,6 +417,14 @@ async fn search_entry_with_query(
     query: &str,
     limit: usize,
 ) -> anyhow::Result<Value> {
+    // A dispatch-only sidecar without a discovery URL cannot serve discovery
+    // calls: its dispatch endpoint forwards `tools/call` to the host and may
+    // return -32000 on host RPC failure, which is not a discovery-unsupported
+    // signal. Return the typed error up front so the control plane can retry
+    // via the gateway; probing the dispatch endpoint would silently skip it.
+    if local_instance::is_sidecar(entry) && local_instance::discovery_mcp_url(entry).is_none() {
+        return Err(require_discovery_mcp_url(entry, "searching tools").unwrap_err());
+    }
     let target_url =
         local_instance::discovery_mcp_url(entry).unwrap_or_else(|| local_instance::mcp_url(entry));
     // Loaded tools must keep Core's full matching semantics (name, description,
@@ -443,6 +459,11 @@ async fn search_entry_with_query(
                     .get("tools")
                     .and_then(Value::as_array)
                     .is_some_and(|tools| tools.len() >= limit);
+            // A candidate lookup failure is only fatal when it could have
+            // filled a remaining slot. If the loaded inventory already fills
+            // the page, return those hits instead of surfacing an error the
+            // caller would not have noticed.
+            let mut candidate_error: Option<anyhow::Error> = None;
             if !is_error && !core_page_full {
                 // Core sorts candidates by name and truncates to the requested
                 // page before returning. Querying the exact-DCC shard alone
@@ -450,17 +471,28 @@ async fn search_entry_with_query(
                 // fully consumed by other DCCs before a compatible generic
                 // skill appears. Query each relevant shard separately, then
                 // union by skill name before applying DCC compatibility.
-                let catalog_truncated =
-                    merge_candidates_for_dcc(&target_url, query, &entry.dcc_type, &mut payload)
-                        .await?;
-                if catalog_truncated && let Some(obj) = payload.as_object_mut() {
-                    obj.insert("catalog_scan_truncated".to_string(), json!(true));
+                match merge_candidates_for_dcc(&target_url, query, &entry.dcc_type, &mut payload)
+                    .await
+                {
+                    Ok(catalog_truncated) => {
+                        if catalog_truncated && let Some(obj) = payload.as_object_mut() {
+                            obj.insert("catalog_scan_truncated".to_string(), json!(true));
+                        }
+                    }
+                    Err(err) => candidate_error = Some(err),
                 }
             }
             if let Some(discovery_url) = local_instance::discovery_mcp_url(entry)
                 && let Ok(tools) = list_mcp_tools(&discovery_url).await
             {
                 let matched = filter_mcp_tools_by_query(tools, query, limit);
+                // Distinct loaded matches fill the page even if a candidate
+                // shard failed: no compatible candidate could add a slot.
+                if matched.len() >= limit {
+                    let mut fallback = json!({ "tools": matched });
+                    finalize_search_payload(&mut fallback, limit, &entry.dcc_type);
+                    return Ok(fallback);
+                }
                 if !is_error {
                     merge_tool_hits_into_payload(&mut payload, matched, limit);
                     finalize_search_payload(&mut payload, limit, &entry.dcc_type);
@@ -472,9 +504,12 @@ async fn search_entry_with_query(
                     return Ok(fallback);
                 }
             }
-            if !is_error {
+            if !is_error && candidate_error.is_none() {
                 finalize_search_payload(&mut payload, limit, &entry.dcc_type);
                 return Ok(payload);
+            }
+            if let Some(err) = candidate_error {
+                return Err(err);
             }
             if local_instance::is_sidecar(entry)
                 && local_instance::discovery_mcp_url(entry).is_none()
@@ -644,8 +679,8 @@ fn same_registered_action(left: &Value, right: &Value) -> bool {
 /// Core hit. Core's `tools/list` publishes skill actions under bare names
 /// without a skill binding; if a Core hit is registered as `<skill>__<action>`
 /// with an explicit binding and its published suffix equals this bare row's
-/// name, the row is a redundant spelling of an already-claimed action. Rank
-/// these last so they never consume a slot that belongs to another match.
+/// name, the row is a redundant spelling of an already-claimed action. Drop
+/// it so it never consumes a slot that belongs to a candidate or another tool.
 fn is_unbound_alias_of_core(tool: &Value, core_tools: &[Value]) -> bool {
     if tool_skill_binding(tool).is_some() || normalized_name(tool).contains("__") {
         return false;
@@ -667,8 +702,8 @@ fn is_unbound_alias_of_core(tool: &Value, core_tools: &[Value]) -> bool {
 ///
 /// Core's registered matches are authoritative and claim the page budget
 /// first; distinct inventory-only rows fill the remaining slots. Unbound
-/// alias rows of an already-claimed Core action rank last, so they cannot
-/// displace a genuinely distinct match under a tight limit.
+/// alias rows of an already-claimed Core action are dropped before the shared
+/// budget, so they cannot displace a skill candidate or a distinct match.
 fn merge_tool_hits_into_payload(payload: &mut Value, matched_from_list: Vec<Value>, limit: usize) {
     let Some(obj) = payload.as_object_mut() else {
         *payload = json!({ "tools": matched_from_list });
@@ -694,9 +729,8 @@ fn merge_tool_hits_into_payload(payload: &mut Value, matched_from_list: Vec<Valu
     }
     // Three tiers under a tight limit: authoritative Core hits first, then
     // distinct inventory matches, then unbound bare aliases of a Core hit
-    // already claimed. A redundant alias must never consume a slot that
-    // belongs to another inventory match. Use Core's original order for Core
-    // rows and names for the tie-break within a tier.
+    // already claimed. A redundant alias ranks last so it can only fill a
+    // leftover slot, never displacing a distinct action or a skill candidate.
     let core_names: Vec<Option<&str>> = core_tools
         .iter()
         .map(|c| c.get("name").and_then(Value::as_str))
@@ -797,29 +831,47 @@ fn finalize_search_payload(payload: &mut Value, limit: usize, dcc_type: &str) {
     let Some(obj) = payload.as_object_mut() else {
         return;
     };
-    let tools_kept = obj
+    let mut tools = obj
         .get("tools")
         .and_then(Value::as_array)
-        .map_or(0, Vec::len)
-        .min(limit);
-    if let Some(tools) = obj.get_mut("tools").and_then(Value::as_array_mut) {
-        tools.truncate(tools_kept);
-    }
-    if let Some(candidates) = obj
-        .get_mut("skill_candidates")
-        .and_then(Value::as_array_mut)
-    {
-        candidates.retain(|skill| dcc_compatible(skill, dcc_type));
-        candidates.truncate(limit.saturating_sub(tools_kept));
-    }
-    let returned = obj
-        .get("tools")
+        .cloned()
+        .unwrap_or_default();
+    let mut candidates = obj
+        .get("skill_candidates")
         .and_then(Value::as_array)
-        .map_or(0, Vec::len)
-        + obj
-            .get("skill_candidates")
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len);
+        .cloned()
+        .unwrap_or_default();
+    // DCC compatibility is applied before the shared budget, so a compatible
+    // candidate from a later page is not lost to an incompatible one.
+    candidates.retain(|skill| dcc_compatible(skill, dcc_type));
+
+    // A bare alias of an already-claimed Core action is a redundant spelling,
+    // not a distinct tool. Aliases rank last, so drop them from the tail while
+    // compatible candidates still need a slot under the shared budget. Only
+    // skill-bound registered actions can own an alias; an unbound standalone
+    // bare action is distinct and must be preserved.
+    let core_actions: Vec<Value> = tools
+        .iter()
+        .filter(|tool| tool_skill_binding(tool).is_some() && normalized_name(tool).contains("__"))
+        .cloned()
+        .collect();
+    while !candidates.is_empty() && tools.len() + candidates.len() > limit {
+        let Some(pos) = tools
+            .iter()
+            .rposition(|tool| is_unbound_alias_of_core(tool, &core_actions))
+        else {
+            break;
+        };
+        tools.remove(pos);
+    }
+    tools.truncate(limit);
+    candidates.truncate(limit.saturating_sub(tools.len()));
+
+    let returned = tools.len() + candidates.len();
+    obj.insert("tools".to_string(), Value::Array(tools));
+    if obj.contains_key("skill_candidates") {
+        obj.insert("skill_candidates".to_string(), Value::Array(candidates));
+    }
     obj.insert("total".to_string(), json!(returned));
     obj.insert("returned".to_string(), json!(returned));
 }
@@ -2983,26 +3035,30 @@ mod tests {
                         .cloned()
                         .unwrap_or_else(|| json!({}));
                     // Mimic Core's dcc-shard fast path: the scoped query sees
-                    // only exact-DCC skills; the unscoped query sees all.
+                    // only exact-DCC skills; the unscoped query sees compatible
+                    // generic skills. Keep the sources distinct so the test
+                    // proves both are unioned rather than one replacing the
+                    // other.
                     let dcc = args.get("dcc").and_then(Value::as_str).unwrap_or_default();
-                    let mut candidates = vec![json!({
-                        "kind": "skill_candidate",
-                        "skill_name": "generic-toolkit",
-                        "dcc": "any",
-                        "description": "Generic toolkit",
-                        "matching_tools": [],
-                        "requires_load_skill": true
-                    })];
-                    if dcc.eq_ignore_ascii_case("maya") {
-                        candidates.push(json!({
+                    let candidates = if dcc.eq_ignore_ascii_case("maya") {
+                        vec![json!({
                             "kind": "skill_candidate",
                             "skill_name": "maya-toolkit",
                             "dcc": "maya",
                             "description": "Maya toolkit",
                             "matching_tools": [],
                             "requires_load_skill": true
-                        }));
-                    }
+                        })]
+                    } else {
+                        vec![json!({
+                            "kind": "skill_candidate",
+                            "skill_name": "generic-toolkit",
+                            "dcc": "any",
+                            "description": "Generic toolkit",
+                            "matching_tools": [],
+                            "requires_load_skill": true
+                        })]
+                    };
                     let payload = json!({ "tools": [], "skill_candidates": candidates });
                     Json(json!({
                         "jsonrpc": "2.0",
@@ -4170,6 +4226,57 @@ mod tests {
         );
     }
 
+    /// A bare alias of a Core hit must not consume the shared tool budget
+    /// before a compatible skill candidate is admitted by finalization.
+    #[test]
+    fn unbound_alias_leaves_room_for_compatible_skill_candidate() {
+        let mut payload = json!({
+            "tools": [
+                {
+                    "kind": "tool",
+                    "name": "probe_skill__alpha_probe",
+                    "skill_name": "probe-skill"
+                }
+            ],
+            "skill_candidates": [
+                {
+                    "kind": "skill_candidate",
+                    "skill_name": "compatible-toolkit",
+                    "dcc": "",
+                    "description": "Compatible empty-DCC skill"
+                }
+            ]
+        });
+        let from_list = vec![json!({
+            "name": "alpha_probe",
+            "description": "Unbound bare alias of the Core hit"
+        })];
+        merge_tool_hits_into_payload(&mut payload, from_list, 2);
+        finalize_search_payload(&mut payload, 2, "maya");
+        let tools: Vec<&str> = payload["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        let candidates: Vec<&str> = payload["skill_candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["skill_name"].as_str())
+            .collect();
+        assert_eq!(
+            tools,
+            vec!["probe_skill__alpha_probe"],
+            "bare alias took a shared-quota slot: {payload}"
+        );
+        assert_eq!(
+            candidates,
+            vec!["compatible-toolkit"],
+            "compatible skill candidate lost its slot: {payload}"
+        );
+    }
+
     /// When the bounded catalog scan stops with pages still to read, the
     /// helper must report truncation so callers can mark results incomplete.
     #[tokio::test]
@@ -4256,6 +4363,218 @@ mod tests {
         assert!(
             truncated,
             "bounded catalog scan must report truncation when pages remain"
+        );
+
+        server.abort();
+    }
+
+    /// A failed continuation of a known next page must mark the scan
+    /// incomplete; the initial call stays best-effort for servers without
+    /// `list_skills`.
+    #[tokio::test]
+    async fn merge_candidates_reports_truncation_when_continuation_fails() {
+        use axum::Json;
+        use axum::Router;
+        use axum::http::{HeaderMap, StatusCode, header};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::post;
+
+        async fn mcp_handler(headers: HeaderMap, Json(body): Json<Value>) -> Response {
+            let accept = headers
+                .get(header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            if !(accept.contains("application/json") && accept.contains("text/event-stream")) {
+                return StatusCode::NOT_ACCEPTABLE.into_response();
+            }
+            let id = body.get("id").cloned().unwrap_or(Value::Null);
+            let method = body
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if method == "initialize" {
+                return Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {"tools": {"listChanged": true}},
+                        "serverInfo": {"name": "mock-dcc", "version": "0.1.0"}
+                    }
+                }))
+                .into_response();
+            }
+            if method == "notifications/initialized" {
+                return (StatusCode::ACCEPTED, Json(json!({}))).into_response();
+            }
+            if method != "tools/call" {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            let name = body
+                .get("params")
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if name != "list_skills" {
+                let payload = json!({ "tools": [], "skill_candidates": [] });
+                return Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "isError": false,
+                        "content": [{"type": "text", "text": payload.to_string()}]
+                    }
+                }))
+                .into_response();
+            }
+            let offset = body
+                .get("params")
+                .and_then(|p| p.get("arguments"))
+                .and_then(|a| a.get("offset"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if offset == 0 {
+                // First page advertises a known next page.
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "isError": false,
+                        "content": [{"type": "text", "text": json!({
+                            "skills": [], "total": 100, "offset": 0, "next_offset": 50
+                        }).to_string()}]
+                    }
+                }))
+                .into_response()
+            } else {
+                // The requested continuation fails on the wire.
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {"code": -32000, "message": "continuation failed"}
+                }))
+                .into_response()
+            }
+        }
+
+        let app = Router::new().route("/mcp", post(mcp_handler));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let url = format!("http://{addr}/mcp");
+        let mut payload = json!({ "tools": [], "skill_candidates": [] });
+        let truncated = merge_candidates_for_dcc(&url, "toolkit", "maya", &mut payload)
+            .await
+            .expect("candidate merge succeeds despite continuation failure");
+        assert!(
+            truncated,
+            "failed continuation of a known page must mark the scan incomplete"
+        );
+
+        server.abort();
+    }
+
+    /// A dispatch-only sidecar without a discovery URL must fail with a typed
+    /// gateway-retry error before probing its dispatch endpoint, even when a
+    /// keyword search would otherwise succeed there.
+    #[tokio::test]
+    async fn search_local_sidecar_without_discovery_url_uses_typed_gateway_error() {
+        use axum::Json;
+        use axum::Router;
+        use axum::http::{HeaderMap, StatusCode, header};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::post;
+        use dcc_mcp_transport::discovery::file_registry::FileRegistry;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tempfile::TempDir;
+
+        #[derive(Clone, Default)]
+        struct Probes(Arc<AtomicUsize>);
+
+        async fn mcp_handler(
+            axum::extract::State(probes): axum::extract::State<Probes>,
+            headers: HeaderMap,
+            Json(body): Json<Value>,
+        ) -> Response {
+            let accept = headers
+                .get(header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            if !(accept.contains("application/json") && accept.contains("text/event-stream")) {
+                return StatusCode::NOT_ACCEPTABLE.into_response();
+            }
+            if body
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                == "tools/call"
+            {
+                probes.0.fetch_add(1, Ordering::SeqCst);
+                // A dispatch endpoint forwarding to a host RPC failure would
+                // return -32000, not a discovery-unsupported -32601.
+                return Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": body.get("id").cloned().unwrap_or(Value::Null),
+                    "error": {"code": -32000, "message": "host rpc unavailable"}
+                }))
+                .into_response();
+            }
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": body.get("id").cloned().unwrap_or(Value::Null),
+                "result": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {"tools": {"listChanged": true}},
+                    "serverInfo": {"name": "mock-dcc", "version": "0.1.0"}
+                }
+            }))
+            .into_response()
+        }
+
+        let probes = Probes::default();
+        let app = Router::new()
+            .route("/mcp", post(mcp_handler))
+            .with_state(probes.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let registry_dir = TempDir::new().unwrap();
+        let file_registry = FileRegistry::new(registry_dir.path()).unwrap();
+        let mut entry = ServiceEntry::new("maya", "127.0.0.1", addr.port());
+        entry
+            .metadata
+            .insert("dcc_mcp_role".to_string(), "per-dcc-sidecar".to_string());
+        entry
+            .metadata
+            .insert("dispatch_status".to_string(), "ready".to_string());
+        entry
+            .metadata
+            .insert("mcp_url".to_string(), format!("http://{addr}/mcp"));
+        file_registry.register(entry).unwrap();
+
+        let err = search_local(
+            registry_dir.path().to_path_buf(),
+            SearchRequest {
+                query: Some("scene".to_string()),
+                dcc_type: Some("maya".to_string()),
+                instance_id: None,
+                limit: Some(5),
+                gateway_only: None,
+            },
+        )
+        .await
+        .expect_err("dispatch-only sidecar must use typed gateway error");
+        assert!(
+            is_direct_discovery_unsupported(&err),
+            "not a gateway-retryable error: {err}"
+        );
+        assert_eq!(
+            probes.0.load(Ordering::SeqCst),
+            0,
+            "dispatch endpoint must not be probed without a discovery URL"
         );
 
         server.abort();

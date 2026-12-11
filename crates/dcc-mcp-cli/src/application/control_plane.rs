@@ -179,7 +179,7 @@ impl DccControlPlane {
             );
         }
 
-        let buddy_client = self.buddy.as_client();
+        let buddy_client = &self.buddy.as_client();
         let buddy_dcc_type = buddy_client
             .is_connected()
             .then(|| request.dcc_type.clone())
@@ -202,7 +202,13 @@ impl DccControlPlane {
                         {
                             match self.gateway_client().search(request).await {
                                 Ok(value) => Ok(value),
-                                Err(_) => Err(local_err),
+                                // Retain the gateway failure as context: the
+                                // dispatch-only hint alone hides that the
+                                // gateway retry already failed (e.g. 404
+                                // instance-not-found).
+                                Err(gateway_err) => Err(local_err.context(format!(
+                                    "gateway fallback also failed: {gateway_err}"
+                                ))),
                             }
                         }
                         Err(local_err) => Err(local_err),
@@ -249,7 +255,11 @@ impl DccControlPlane {
                         .await
                     {
                         Ok(value) => Ok(value),
-                        Err(_) => Err(local_err),
+                        // Preserve the gateway's status and message so the
+                        // user sees why the recovery attempt failed instead
+                        // of only the dispatch-only local error.
+                        Err(gateway_err) => Err(local_err
+                            .context(format!("gateway fallback also failed: {gateway_err}"))),
                     }
                 }
                 Err(local_err) => Err(local_err),
