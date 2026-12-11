@@ -120,9 +120,9 @@ jobs:
         run: vx just test-release-scripts
       - name: Test Python CLI wrapper
         run: |
-          vx uv pip install --system pytest "build>=1.2" "hatchling>=1.25" "wheel>=0.46" || vx python -m pip install pytest "build>=1.2" "hatchling>=1.25" "wheel>=0.46"
+          vx uv pip install --system pytest pyyaml "build>=1.2" "hatchling>=1.25" "wheel>=0.46" || vx python -m pip install pytest pyyaml "build>=1.2" "hatchling>=1.25" "wheel>=0.46"
           vx python scripts/release/generate_third_party_licenses.py --output pkg/dcc-mcp-cli-bin/THIRD_PARTY_LICENSES.txt
-          vx python -m pytest pkg/dcc-mcp-cli-bin/tests -q
+          vx python -m pytest pkg/dcc-mcp-cli-bin/tests tests/test_windows_authenticode.py -q
       - name: Build and test via vx + just
         run: |
           vx just test-rust ${{ matrix.target }}

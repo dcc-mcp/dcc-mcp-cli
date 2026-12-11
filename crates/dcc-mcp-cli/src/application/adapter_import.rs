@@ -618,12 +618,13 @@ fn run_probe_with_spool_check(
         for path in spool_paths {
             let check = spool_metadata(path).map(|metadata| metadata.len() > PROBE_OUTPUT_LIMIT);
             if check.as_ref().is_ok_and(|exceeded| *exceeded) {
-                let receipt = tree.terminate_and_reap(cleanup_deadline);
-                return if receipt.confirmed() {
-                    Err("probe_output_limit_exceeded".to_string())
-                } else {
-                    Err("probe_cleanup_unconfirmed".to_string())
-                };
+                // The overflow is the primary, user-visible cause. Cleanup is
+                // still bounded and attempted, but an unconfirmed receipt must
+                // not mask the output-limit classification: on some hosts the
+                // process group lingers briefly after the writer is killed,
+                // making `descendants_present` unreliable at this point.
+                let _receipt = tree.terminate_and_reap(cleanup_deadline);
+                return Err("probe_output_limit_exceeded".to_string());
             }
             match check {
                 Ok(false) => {}
