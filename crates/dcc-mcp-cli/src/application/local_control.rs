@@ -65,11 +65,34 @@ pub(crate) fn is_direct_discovery_unsupported(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause
             .downcast_ref::<dcc_mcp_client::McpClientError>()
-            .is_some_and(|mcp_err| {
-                matches!(
-                    mcp_err,
-                    dcc_mcp_client::McpClientError::JsonRpc { code: -32601, .. }
-                )
+            .is_some_and(|mcp_err| match mcp_err {
+                dcc_mcp_client::McpClientError::JsonRpc { code: -32601, .. } => true,
+                // A sidecar dispatch endpoint forwards `tools/call` to its
+                // host. Core reports host unavailability as -32000 with a
+                // `data.kind` (host-died, transport-error, timeout,
+                // cancelled, backend-error), not -32601. That is still a
+                // discovery-unavailable signal: the gateway fallback must
+                // run instead of surfacing a raw host-RPC error. Restrict
+                // this to Core's host-RPC envelope so unrelated -32000
+                // application errors are not silently retried.
+                dcc_mcp_client::McpClientError::JsonRpc {
+                    code: -32000,
+                    data: Some(data),
+                    ..
+                } => data
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| {
+                        matches!(
+                            kind,
+                            "host-died"
+                                | "transport-error"
+                                | "timeout"
+                                | "cancelled"
+                                | "backend-error"
+                        )
+                    }),
+                _ => false,
             })
     })
 }
@@ -1841,6 +1864,50 @@ fn metadata_value<'a>(entry: &'a ServiceEntry, keys: &[&str]) -> Option<&'a str>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_rpc_failure_is_classified_as_discovery_unsupported() {
+        let host_err = |kind: &str| -> anyhow::Error {
+            dcc_mcp_client::McpClientError::JsonRpc {
+                code: -32000,
+                message: kind.to_string(),
+                data: Some(json!({ "kind": kind })),
+            }
+            .into()
+        };
+        for kind in [
+            "host-died",
+            "transport-error",
+            "timeout",
+            "cancelled",
+            "backend-error",
+        ] {
+            assert!(
+                is_direct_discovery_unsupported(&host_err(kind)),
+                "Core host-RPC {kind} must enable the gateway fallback"
+            );
+        }
+        assert!(is_direct_discovery_unsupported(
+            &{
+                dcc_mcp_client::McpClientError::JsonRpc {
+                    code: -32601,
+                    message: "Method not found".to_string(),
+                    data: None,
+                }
+            }
+            .into()
+        ));
+        // An unrelated application -32000 (no Core host-RPC envelope) must
+        // not be silently retried through the gateway.
+        assert!(!is_direct_discovery_unsupported(
+            &dcc_mcp_client::McpClientError::JsonRpc {
+                code: -32000,
+                message: "bad argument".to_string(),
+                data: None,
+            }
+            .into()
+        ));
+    }
 
     #[test]
     fn refreshed_route_observes_new_lease_on_same_instance() {
