@@ -217,8 +217,9 @@ impl CallProducer {
         state.connection.clone()
     }
 
-    pub(crate) fn client(&self) -> &BuddyClient {
-        &self.client
+    pub(crate) fn client(&self) -> BuddyClient {
+        self.connection()
+            .map_or_else(|| self.client.clone(), |c| c.client.clone())
     }
 
     pub(crate) fn attributed(&self, meta: Option<&Value>) -> bool {
@@ -442,7 +443,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(!producer.client().is_connected());
+        assert!(!producer.client.is_connected());
         let replacement = producer
             .connection_with(|endpoint| {
                 assert_eq!(endpoint, "fixture-native-endpoint");
@@ -466,6 +467,24 @@ mod tests {
         assert!(matches!(
             delivered.last(),
             Some(BuddyEvent::SessionEnd { .. })
+        ));
+        let auxiliary = producer.client();
+        super::super::emit_search_begin(&auxiliary, Some("maya"), Some("fixture"));
+        super::super::emit_gateway_healthy(&auxiliary, "127.0.0.1", 12345, true);
+        let delivered = decode_events(&frames, 0);
+        assert!(delivered.iter().any(|e| matches!(
+            e,
+            BuddyEvent::Status {
+                status: BuddyStatus::Search,
+                ..
+            }
+        )));
+        assert!(matches!(
+            delivered.last(),
+            Some(BuddyEvent::Status {
+                status: BuddyStatus::Idle,
+                ..
+            })
         ));
     }
 }

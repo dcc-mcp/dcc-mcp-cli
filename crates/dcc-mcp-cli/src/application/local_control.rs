@@ -25,7 +25,7 @@ const DEFAULT_REQUIRED_READINESS_FIELDS: &[&str] =
     &["process", "dcc", "skill_catalog", "dispatcher"];
 
 pub async fn search_local(registry_dir: PathBuf, request: SearchRequest) -> anyhow::Result<Value> {
-    search_local_with_buddy(registry_dir, request, buddy::global_client()).await
+    search_local_with_buddy(registry_dir, request, &buddy::global_client()).await
 }
 
 pub(crate) async fn search_local_with_buddy(

@@ -45,7 +45,7 @@ impl std::fmt::Debug for BuddyHandle {
 
 impl BuddyHandle {
     #[inline(always)]
-    fn as_client(&self) -> &agent_buddy_client::BuddyClient {
+    fn as_client(&self) -> agent_buddy_client::BuddyClient {
         self.producer().client()
     }
     fn producer(&self) -> &buddy::CallProducer {
@@ -165,7 +165,7 @@ impl DccControlPlane {
     }
 
     pub async fn search(&self, request: SearchRequest) -> anyhow::Result<Value> {
-        let buddy_client = self.buddy.as_client();
+        let buddy_client = &self.buddy.as_client();
         if self.uses_direct_local() {
             return local_control::search_local_with_buddy(
                 self.registry_dir()?,

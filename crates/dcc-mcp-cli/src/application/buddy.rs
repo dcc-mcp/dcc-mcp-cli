@@ -204,7 +204,7 @@ fn upstream_rejects_force<E: sidecarkit::EnvSource>(env: &E) -> bool {
     !report.allow_connect
 }
 
-pub(crate) fn global_client() -> &'static BuddyClient {
+pub(crate) fn global_client() -> BuddyClient {
     global_producer().client()
 }
 
