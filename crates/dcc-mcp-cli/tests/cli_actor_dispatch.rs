@@ -112,6 +112,9 @@ async fn direct_mcp_and_local_ui_share_identity_and_keep_independent_ownership()
             .env("AGENT_BUDDY_MODE", "force")
             .env("AGENT_BUDDY_AUTO_ENSURE", "0")
             .env_remove("DCC_MCP_CLI_REQUIRE_GATEWAY")
+            .env_remove("DCC_MCP_BASE_URL")
+            .env_remove("DCC_MCP_GATEWAY_PROFILE")
+            .env_remove("DCC_MCP_CLI_TRANSPORT")
             .args([
                 "--no-update-maintenance",
                 "--no-auto-gateway",
@@ -263,7 +266,7 @@ async fn direct_mcp_and_local_ui_share_identity_and_keep_independent_ownership()
                 assert_eq!(role, &BuddyRole::Model);
                 assert_eq!(parent.as_deref(), Some("lead-42"));
                 let target = target.as_ref().unwrap();
-                assert_eq!(target.hwnd, Some(0x1023));
+                assert_eq!(target.hwnd, (!cfg!(windows)).then_some(0x1023));
                 assert_eq!(target.pid, Some(std::process::id()));
                 assert!(owners.insert(socket));
             }
@@ -285,7 +288,10 @@ async fn direct_mcp_and_local_ui_share_identity_and_keep_independent_ownership()
                 assert!(owners.contains(socket));
                 assert_eq!(session, "artist-42");
                 assert!(matches!(status, BuddyStatus::Busy | BuddyStatus::Done));
-                assert_eq!(target.as_ref().unwrap().hwnd, Some(0x1023));
+                assert_eq!(
+                    target.as_ref().unwrap().hwnd,
+                    (!cfg!(windows)).then_some(0x1023)
+                );
             }
             _ => {}
         }

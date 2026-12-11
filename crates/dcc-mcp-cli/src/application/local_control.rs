@@ -470,12 +470,17 @@ pub(crate) async fn call_local_with_buddy(
     producer
         .observe(meta.as_ref(), &tool_slug, target, async {
             let route = route?;
-            let result = mcp_call_tool_with_timeout(
-                &local_instance::mcp_url(&route.entry),
+            let endpoint = local_instance::mcp_url(&route.entry);
+            let mut client = McpHttpClient::with_timeout(&endpoint, timeout)?;
+            client.initialize().await?;
+            // Window discovery, Buddy acknowledgements and MCP initialization
+            // can all yield. Recheck the exact UUID on its negotiated endpoint.
+            current_tool_entry(&registry_dir, &route.entry, &endpoint, meta.as_ref())?;
+            let result = call_initialized_tool(
+                &mut client,
                 &route.backend_tool,
                 arguments.clone(),
                 meta.clone(),
-                timeout,
             )
             .await
             .with_context(|| format!("calling local tool {}", route.tool_slug))?;
@@ -493,6 +498,26 @@ pub(crate) async fn call_local_with_buddy(
             }))
         })
         .await
+}
+
+fn current_tool_entry(
+    registry: &Path,
+    selected: &ServiceEntry,
+    endpoint: &str,
+    meta: Option<&Value>,
+) -> anyhow::Result<()> {
+    let current = local_instance::select_one_routable_entry(
+        registry,
+        Some(&selected.dcc_type),
+        Some(&selected.instance_id.to_string()),
+    )?;
+    anyhow::ensure!(
+        local_instance::mcp_url(&current) == endpoint
+            && current.pid == selected.pid
+            && current.host_pid == selected.host_pid,
+        "selected instance changed during call setup"
+    );
+    enforce_active_instance_lease(&current, meta)
 }
 
 pub(crate) fn enforce_active_instance_lease(
@@ -860,17 +885,16 @@ async fn mcp_call_tool(
     arguments: Value,
     meta: Option<Value>,
 ) -> anyhow::Result<Value> {
-    mcp_call_tool_with_timeout(mcp_url, name, arguments, meta, Duration::from_secs(30)).await
+    let mut client = McpHttpClient::with_timeout(mcp_url, Duration::from_secs(30))?;
+    call_initialized_tool(&mut client, name, arguments, meta).await
 }
 
-async fn mcp_call_tool_with_timeout(
-    mcp_url: &str,
+async fn call_initialized_tool(
+    client: &mut McpHttpClient,
     name: &str,
     arguments: Value,
     meta: Option<Value>,
-    timeout: Duration,
 ) -> anyhow::Result<Value> {
-    let mut client = McpHttpClient::with_timeout(mcp_url, timeout)?;
     let mut params = json!({
         "name": name,
         "arguments": arguments,
@@ -1109,6 +1133,34 @@ fn metadata_value<'a>(entry: &'a ServiceEntry, keys: &[&str]) -> Option<&'a str>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refreshed_route_observes_new_lease_on_same_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry =
+            dcc_mcp_transport::discovery::file_registry::FileRegistry::new(dir.path()).unwrap();
+        let selected = ServiceEntry::new("blender", "127.0.0.1", 17007);
+        registry.register(selected.clone()).unwrap();
+        let endpoint = local_instance::mcp_url(&selected);
+        assert!(current_tool_entry(dir.path(), &selected, &endpoint, None).is_ok());
+        let mut changed = selected.clone();
+        changed.acquire_lease(
+            "sibling",
+            None,
+            Some(SystemTime::now() + Duration::from_secs(60)),
+        );
+        registry.register(changed).unwrap();
+        assert!(current_tool_entry(dir.path(), &selected, &endpoint, None).is_err());
+        assert!(
+            current_tool_entry(
+                dir.path(),
+                &selected,
+                &endpoint,
+                Some(&json!({"lease_owner":"sibling"}))
+            )
+            .is_ok()
+        );
+    }
 
     #[test]
     fn local_tool_slug_round_trips() {

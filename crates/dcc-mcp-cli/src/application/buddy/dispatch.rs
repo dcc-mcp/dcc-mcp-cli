@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use agent_buddy_client::BuddyClient;
 use agent_buddy_protocol::{BuddyEvent, BuddyRole, BuddyStatus, OravPhase, TargetRef};
@@ -121,17 +121,100 @@ impl DispatchTarget {
     }
 }
 
+#[derive(Default)]
+struct ActorLease {
+    calls: usize,
+    acknowledged: bool,
+}
+
+struct Connection {
+    client: BuddyClient,
+    active: Mutex<HashMap<String, ActorLease>>,
+}
+
+impl Connection {
+    fn shared(client: &BuddyClient) -> Option<Arc<Self>> {
+        // In the pinned SDK clones share the endpoint Arc<str>, whereas two
+        // connections to the same pipe own different allocations. Keep a
+        // client clone in every live entry so its key cannot be recycled.
+        static CONNECTIONS: LazyLock<Mutex<HashMap<usize, Weak<Connection>>>> =
+            LazyLock::new(Mutex::default);
+        let key = client.endpoint()?.as_ptr() as usize;
+        let mut slots = CONNECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(connection) = slots.get(&key).and_then(Weak::upgrade) {
+            return Some(connection);
+        }
+        slots.retain(|_, slot| slot.strong_count() != 0);
+        let connection = Arc::new(Self {
+            client: client.clone(),
+            active: Mutex::default(),
+        });
+        slots.insert(key, Arc::downgrade(&connection));
+        Some(connection)
+    }
+}
+
+struct Recovery {
+    connection: Option<Arc<Connection>>,
+    endpoint: Option<String>,
+    retry_at: Instant,
+}
+
 pub(crate) struct CallProducer {
     client: BuddyClient,
-    active: Mutex<HashMap<String, usize>>,
+    recovery: Mutex<Recovery>,
 }
 
 impl CallProducer {
     pub(crate) fn new(client: BuddyClient) -> Self {
+        let recovery = Recovery {
+            endpoint: client
+                .endpoint()
+                .filter(|s| !s.contains("://"))
+                .map(str::to_owned),
+            connection: Connection::shared(&client),
+            retry_at: Instant::now(),
+        };
         Self {
             client,
-            active: Mutex::default(),
+            recovery: Mutex::new(recovery),
         }
+    }
+
+    fn connection(&self) -> Option<Arc<Connection>> {
+        self.connection_with(|endpoint| BuddyClient::try_connect_to(endpoint))
+    }
+
+    fn connection_with(
+        &self,
+        connect: impl FnOnce(&str) -> BuddyClient,
+    ) -> Option<Arc<Connection>> {
+        let mut state = self.recovery.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = &state.connection
+            && c.client.is_connected()
+        {
+            return Some(Arc::clone(c));
+        }
+        if let Some(c) = Connection::shared(&self.client) {
+            state.endpoint = self
+                .client
+                .endpoint()
+                .filter(|s| !s.contains("://"))
+                .map(str::to_owned);
+            state.connection = Some(Arc::clone(&c));
+            return Some(c);
+        }
+        // Reattach only to a previously connected native endpoint. Using
+        // try_connect_to avoids detached wake-up events and guardian startup.
+        let now = Instant::now();
+        if now < state.retry_at {
+            return None;
+        }
+        let endpoint = state.endpoint.as_deref()?;
+        let replacement = connect(endpoint);
+        state.retry_at = now + Duration::from_secs(1);
+        state.connection = Connection::shared(&replacement);
+        state.connection.clone()
     }
 
     pub(crate) fn client(&self) -> &BuddyClient {
@@ -139,11 +222,10 @@ impl CallProducer {
     }
 
     pub(crate) fn attributed(&self, meta: Option<&Value>) -> bool {
-        self.client.is_connected()
-            && meta
-                .and_then(|v| v.pointer("/agent_context/session_id"))
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty())
+        meta.and_then(|v| v.pointer("/agent_context/session_id"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+            && self.connection().is_some()
     }
 
     pub(crate) async fn observe(
@@ -153,21 +235,23 @@ impl CallProducer {
         target: DispatchTarget,
         request: impl Future<Output = anyhow::Result<Value>>,
     ) -> anyhow::Result<Value> {
-        if !self.client.is_connected() {
+        let Some(connection) = self.connection() else {
             return request.await;
-        }
+        };
         #[cfg(windows)]
         let target = {
             let mut target = target;
             if let Some(binding) = target.0.as_mut()
-                && binding.hwnd.is_none()
                 && let Some(pid) = binding.pid
             {
-                binding.hwnd = super::window::registered_process_root(pid).await;
+                binding.hwnd = match binding.hwnd {
+                    Some(hwnd) => super::window::owned_by(hwnd, pid).then_some(hwnd),
+                    None => super::window::registered_process_root(pid).await,
+                };
             }
             target
         };
-        let call = self.begin(meta, tool, target);
+        let call = connection.begin(meta, tool, target);
         tokio::pin!(request);
         let result = tokio::select! {
             biased;
@@ -186,8 +270,22 @@ impl CallProducer {
         result
     }
 
+    #[cfg(test)]
     pub(super) fn begin<'a>(
-        &'a self,
+        &self,
+        meta: Option<&Value>,
+        tool: &'a str,
+        target: DispatchTarget,
+    ) -> ActiveCall<'a> {
+        self.connection()
+            .expect("connected fixture")
+            .begin(meta, tool, target)
+    }
+}
+
+impl Connection {
+    fn begin<'a>(
+        self: Arc<Self>,
         meta: Option<&Value>,
         tool: &'a str,
         target: DispatchTarget,
@@ -209,7 +307,7 @@ impl CallProducer {
         // convey no binding and must not replace a verified CUA target.
         let target = (session.is_none() || target.pid.is_some()).then_some(target);
         let call = ActiveCall {
-            producer: self,
+            connection: Arc::clone(&self),
             session: session.unwrap_or(DEFAULT_CLI_SESSION_ID).into(),
             tool,
             target,
@@ -218,13 +316,13 @@ impl CallProducer {
         };
         if call.attributed {
             let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            let count = active.entry(call.session.clone()).or_default();
-            if *count == 0 {
+            let lease = active.entry(call.session.clone()).or_default();
+            if !lease.acknowledged {
                 let role: BuddyRole = context
                     .and_then(|v| v.get("role"))
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                     .unwrap_or_default();
-                call.emit(BuddyEvent::SessionStart {
+                lease.acknowledged = call.emit(BuddyEvent::SessionStart {
                     session: call.session.clone(),
                     role,
                     parent: field("parent_session_id")
@@ -235,7 +333,7 @@ impl CallProducer {
                     target: call.target.clone(),
                 });
             }
-            *count += 1;
+            lease.calls += 1;
         }
         call.status(BuddyStatus::Busy, Some(tool));
         call.orav(OravPhase::Act, None, Some(tool));
@@ -244,7 +342,7 @@ impl CallProducer {
 }
 
 pub(super) struct ActiveCall<'a> {
-    producer: &'a CallProducer,
+    connection: Arc<Connection>,
     session: String,
     tool: &'a str,
     target: Option<TargetRef>,
@@ -253,12 +351,13 @@ pub(super) struct ActiveCall<'a> {
 }
 
 impl ActiveCall<'_> {
-    fn emit(&self, event: BuddyEvent) {
+    fn emit(&self, event: BuddyEvent) -> bool {
         if self.attributed {
             let timeout = ack_timeout(&event);
-            let _ = self.producer.client.emit_owned_sync(event, timeout);
+            self.connection.client.emit_owned_sync(event, timeout)
         } else {
-            emit(&self.producer.client, event);
+            emit(&self.connection.client, event);
+            true
         }
     }
 
@@ -294,13 +393,13 @@ impl ActiveCall<'_> {
         };
         if self.attributed {
             let mut active = self
-                .producer
+                .connection
                 .active
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let count = active.get_mut(&self.session).expect("active dispatch");
-            *count -= 1;
-            if *count == 0 {
+            let lease = active.get_mut(&self.session).expect("active dispatch");
+            lease.calls -= 1;
+            if lease.calls == 0 {
                 active.remove(&self.session);
                 self.status(terminal, detail);
                 self.emit(BuddyEvent::SessionEnd {
@@ -318,5 +417,55 @@ impl Drop for ActiveCall<'_> {
         if !self.finished {
             self.complete(false, Some("Call interrupted; result not verified"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::buddy::test_support::{
+        decode_events, recording_client, recording_client_with_fault,
+    };
+
+    #[tokio::test]
+    async fn lost_owned_ack_reattaches_next_dispatch_without_replaying_work() {
+        let (broken, _) =
+            recording_client_with_fault(Arc::default(), true, Some(3), "fixture-native-endpoint");
+        let producer = CallProducer::new(broken);
+        let (fresh, frames) = recording_client();
+        let meta = serde_json::json!({"agent_context":{"session_id":"worker"}});
+        let mut executions = 0;
+        producer
+            .observe(Some(&meta), "one", DispatchTarget::default(), async {
+                executions += 1;
+                Ok(serde_json::json!({"ok":true}))
+            })
+            .await
+            .unwrap();
+        assert!(!producer.client().is_connected());
+        let replacement = producer
+            .connection_with(|endpoint| {
+                assert_eq!(endpoint, "fixture-native-endpoint");
+                fresh
+            })
+            .expect("replacement connection");
+        assert!(replacement.client.is_connected());
+        producer
+            .observe(Some(&meta), "two", DispatchTarget::default(), async {
+                executions += 1;
+                Ok(serde_json::json!({"ok":true}))
+            })
+            .await
+            .unwrap();
+        assert_eq!(executions, 2);
+        let delivered = decode_events(&frames, 0);
+        assert!(matches!(
+            delivered.first(),
+            Some(BuddyEvent::SessionStart { .. })
+        ));
+        assert!(matches!(
+            delivered.last(),
+            Some(BuddyEvent::SessionEnd { .. })
+        ));
     }
 }

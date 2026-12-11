@@ -431,6 +431,7 @@ pub(crate) mod test_support {
         frames: Arc<Mutex<Vec<String>>>,
         pong: Option<u64>,
         supports_ownership: bool,
+        miss_ack_at: Option<usize>,
         ack_budgets: Arc<Mutex<Vec<Duration>>>,
     }
 
@@ -444,7 +445,12 @@ pub(crate) mod test_support {
         }
 
         fn read_line_timeout(&mut self, timeout: Duration) -> std::io::Result<Option<String>> {
-            self.ack_budgets.lock().unwrap().push(timeout);
+            let mut budgets = self.ack_budgets.lock().unwrap();
+            budgets.push(timeout);
+            if Some(budgets.len()) == self.miss_ack_at {
+                self.pong.take();
+                return Ok(None);
+            }
             Ok(self.pong.take().map(|token| {
                 let mut pong = serde_json::json!({
                     "pong": token, "protocol_version": 2, "version": "test", "pid": 1
@@ -477,6 +483,69 @@ pub(crate) mod test_support {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn independent_connections_to_same_endpoint_keep_separate_lifetimes() {
+        let (one, events_one) = recording_client();
+        let (two, events_two) = recording_client();
+        assert_eq!(one.endpoint(), two.endpoint());
+        let a = CallProducer::new(one);
+        let b = CallProducer::new(two);
+        let meta = serde_json::json!({"agent_context":{"session_id":"artist"}});
+        let first = a.begin(Some(&meta), "one", DispatchTarget::default());
+        let second = b.begin(Some(&meta), "two", DispatchTarget::default());
+        first.finish(true, None);
+        assert!(matches!(
+            decode_events(&events_one, 0).last(),
+            Some(BuddyEvent::SessionEnd { .. })
+        ));
+        assert!(matches!(
+            decode_events(&events_two, 0).first(),
+            Some(BuddyEvent::SessionStart { .. })
+        ));
+        assert!(
+            !decode_events(&events_two, 0)
+                .iter()
+                .any(|e| matches!(e, BuddyEvent::SessionEnd { .. }))
+        );
+        second.finish(true, None);
+        assert!(matches!(
+            decode_events(&events_two, 0).last(),
+            Some(BuddyEvent::SessionEnd { .. })
+        ));
+    }
+
+    #[test]
+    fn overlapping_producers_retry_unacknowledged_start_and_share_last_release() {
+        let (client, frames) =
+            recording_client_with_fault(Arc::default(), true, Some(1), "mock://cli-test");
+        let a = CallProducer::new(client.clone());
+        let b = CallProducer::new(client);
+        let meta = serde_json::json!({"agent_context":{"session_id":"artist"}});
+        let first = a.begin(Some(&meta), "first", DispatchTarget::default());
+        assert!(decode_events(&frames, 0).is_empty());
+        let second = b.begin(Some(&meta), "second", DispatchTarget::default());
+        let third = a.begin(Some(&meta), "third", DispatchTarget::default());
+        second.finish(true, None);
+        first.finish(false, None);
+        let during = decode_events(&frames, 0);
+        assert_eq!(
+            during
+                .iter()
+                .filter(|e| matches!(e, BuddyEvent::SessionStart { .. }))
+                .count(),
+            1
+        );
+        assert!(
+            !during
+                .iter()
+                .any(|e| matches!(e, BuddyEvent::SessionEnd { .. }))
+        );
+        third.finish(true, None);
+        assert!(
+            matches!(decode_events(&frames,0).last(),Some(BuddyEvent::SessionEnd{session}) if session=="artist")
+        );
     }
 
     #[tokio::test]
@@ -600,19 +669,29 @@ pub(crate) mod test_support {
         ack_budgets: Arc<Mutex<Vec<Duration>>>,
         supports_ownership: bool,
     ) -> (BuddyClient, Arc<Mutex<Vec<String>>>) {
+        recording_client_with_fault(ack_budgets, supports_ownership, None, "mock://cli-test")
+    }
+    pub(super) fn recording_client_with_fault(
+        ack_budgets: Arc<Mutex<Vec<Duration>>>,
+        supports_ownership: bool,
+        miss_ack_at: Option<usize>,
+        endpoint: &str,
+    ) -> (BuddyClient, Arc<Mutex<Vec<String>>>) {
         let frames = Arc::new(Mutex::new(Vec::new()));
         let client = BuddyClient::from_transports(
-            "mock://cli-test",
+            endpoint,
             Box::new(RecordingTransport {
                 frames: Arc::clone(&frames),
                 pong: None,
                 supports_ownership,
+                miss_ack_at: None,
                 ack_budgets: Arc::clone(&ack_budgets),
             }),
             Box::new(RecordingTransport {
                 frames: Arc::clone(&frames),
                 pong: None,
                 supports_ownership,
+                miss_ack_at,
                 ack_budgets,
             }),
         );

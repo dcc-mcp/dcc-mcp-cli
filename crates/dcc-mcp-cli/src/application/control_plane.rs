@@ -817,17 +817,7 @@ impl DccControlPlane {
         }
         // A batch can contain unrelated actors. Attribute the envelope only
         // when all steps carry the same identity.
-        let meta = body
-            .get("calls")
-            .and_then(Value::as_array)
-            .and_then(|calls| {
-                let first = calls.first()?.get("meta")?;
-                let context = first.get("agent_context")?;
-                calls
-                    .iter()
-                    .all(|c| c.pointer("/meta/agent_context") == Some(context))
-                    .then(|| first.clone())
-            });
+        let meta = super::call_attribution::batch_actor_meta(&body).cloned();
         let target = body
             .get("calls")
             .and_then(Value::as_array)

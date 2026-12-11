@@ -1139,8 +1139,17 @@ async fn gateway_search_call_and_batch_emit_buddy_status_and_orav_events() {
 
     let events = buddy::test_support::decode_events(&frames, 22);
     assert!(
-        matches!(&events[4], BuddyEvent::SessionStart {session, target:Some(t), ..} if session == "sess-1" && t.hwnd == Some(0x1023))
+        matches!(&events[4], BuddyEvent::SessionStart {session, target:Some(t), ..} if session == "sess-1" && t.hwnd == (!cfg!(windows)).then_some(0x1023))
     );
+    let batch_lifecycle: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            BuddyEvent::SessionStart { session, .. } if session == "sess-batch" => Some("start"),
+            BuddyEvent::SessionEnd { session } if session == "sess-batch" => Some("end"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(batch_lifecycle, ["start", "end"]);
     let events: Vec<_> = events
         .into_iter()
         .filter(|e| {

@@ -50,6 +50,17 @@ pub(super) async fn registered_process_root(pid: u32) -> Option<u64> {
 }
 
 #[cfg(windows)]
+pub(super) fn owned_by(raw: u64, pid: u32) -> bool {
+    use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::GetWindowThreadProcessId};
+    let Ok(value) = usize::try_from(raw) else {
+        return false;
+    };
+    let mut owner_pid = 0;
+    // SAFETY: this read-only query accepts stale handles and returns zero on failure.
+    unsafe { GetWindowThreadProcessId(value as HWND, &mut owner_pid) != 0 && owner_pid == pid }
+}
+
+#[cfg(windows)]
 fn is_main_root(raw: u64, pid: u32) -> bool {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -57,9 +68,8 @@ fn is_main_root(raw: u64, pid: u32) -> bool {
         return false;
     };
     let hwnd = value as HWND;
-    let mut owner_pid = 0;
     // SAFETY: these Win32 queries accept opaque OS handles and fail for
-    // invalid/destroyed windows. owner_pid is writable for the entire call.
+    // invalid/destroyed windows.
     unsafe {
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
         let extended = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
@@ -69,14 +79,49 @@ fn is_main_root(raw: u64, pid: u32) -> bool {
             && style & WS_CHILD == 0
             && style & WS_MAXIMIZEBOX != 0
             && extended & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) == 0
-            && GetWindowThreadProcessId(hwnd, &mut owner_pid) != 0
-            && owner_pid == pid
+            && owned_by(raw, pid)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn registered_handle_requires_a_current_pid_match() {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HWND_MESSAGE,
+        };
+        let class: Vec<_> = "STATIC".encode_utf16().chain(Some(0)).collect();
+        // SAFETY: a test-owned message-only window, never visible or attached to the desktop.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        let raw = hwnd as usize as u64;
+        let pid = std::process::id();
+        let valid = owned_by(raw, pid);
+        let foreign = owned_by(raw, pid.wrapping_add(1));
+        // SAFETY: this thread created the window and is its exclusive owner.
+        assert_ne!(unsafe { DestroyWindow(hwnd) }, 0);
+        assert!(valid);
+        assert!(!foreign);
+        assert!(!owned_by(raw, pid));
+    }
     #[test]
     fn inventory_requires_one_verified_root_of_the_selected_process() {
         let rows = serde_json::from_str::<Vec<InventoryRow>>(
