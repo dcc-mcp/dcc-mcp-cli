@@ -21,23 +21,20 @@ const TERMINAL_ACK_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// CLI processes can exit immediately after a result or cancellation. Use one
 /// ordered channel with acknowledgements so no queued begin can outlive its end.
-fn emit(client: &BuddyClient, event: BuddyEvent) {
-    // The process can exit as soon as a terminal status is emitted.
-    let timeout = match &event {
+fn ack_timeout(event: &BuddyEvent) -> Duration {
+    match event {
         BuddyEvent::Status {
             status: BuddyStatus::Done | BuddyStatus::Failed,
             ..
         } => TERMINAL_ACK_TIMEOUT,
-        BuddyEvent::SessionEnd { .. } => TERMINAL_ACK_TIMEOUT,
+        BuddyEvent::SessionStart { .. } | BuddyEvent::SessionEnd { .. } => TERMINAL_ACK_TIMEOUT,
         _ => FEEDBACK_ACK_TIMEOUT,
-    };
-    // Only a dispatch start opts into connection ownership. Status, ORAV,
-    // and release use the same ordered transport and matching pong barrier.
-    if matches!(event, BuddyEvent::SessionStart { .. }) {
-        let _ = client.emit_owned_sync(event, timeout);
-    } else {
-        let _ = client.emit_sync(event, timeout);
     }
+}
+
+fn emit(client: &BuddyClient, event: BuddyEvent) {
+    let timeout = ack_timeout(&event);
+    let _ = client.emit_sync(event, timeout);
 }
 
 /// Pre-migration companion IPC endpoint. The 0.3 protocol renamed the default
@@ -433,6 +430,7 @@ pub(crate) mod test_support {
     struct RecordingTransport {
         frames: Arc<Mutex<Vec<String>>>,
         pong: Option<u64>,
+        supports_ownership: bool,
         ack_budgets: Arc<Mutex<Vec<Duration>>>,
     }
 
@@ -448,10 +446,13 @@ pub(crate) mod test_support {
         fn read_line_timeout(&mut self, timeout: Duration) -> std::io::Result<Option<String>> {
             self.ack_budgets.lock().unwrap().push(timeout);
             Ok(self.pong.take().map(|token| {
-                serde_json::json!({
+                let mut pong = serde_json::json!({
                     "pong": token, "protocol_version": 2, "version": "test", "pid": 1
-                })
-                .to_string()
+                });
+                if self.supports_ownership {
+                    pong["capabilities"] = serde_json::json!(["connection_owned"]);
+                }
+                pong.to_string()
             }))
         }
     }
@@ -592,11 +593,12 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn recording_client() -> (BuddyClient, Arc<Mutex<Vec<String>>>) {
-        recording_client_with_budgets(Arc::default())
+        recording_client_with_budgets(Arc::default(), true)
     }
 
     fn recording_client_with_budgets(
         ack_budgets: Arc<Mutex<Vec<Duration>>>,
+        supports_ownership: bool,
     ) -> (BuddyClient, Arc<Mutex<Vec<String>>>) {
         let frames = Arc::new(Mutex::new(Vec::new()));
         let client = BuddyClient::from_transports(
@@ -604,22 +606,45 @@ pub(crate) mod test_support {
             Box::new(RecordingTransport {
                 frames: Arc::clone(&frames),
                 pong: None,
+                supports_ownership,
                 ack_budgets: Arc::clone(&ack_budgets),
             }),
             Box::new(RecordingTransport {
                 frames: Arc::clone(&frames),
                 pong: None,
+                supports_ownership,
                 ack_budgets,
             }),
         );
         (client, frames)
     }
 
+    #[tokio::test]
+    async fn legacy_daemon_receives_no_attributed_events_and_the_tool_still_runs() {
+        let (client, frames) = recording_client_with_budgets(Arc::default(), false);
+        let producer = CallProducer::new(client);
+        let meta = serde_json::json!({"agent_context":{"session_id":"artist"}});
+        let payload = serde_json::json!({"ok":true});
+        let result = producer
+            .observe(Some(&meta), "inspect", DispatchTarget::default(), async {
+                Ok(payload.clone())
+            })
+            .await
+            .unwrap();
+        assert_eq!(result, payload);
+        let frames = frames.lock().unwrap();
+        assert!(!frames.is_empty());
+        assert!(frames.iter().all(|line| matches!(
+            BuddyCommand::from_jsonl(line).unwrap(),
+            BuddyCommand::Ping { .. }
+        )));
+    }
+
     #[test]
     fn call_completion_allows_a_delayed_terminal_ack() {
         for ok in [true, false] {
             let budgets = Arc::default();
-            let (client, _) = recording_client_with_budgets(Arc::clone(&budgets));
+            let (client, _) = recording_client_with_budgets(Arc::clone(&budgets), true);
             let producer = CallProducer::new(client);
             let call = producer.begin(None, "publish", DispatchTarget::default());
             budgets.lock().unwrap().clear();

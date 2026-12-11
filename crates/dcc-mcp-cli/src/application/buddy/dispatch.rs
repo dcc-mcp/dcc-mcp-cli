@@ -12,7 +12,7 @@ use agent_buddy_protocol::{BuddyEvent, BuddyRole, BuddyStatus, OravPhase, Target
 use dcc_mcp_transport::discovery::types::ServiceEntry;
 use serde_json::Value;
 
-use super::{DEFAULT_CLI_SESSION_ID, build_target, emit};
+use super::{DEFAULT_CLI_SESSION_ID, ack_timeout, build_target, emit};
 use crate::application::{instance_launch, local_control, local_instance};
 
 #[derive(Default)]
@@ -224,19 +224,16 @@ impl CallProducer {
                     .and_then(|v| v.get("role"))
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                     .unwrap_or_default();
-                emit(
-                    &self.client,
-                    BuddyEvent::SessionStart {
-                        session: call.session.clone(),
-                        role,
-                        parent: field("parent_session_id")
-                            .filter(|p| Some(*p) != session)
-                            .map(str::to_owned),
-                        label: field("label").unwrap_or(&call.session).into(),
-                        dcc_type,
-                        target: call.target.clone(),
-                    },
-                );
+                call.emit(BuddyEvent::SessionStart {
+                    session: call.session.clone(),
+                    role,
+                    parent: field("parent_session_id")
+                        .filter(|p| Some(*p) != session)
+                        .map(str::to_owned),
+                    label: field("label").unwrap_or(&call.session).into(),
+                    dcc_type,
+                    target: call.target.clone(),
+                });
             }
             *count += 1;
         }
@@ -256,29 +253,32 @@ pub(super) struct ActiveCall<'a> {
 }
 
 impl ActiveCall<'_> {
+    fn emit(&self, event: BuddyEvent) {
+        if self.attributed {
+            let timeout = ack_timeout(&event);
+            let _ = self.producer.client.emit_owned_sync(event, timeout);
+        } else {
+            emit(&self.producer.client, event);
+        }
+    }
+
     fn status(&self, status: BuddyStatus, detail: Option<&str>) {
-        emit(
-            &self.producer.client,
-            BuddyEvent::Status {
-                session: self.session.clone(),
-                status,
-                detail: detail.map(str::to_owned),
-                progress: None,
-                target: self.target.clone(),
-            },
-        );
+        self.emit(BuddyEvent::Status {
+            session: self.session.clone(),
+            status,
+            detail: detail.map(str::to_owned),
+            progress: None,
+            target: self.target.clone(),
+        });
     }
     fn orav(&self, phase: OravPhase, ok: Option<bool>, detail: Option<&str>) {
-        emit(
-            &self.producer.client,
-            BuddyEvent::Orav {
-                session: self.session.clone(),
-                phase,
-                ok,
-                detail: detail.map(str::to_owned),
-                target: self.target.clone(),
-            },
-        );
+        self.emit(BuddyEvent::Orav {
+            session: self.session.clone(),
+            phase,
+            ok,
+            detail: detail.map(str::to_owned),
+            target: self.target.clone(),
+        });
     }
     pub(super) fn finish(mut self, ok: bool, detail: Option<&str>) {
         self.complete(ok, detail);
@@ -303,12 +303,9 @@ impl ActiveCall<'_> {
             if *count == 0 {
                 active.remove(&self.session);
                 self.status(terminal, detail);
-                emit(
-                    &self.producer.client,
-                    BuddyEvent::SessionEnd {
-                        session: self.session.clone(),
-                    },
-                );
+                self.emit(BuddyEvent::SessionEnd {
+                    session: self.session.clone(),
+                });
             }
         } else {
             self.status(terminal, detail);

@@ -904,7 +904,10 @@ async fn search_local_and_call_local_emit_buddy_status_and_orav_events() {
     .await
     .unwrap();
 
-    let events: Vec<_> = buddy::test_support::decode_events(&frames, 10).into_iter().filter(|e| !matches!(e, BuddyEvent::SessionStart { .. } | BuddyEvent::SessionEnd { .. })).collect();
+    let events: Vec<_> = buddy::test_support::decode_events(&frames, 10)
+        .into_iter()
+        .filter(|event| !matches!(event, BuddyEvent::SessionStart { .. } | BuddyEvent::SessionEnd { .. }))
+        .collect();
     assert_eq!(events.len(), 8);
     assert!(matches!(
         &events[0],

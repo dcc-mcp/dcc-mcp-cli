@@ -478,8 +478,11 @@ pub(crate) async fn call_mcp_tool(
         Err(reason) => return Ok(CuaCall::Unsupported(reason)),
     };
     let session_id = resolved_session_id(meta.as_ref(), logical_session.as_deref())?;
-    let producer = crate::application::buddy::global_producer();
-    let attributed = producer.attributed(meta.as_ref());
+    let attributed = meta
+        .as_ref()
+        .and_then(|m| m.pointer("/agent_context/session_id"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
     let request = call_mcp_tool_at(
         &record.url,
         tool_name,
@@ -492,7 +495,7 @@ pub(crate) async fn call_mcp_tool(
     // The resident CUA host verifies its task window. Its host PID and the
     // caller's tool arguments do not identify that window at the CLI.
     let value = if attributed {
-        producer
+        crate::application::buddy::global_producer()
             .observe(
                 meta.as_ref(),
                 tool_name,

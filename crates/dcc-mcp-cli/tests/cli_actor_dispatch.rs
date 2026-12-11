@@ -82,7 +82,7 @@ async fn direct_mcp_and_local_ui_share_identity_and_keep_independent_ownership()
                             log.lock().unwrap().push((connection,event));
                         }
                         BuddyCommand::Ping { token } => {
-                            let pong = json!({"pong":token,"protocol_version":2,"version":"fixture","pid":std::process::id()});
+                            let pong = json!({"pong":token,"protocol_version":2,"capabilities":["connection_owned"],"version":"fixture","pid":std::process::id()});
                             stream.write_frame_timeout(&pong.to_string(), BUDGET).unwrap();
                         }
                         _ => {}
