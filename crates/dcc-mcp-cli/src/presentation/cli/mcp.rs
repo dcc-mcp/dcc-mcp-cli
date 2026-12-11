@@ -136,42 +136,41 @@ pub(crate) async fn run(
                     .map(|raw| parse_json_object(raw, "--meta"))
                     .transpose()?;
                 let mut client = new_mcp_client(&args.connection, default_base_url)?;
-                let companion = crate::application::buddy::global_client();
-                let feedback_meta = if companion.is_connected() {
-                    crate::application::call_attribution::attach_agent_session_id(
-                        meta.clone(),
-                        agent_session_id,
-                    )?
+                let meta = crate::application::call_attribution::attach_agent_session_id(
+                    meta,
+                    agent_session_id,
+                )?;
+                let producer = crate::application::buddy::global_producer();
+                let url =
+                    endpoint_for_mcp(args.connection.url.as_deref().unwrap_or(default_base_url));
+                let target = if producer.attributed(meta.as_ref()) {
+                    crate::application::gateway_ensure::default_registry_dir()
+                        .ok()
+                        .and_then(|dir| {
+                            crate::application::buddy::DispatchTarget::endpoint(
+                                &dir,
+                                &url,
+                                &args.name,
+                                meta.as_ref(),
+                            )
+                        })
                 } else {
                     None
                 };
-                let tool = args.name.clone();
-                crate::application::buddy::emit_call_begin(
-                    companion,
-                    feedback_meta.as_ref(),
-                    None,
-                    &tool,
-                );
-                let result = crate::application::buddy::observe_call(
-                    companion,
-                    feedback_meta.as_ref(),
-                    None,
-                    &tool,
-                    async { to_json(client.tools_call(args.name, arguments, meta).await?) },
-                )
-                .await;
-                let ok = result
-                    .as_ref()
-                    .is_ok_and(crate::application::local_control::call_result_succeeded);
-                crate::application::buddy::emit_call_end(
-                    companion,
-                    feedback_meta.as_ref(),
-                    None,
-                    &tool,
-                    ok,
-                    None,
-                );
-                result
+                producer
+                    .observe(
+                        meta.as_ref(),
+                        &args.name,
+                        target.unwrap_or_default(),
+                        async {
+                            to_json(
+                                client
+                                    .tools_call(args.name.clone(), arguments, meta.clone())
+                                    .await?,
+                            )
+                        },
+                    )
+                    .await
             }
         },
         McpAction::Resources { action } => match action {

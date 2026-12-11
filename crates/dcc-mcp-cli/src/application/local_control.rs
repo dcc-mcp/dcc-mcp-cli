@@ -432,7 +432,7 @@ pub async fn call_local(
         arguments,
         meta,
         timeout,
-        buddy::global_client(),
+        buddy::global_producer(),
     )
     .await
 }
@@ -446,98 +446,59 @@ pub(crate) async fn call_local_with_buddy(
     arguments: Value,
     meta: Option<Value>,
     timeout: Duration,
-    buddy: &BuddyClient,
-) -> anyhow::Result<Value> {
-    let buddy_connected = buddy.is_connected();
-    let buddy_slug = buddy_connected.then(|| tool_slug.clone());
-    let buddy_dcc = buddy_connected.then(|| dcc_type.clone()).flatten();
-    let buddy_meta = buddy_connected.then(|| meta.clone()).flatten();
-    if buddy_connected {
-        buddy::emit_call_begin(
-            buddy,
-            buddy_meta.as_ref(),
-            buddy_dcc.as_deref(),
-            buddy_slug.as_deref().unwrap_or_default(),
-        );
-    }
-    let request = call_local_inner(
-        registry_dir,
-        tool_slug,
-        dcc_type,
-        instance_id,
-        arguments,
-        meta,
-        timeout,
-    );
-    let result = buddy::observe_call(
-        buddy,
-        buddy_meta.as_ref(),
-        buddy_dcc.as_deref(),
-        buddy_slug.as_deref().unwrap_or_default(),
-        request,
-    )
-    .await;
-    if buddy_connected {
-        let ok = result.as_ref().is_ok_and(call_result_succeeded);
-        let resolved_dcc = result
-            .as_ref()
-            .ok()
-            .and_then(|value| value.get("dcc_type").and_then(Value::as_str))
-            .map(str::to_string)
-            .or(buddy_dcc);
-        let err_detail = result.as_ref().err().map(ToString::to_string);
-        buddy::emit_call_end(
-            buddy,
-            buddy_meta.as_ref(),
-            resolved_dcc.as_deref(),
-            buddy_slug.as_deref().unwrap_or_default(),
-            ok,
-            err_detail.as_deref(),
-        );
-    }
-    result
-}
-
-async fn call_local_inner(
-    registry_dir: PathBuf,
-    tool_slug: String,
-    dcc_type: Option<String>,
-    instance_id: Option<String>,
-    arguments: Value,
-    meta: Option<Value>,
-    timeout: Duration,
+    producer: &buddy::CallProducer,
 ) -> anyhow::Result<Value> {
     let route = resolve_tool_route(
         &registry_dir,
         &tool_slug,
         dcc_type.as_deref(),
         instance_id.as_deref(),
-    )?;
-    enforce_active_instance_lease(&route.entry, meta.as_ref())?;
-    let result = mcp_call_tool_with_timeout(
-        &local_instance::mcp_url(&route.entry),
-        &route.backend_tool,
-        arguments.clone(),
-        meta,
-        timeout,
     )
-    .await
-    .with_context(|| format!("calling local tool {}", route.tool_slug))?;
+    .and_then(|route| {
+        enforce_active_instance_lease(&route.entry, meta.as_ref())?;
+        Ok(route)
+    });
+    let target = if producer.attributed(meta.as_ref()) {
+        route
+            .as_ref()
+            .ok()
+            .map(|route| buddy::DispatchTarget::instance(&route.entry))
+            .unwrap_or_else(|| buddy::DispatchTarget::app(dcc_type.as_deref()))
+    } else {
+        buddy::DispatchTarget::app(dcc_type.as_deref())
+    };
+    producer
+        .observe(meta.as_ref(), &tool_slug, target, async {
+            let route = route?;
+            let result = mcp_call_tool_with_timeout(
+                &local_instance::mcp_url(&route.entry),
+                &route.backend_tool,
+                arguments.clone(),
+                meta.clone(),
+                timeout,
+            )
+            .await
+            .with_context(|| format!("calling local tool {}", route.tool_slug))?;
 
-    Ok(json!({
-        "success": !result.get("isError").and_then(Value::as_bool).unwrap_or(false),
-        "tool_slug": route.tool_slug,
-        "backend_tool": route.backend_tool,
-        "dcc_type": route.entry.dcc_type,
-        "instance_id": route.entry.instance_id.to_string(),
-        "instance_short": local_instance::instance_short(&route.entry),
-        "arguments": arguments,
-        "result": result,
-        "source": "local_mcp",
-    }))
+            Ok(json!({
+                "success": !result.get("isError").and_then(Value::as_bool).unwrap_or(false),
+                "tool_slug": route.tool_slug,
+                "backend_tool": route.backend_tool,
+                "dcc_type": route.entry.dcc_type,
+                "instance_id": route.entry.instance_id.to_string(),
+                "instance_short": local_instance::instance_short(&route.entry),
+                "arguments": arguments,
+                "result": result,
+                "source": "local_mcp",
+            }))
+        })
+        .await
 }
 
-fn enforce_active_instance_lease(entry: &ServiceEntry, meta: Option<&Value>) -> anyhow::Result<()> {
+pub(crate) fn enforce_active_instance_lease(
+    entry: &ServiceEntry,
+    meta: Option<&Value>,
+) -> anyhow::Result<()> {
     let request_owner = meta
         .and_then(|value| value.get("lease_owner"))
         .and_then(Value::as_str);

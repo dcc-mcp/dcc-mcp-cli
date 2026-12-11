@@ -869,7 +869,11 @@ async fn search_local_and_call_local_emit_buddy_status_and_orav_events() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let (registry_dir, _registry) = register_stub_instance(&format!("http://{addr}/mcp")).await;
+    let (registry_dir, registry) = register_stub_instance(&format!("http://{addr}/mcp")).await;
+    let (entries, _) = local_instance::live_dcc_entries(registry_dir.path()).unwrap();
+    let mut entry = entries.into_iter().next().unwrap();
+    entry.metadata.insert("hwnd".into(), "12345".into());
+    registry.register(entry).unwrap();
 
     let (buddy, frames) = buddy::test_support::recording_client();
 
@@ -895,12 +899,12 @@ async fn search_local_and_call_local_emit_buddy_status_and_orav_events() {
         json!({}),
         Some(json!({"agent_context": {"session_id": "local-sess"}})),
         Duration::from_secs(2),
-        &buddy,
+        &buddy::CallProducer::new(buddy),
     )
     .await
     .unwrap();
 
-    let events = buddy::test_support::decode_events(&frames, 8);
+    let events: Vec<_> = buddy::test_support::decode_events(&frames, 10).into_iter().filter(|e| !matches!(e, BuddyEvent::SessionStart { .. } | BuddyEvent::SessionEnd { .. })).collect();
     assert_eq!(events.len(), 8);
     assert!(matches!(
         &events[0],

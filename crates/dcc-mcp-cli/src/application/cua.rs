@@ -57,8 +57,20 @@ pub enum CuaCall {
 /// is `false`), prompts the user for confirmation and installs it automatically
 /// via `ComponentService::for_current_process("dcc-cua")`.
 pub async fn run_async(args: &[OsString], non_interactive: bool) -> anyhow::Result<i32> {
+    run_with_actor(args, non_interactive, None).await
+}
+
+pub(crate) async fn run_with_actor(
+    args: &[OsString],
+    non_interactive: bool,
+    session: Option<&str>,
+) -> anyhow::Result<i32> {
     let executable = resolve_or_guide_install(non_interactive).await?;
-    let status = Command::new(&executable)
+    let mut command = Command::new(&executable);
+    if let Some(session) = session {
+        command.env("DCC_MCP_AGENT_SESSION_ID", session);
+    }
+    let status = command
         .args(args)
         .status()
         .with_context(|| format!("failed to start {}", executable.display()))?;
@@ -466,16 +478,31 @@ pub(crate) async fn call_mcp_tool(
         Err(reason) => return Ok(CuaCall::Unsupported(reason)),
     };
     let session_id = resolved_session_id(meta.as_ref(), logical_session.as_deref())?;
-    let value = call_mcp_tool_at(
+    let producer = crate::application::buddy::global_producer();
+    let attributed = producer.attributed(meta.as_ref());
+    let request = call_mcp_tool_at(
         &record.url,
         tool_name,
         arguments,
-        meta,
+        meta.clone(),
         session_id,
         end_session,
         timeout,
-    )
-    .await?;
+    );
+    // The resident CUA host verifies its task window. Its host PID and the
+    // caller's tool arguments do not identify that window at the CLI.
+    let value = if attributed {
+        producer
+            .observe(
+                meta.as_ref(),
+                tool_name,
+                crate::application::buddy::DispatchTarget::default(),
+                request,
+            )
+            .await?
+    } else {
+        request.await?
+    };
     Ok(CuaCall::Handled(value))
 }
 
@@ -551,7 +578,7 @@ fn prompt_install_confirmation() -> anyhow::Result<bool> {
     Ok(answer.is_empty() || answer == "y" || answer == "yes")
 }
 
-fn resolve_binary() -> anyhow::Result<PathBuf> {
+pub(crate) fn resolve_binary() -> anyhow::Result<PathBuf> {
     let configured = std::env::var_os(CUA_BINARY_ENV);
     let current_exe = std::env::current_exe().ok();
     let install_dir = std::env::var_os(CUA_INSTALL_DIR_ENV);

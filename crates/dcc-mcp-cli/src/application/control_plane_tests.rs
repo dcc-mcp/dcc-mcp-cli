@@ -1050,10 +1050,10 @@ async fn gateway_search_call_and_batch_emit_buddy_status_and_orav_events() {
     use agent_buddy_protocol::{BuddyEvent, BuddyStatus, OravPhase};
 
     async fn search() -> Json<Value> {
-        Json(json!({"total": 1, "hits": [{"slug": "maya.abc.ping"}]}))
+        Json(json!({"total": 1, "hits": [{"slug": "maya.abc01234.ping"}]}))
     }
     async fn call(Json(body): Json<Value>) -> Json<Value> {
-        if body["tool_slug"] == "maya.abc.fail" {
+        if body["tool_slug"] == "maya.abc01234.fail" {
             Json(json!({"success": false, "error": "boom"}))
         } else {
             Json(json!({"success": true, "request": body}))
@@ -1072,6 +1072,12 @@ async fn gateway_search_call_and_batch_emit_buddy_status_and_orav_events() {
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let registry = tempdir().unwrap();
+
+    let registered = FileRegistry::new(registry.path()).unwrap();
+    let mut entry = ServiceEntry::new("maya", "127.0.0.1", 1);
+    entry.instance_id = uuid::Uuid::parse_str("abc01234-1234-4123-8123-000000000001").unwrap();
+    entry.metadata.insert("hwnd".into(), "0x1023".into());
+    registered.register(entry).unwrap();
 
     let (buddy, frames) = buddy::test_support::recording_client();
     let control = DccControlPlane::new(
@@ -1095,7 +1101,7 @@ async fn gateway_search_call_and_batch_emit_buddy_status_and_orav_events() {
 
     control
         .call(
-            "maya.abc.ping".into(),
+            "maya.abc01234.ping".into(),
             None,
             None,
             json!({}),
@@ -1107,7 +1113,7 @@ async fn gateway_search_call_and_batch_emit_buddy_status_and_orav_events() {
 
     control
         .call(
-            "maya.abc.fail".into(),
+            "maya.abc01234.fail".into(),
             None,
             None,
             json!({}),
@@ -1121,7 +1127,7 @@ async fn gateway_search_call_and_batch_emit_buddy_status_and_orav_events() {
         .call_batch(
             json!({
                 "calls": [{
-                    "tool_slug": "maya.abc.ping",
+                    "tool_slug": "maya.abc01234.ping",
                     "arguments": {},
                     "meta": {"agent_context": {"session_id": "sess-batch"}}
                 }]
@@ -1131,7 +1137,19 @@ async fn gateway_search_call_and_batch_emit_buddy_status_and_orav_events() {
         .await
         .unwrap();
 
-    let events = buddy::test_support::decode_events(&frames, 16);
+    let events = buddy::test_support::decode_events(&frames, 22);
+    assert!(
+        matches!(&events[4], BuddyEvent::SessionStart {session, target:Some(t), ..} if session == "sess-1" && t.hwnd == Some(0x1023))
+    );
+    let events: Vec<_> = events
+        .into_iter()
+        .filter(|e| {
+            !matches!(
+                e,
+                BuddyEvent::SessionStart { .. } | BuddyEvent::SessionEnd { .. }
+            )
+        })
+        .collect();
     assert_eq!(events.len(), 16);
 
     assert!(matches!(

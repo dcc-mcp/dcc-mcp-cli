@@ -33,7 +33,7 @@ use job_wait::*;
 const RELOAD_SKILLS_TOOL: &str = "dcc_admin__reload_skills";
 
 #[derive(Clone, Default)]
-struct BuddyHandle(Option<agent_buddy_client::BuddyClient>);
+struct BuddyHandle(Option<std::sync::Arc<buddy::CallProducer>>);
 
 impl std::fmt::Debug for BuddyHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -46,9 +46,12 @@ impl std::fmt::Debug for BuddyHandle {
 impl BuddyHandle {
     #[inline(always)]
     fn as_client(&self) -> &agent_buddy_client::BuddyClient {
+        self.producer().client()
+    }
+    fn producer(&self) -> &buddy::CallProducer {
         match &self.0 {
-            Some(client) => client,
-            None => buddy::global_client(),
+            Some(producer) => producer,
+            None => buddy::global_producer(),
         }
     }
 }
@@ -98,7 +101,7 @@ impl DccControlPlane {
 
     #[must_use]
     pub fn with_buddy_client(mut self, buddy: agent_buddy_client::BuddyClient) -> Self {
-        self.buddy = BuddyHandle(Some(buddy));
+        self.buddy = BuddyHandle(Some(std::sync::Arc::new(buddy::CallProducer::new(buddy))));
         self
     }
 
@@ -275,7 +278,7 @@ impl DccControlPlane {
         meta: Option<Value>,
         timeout: Duration,
     ) -> anyhow::Result<Value> {
-        let buddy_client = self.buddy.as_client();
+        let buddy_client = self.buddy.producer();
         if !self.uses_direct_local() {
             let (gateway_tool, gateway_dcc, gateway_instance) =
                 resolve_explicit_gateway_target(tool_slug, dcc_type, instance_id);
@@ -358,25 +361,22 @@ impl DccControlPlane {
         arguments: Value,
         meta: Option<Value>,
         timeout: Duration,
-        buddy_client: &agent_buddy_client::BuddyClient,
+        producer: &buddy::CallProducer,
     ) -> anyhow::Result<Value> {
         if self.transport == TransportMode::Mcp && (dcc_type.is_some() || instance_id.is_some()) {
             anyhow::bail!(
                 "--transport mcp requires a gateway tool slug; direct backend calls need REST routing"
             );
         }
-        let buddy_connected = buddy_client.is_connected();
-        let buddy_slug = buddy_connected.then(|| tool_slug.clone());
-        let buddy_dcc = buddy_connected.then(|| dcc_type.clone()).flatten();
-        let buddy_meta = buddy_connected.then(|| meta.clone()).flatten();
-        if buddy_connected {
-            buddy::emit_call_begin(
-                buddy_client,
-                buddy_meta.as_ref(),
-                buddy_dcc.as_deref(),
-                buddy_slug.as_deref().unwrap_or_default(),
-            );
-        }
+        let parsed = local_control::parse_local_tool_slug(&tool_slug);
+        let target = self.gateway_feedback_target(
+            dcc_type.as_deref().or(parsed.dcc_type.as_deref()),
+            instance_id.as_deref().or(parsed.instance_hint.as_deref()),
+            meta.as_ref(),
+        );
+        let target = target.unwrap_or_else(|| buddy::DispatchTarget::app(dcc_type.as_deref()));
+        let label = tool_slug.clone();
+        let feedback_meta = meta.clone();
         let client =
             DccMcpClient::with_gateway(self.endpoint.clone(), HttpGateway::with_timeout(timeout))
                 .with_transport(self.transport);
@@ -405,29 +405,23 @@ impl DccControlPlane {
                 )),
             }
         };
-        let result = buddy::observe_call(
-            buddy_client,
-            buddy_meta.as_ref(),
-            buddy_dcc.as_deref(),
-            buddy_slug.as_deref().unwrap_or_default(),
-            request,
-        )
-        .await;
-        if buddy_connected {
-            let ok = result
-                .as_ref()
-                .is_ok_and(local_control::call_result_succeeded);
-            let err_detail = result.as_ref().err().map(ToString::to_string);
-            buddy::emit_call_end(
-                buddy_client,
-                buddy_meta.as_ref(),
-                buddy_dcc.as_deref(),
-                buddy_slug.as_deref().unwrap_or_default(),
-                ok,
-                err_detail.as_deref(),
-            );
+        producer
+            .observe(feedback_meta.as_ref(), &label, target, request)
+            .await
+    }
+
+    fn gateway_feedback_target(
+        &self,
+        dcc: Option<&str>,
+        instance: Option<&str>,
+        meta: Option<&Value>,
+    ) -> Option<buddy::DispatchTarget> {
+        if !self.buddy.producer().attributed(meta) {
+            return None;
         }
-        result
+        let instance = instance?;
+        let endpoint = (!self.target.is_local()).then_some(self.endpoint.base_url.as_str());
+        buddy::DispatchTarget::gateway(&self.registry_dir().ok()?, dcc, instance, endpoint, meta)
     }
 
     fn resolve_gateway_call_target(
@@ -821,41 +815,51 @@ impl DccControlPlane {
         if self.transport == TransportMode::Mcp {
             anyhow::bail!("--transport mcp does not support REST-only batch calls yet");
         }
-        let buddy_client = self.buddy.as_client();
-        let buddy_connected = buddy_client.is_connected();
-        let buddy_meta = buddy_connected.then(|| body.clone());
-        if buddy_connected {
-            buddy::emit_call_begin(buddy_client, buddy_meta.as_ref(), None, "call_batch");
-        }
+        // A batch can contain unrelated actors. Attribute the envelope only
+        // when all steps carry the same identity.
+        let meta = body
+            .get("calls")
+            .and_then(Value::as_array)
+            .and_then(|calls| {
+                let first = calls.first()?.get("meta")?;
+                let context = first.get("agent_context")?;
+                calls
+                    .iter()
+                    .all(|c| c.pointer("/meta/agent_context") == Some(context))
+                    .then(|| first.clone())
+            });
+        let target = body
+            .get("calls")
+            .and_then(Value::as_array)
+            .and_then(|calls| {
+                let first = calls.first()?;
+                let (dcc, rest) = first.get("tool_slug")?.as_str()?.split_once('.')?;
+                let (id, _) = rest.split_once('.')?;
+                let prefix = format!("{dcc}.{id}.");
+                if calls.iter().all(|step| {
+                    step.get("tool_slug")
+                        .and_then(Value::as_str)
+                        .is_some_and(|slug| slug.starts_with(&prefix))
+                        && step.pointer("/meta/lease_owner") == first.pointer("/meta/lease_owner")
+                }) {
+                    self.gateway_feedback_target(Some(dcc), Some(id), meta.as_ref())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
         // Local mode owns and auto-starts the machine gateway, so batches use
         // its REST endpoint even though single calls can take the direct MCP path.
         let client =
             DccMcpClient::with_gateway(self.endpoint.clone(), HttpGateway::with_timeout(timeout))
                 .with_transport(self.transport);
-        let result = buddy::observe_call(
-            buddy_client,
-            buddy_meta.as_ref(),
-            None,
-            "call_batch",
-            client.call_batch(body),
-        )
-        .await
-        .map_err(anyhow::Error::from);
-        if buddy_connected {
-            let ok = result
-                .as_ref()
-                .is_ok_and(local_control::call_result_succeeded);
-            let err_detail = result.as_ref().err().map(ToString::to_string);
-            buddy::emit_call_end(
-                buddy_client,
-                buddy_meta.as_ref(),
-                None,
-                "call_batch",
-                ok,
-                err_detail.as_deref(),
-            );
-        }
-        let value = result?;
+        let value = self
+            .buddy
+            .producer()
+            .observe(meta.as_ref(), "call_batch", target, async {
+                Ok(client.call_batch(body).await?)
+            })
+            .await?;
         Ok(attach_call_route(value, false))
     }
 
