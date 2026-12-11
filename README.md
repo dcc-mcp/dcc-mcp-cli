@@ -183,6 +183,11 @@ and update manifests for each release.
 Package-manager upgrades use `winget upgrade --id DccMcp.DccMcpCli --exact` or
 `brew upgrade dccmcp`.
 
+Check a companion's installed and published versions with
+`dccmcp components check-update dcc-buddy --output json`. Use `dcc-cua` for
+the CUA runtime. An available update includes the explicit command to authorize.
+This check reads the release manifest and leaves running processes in place.
+
 ## DCC UI Control and DCC-CUA
 
 `dccmcp` is the control plane for the stable `ui-control` route. The project

@@ -37,6 +37,7 @@
         "dcc-mcp*",
         "dcc-buddy*",
         "dcc-cua*",
+        "sidecarkit",
         "ipckit",
         "cua-driver-*",
         "auroraview*",
@@ -102,6 +103,7 @@
         "dcc-mcp*",
         "dcc-buddy*",
         "dcc-cua*",
+        "sidecarkit",
         "ipckit",
         "cua-driver-*",
         "auroraview*",
@@ -117,6 +119,13 @@
       ],
       "minimumReleaseAge": "2 hours",
       "prPriority": 10,
+      "automerge": false
+    },
+    {
+      "description": "Open a dependency PR for released Sidecarkit updates",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["sidecarkit"],
+      "rangeStrategy": "bump",
       "automerge": false
     }
   ]

@@ -15,6 +15,11 @@ pub(crate) enum ComponentsAction {
         #[arg(value_parser = ["dcc-cua", "dcc-buddy"])]
         component: String,
     },
+    /// Check the installed version against the official component release.
+    CheckUpdate {
+        #[arg(value_parser = ["dcc-cua", "dcc-buddy"])]
+        component: String,
+    },
     /// Install or reconcile one companion executable from its official manifest.
     Ensure {
         #[arg(value_parser = ["dcc-cua", "dcc-buddy"])]
@@ -84,6 +89,12 @@ pub(crate) async fn run(action: ComponentsAction) -> anyhow::Result<Value> {
         ComponentsAction::Status { component } => ComponentService::for_current_process(&component)
             .context("failed to initialize component installer")?
             .status(),
+        ComponentsAction::CheckUpdate { component } => {
+            ComponentService::for_current_process(&component)
+                .context("failed to initialize component version check")?
+                .check_update()
+                .await
+        }
         ComponentsAction::Ensure {
             component,
             version,
