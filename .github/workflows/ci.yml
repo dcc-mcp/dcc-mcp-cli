@@ -8,9 +8,84 @@ on:
 permissions:
   contents: read
 
+# Supersede redundant runs on rapid pushes to a PR, but never cancel a
+# running main-branch release validation mid-flight.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  # Documentation-only changes do not need the full native build matrix.
+  changes:
+    name: Detect documentation-only changes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - id: filter
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            base="${{ github.event.pull_request.base.sha }}"
+            head="${{ github.event.pull_request.head.sha }}"
+          else
+            base="${{ github.event.before }}"
+            head="${{ github.sha }}"
+            # A branch-creation push has an all-zero "before"; compare the
+            # previous commit instead so the diff is still well-formed.
+            if [[ "$base" =~ ^0+$ ]]; then
+              base="$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)"
+            fi
+          fi
+          changed="$(git diff --name-only "$base" "$head")"
+          docs_only=true
+          while IFS= read -r file; do
+            [[ -z "$file" ]] && continue
+            case "$file" in
+              *.md|docs/*) ;;
+              *) docs_only=false; break ;;
+            esac
+          done <<< "$changed"
+          if [[ "$docs_only" == "true" ]]; then
+            echo "code=false" >> "$GITHUB_OUTPUT"
+            echo "Documentation-only change detected; heavy jobs will be skipped."
+          else
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Lightweight gate for documentation-only changes so a docs PR still has a
+  # meaningful green check without compiling the native toolchain.
+  docs-check:
+    name: Docs sanity check
+    needs: [changes]
+    if: needs.changes.outputs.code == 'false'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Reject whitespace errors in the change
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            base="${{ github.event.pull_request.base.sha }}"
+            head="${{ github.event.pull_request.head.sha }}"
+          else
+            base="${{ github.event.before }}"
+            head="${{ github.sha }}"
+            if [[ "$base" =~ ^0+$ ]]; then
+              base="$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)"
+            fi
+          fi
+          git diff --check "$base" "$head"
+
   rust:
     name: Rust (${{ matrix.os }})
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
     env:
       DCC_MCP_ADMIN_UI_PREBUILT: "1"
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -18,13 +93,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            target: ""
-          - os: macos-latest
-            target: ""
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
+        # macOS runners queue slowly and are prone to cancellation on PRs;
+        # the full macOS lane is validated on main pushes instead.
+        include: >-
+          ${{ github.event_name == 'pull_request'
+              && fromJSON('[{"os":"ubuntu-latest","target":""},{"os":"windows-latest","target":"x86_64-pc-windows-msvc"}]')
+              || fromJSON('[{"os":"ubuntu-latest","target":""},{"os":"macos-latest","target":""},{"os":"windows-latest","target":"x86_64-pc-windows-msvc"}]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
