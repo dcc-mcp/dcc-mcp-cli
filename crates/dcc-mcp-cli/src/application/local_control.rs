@@ -273,6 +273,7 @@ async fn merge_candidates_for_dcc(
     target_url: &str,
     query: &str,
     dcc_type: &str,
+    budget: usize,
     payload: &mut Value,
 ) -> anyhow::Result<bool> {
     // Whether the bounded `list_skills` recall scan stopped with pages left.
@@ -381,6 +382,23 @@ async fn merge_candidates_for_dcc(
                 .collect();
             merge_skill_candidates(payload, &json!({ "skill_candidates": converted }));
         }
+        // Later `list_skills` pages only append candidates. Once the
+        // compatible, query-matching prefix already fills every slot the
+        // caller can return, further sequential pages cannot change the
+        // result, so stop the bounded scan early. `converted` holds only
+        // query-matching rows; `dcc_compatible` applies the shard filter.
+        let compatible_prefix = payload
+            .get("skill_candidates")
+            .and_then(Value::as_array)
+            .map_or(0, |skills| {
+                skills
+                    .iter()
+                    .filter(|skill| dcc_compatible(skill, dcc_type))
+                    .count()
+            });
+        if compatible_prefix >= budget {
+            break;
+        }
         match skill_payload.get("next_offset").and_then(Value::as_u64) {
             Some(next) if next > offset => {
                 offset = next;
@@ -471,8 +489,20 @@ async fn search_entry_with_query(
                 // fully consumed by other DCCs before a compatible generic
                 // skill appears. Query each relevant shard separately, then
                 // union by skill name before applying DCC compatibility.
-                match merge_candidates_for_dcc(&target_url, query, &entry.dcc_type, &mut payload)
-                    .await
+                let remaining = limit.saturating_sub(
+                    payload
+                        .get("tools")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len),
+                );
+                match merge_candidates_for_dcc(
+                    &target_url,
+                    query,
+                    &entry.dcc_type,
+                    remaining,
+                    &mut payload,
+                )
+                .await
                 {
                     Ok(catalog_truncated) => {
                         if catalog_truncated && let Some(obj) = payload.as_object_mut() {
@@ -3780,7 +3810,7 @@ mod tests {
         // be asserted without the outer tools/list recovery consuming it.
         let url = format!("http://{addr}/mcp");
         let mut payload = json!({ "tools": [], "skill_candidates": [] });
-        let err = merge_candidates_for_dcc(&url, "anything", "maya", &mut payload)
+        let err = merge_candidates_for_dcc(&url, "anything", "maya", usize::MAX, &mut payload)
             .await
             .expect_err("scoped -32601 must surface");
         assert!(
@@ -4164,9 +4194,10 @@ mod tests {
         let mut payload = json!({ "tools": [], "skill_candidates": [] });
         // `retopology` appears only in the requested `search_hint`, proving
         // the explicit projection is used and the second page is scanned.
-        let scan_complete = merge_candidates_for_dcc(&url, "retopology", "maya", &mut payload)
-            .await
-            .expect("candidate merge succeeds");
+        let scan_complete =
+            merge_candidates_for_dcc(&url, "retopology", "maya", usize::MAX, &mut payload)
+                .await
+                .expect("candidate merge succeeds");
         assert!(
             !scan_complete,
             "101 skills span three pages; the scan must report completion"
@@ -4357,12 +4388,131 @@ mod tests {
 
         let url = format!("http://{addr}/mcp");
         let mut payload = json!({ "tools": [], "skill_candidates": [] });
-        let truncated = merge_candidates_for_dcc(&url, "toolkit", "maya", &mut payload)
+        let truncated = merge_candidates_for_dcc(&url, "toolkit", "maya", usize::MAX, &mut payload)
             .await
             .expect("candidate merge succeeds");
         assert!(
             truncated,
             "bounded catalog scan must report truncation when pages remain"
+        );
+
+        server.abort();
+    }
+
+    /// Once the compatible query-matching prefix fills the caller's budget,
+    /// the bounded `list_skills` scan must stop instead of issuing all twenty
+    /// sequential pages. Later pages can only append, so they cannot change
+    /// the returned hit.
+    #[tokio::test]
+    async fn merge_candidates_stops_scan_when_compatible_prefix_fills_budget() {
+        use axum::Json;
+        use axum::Router;
+        use axum::http::{HeaderMap, StatusCode, header};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::post;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone, Default)]
+        struct Pages(Arc<AtomicUsize>);
+
+        async fn mcp_handler(
+            axum::extract::State(pages): axum::extract::State<Pages>,
+            headers: HeaderMap,
+            Json(body): Json<Value>,
+        ) -> Response {
+            let accept = headers
+                .get(header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            if !(accept.contains("application/json") && accept.contains("text/event-stream")) {
+                return StatusCode::NOT_ACCEPTABLE.into_response();
+            }
+            let id = body.get("id").cloned().unwrap_or(Value::Null);
+            let method = body
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if method == "initialize" {
+                return Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {"tools": {"listChanged": true}},
+                        "serverInfo": {"name": "mock-dcc", "version": "0.1.0"}
+                    }
+                }))
+                .into_response();
+            }
+            if method == "notifications/initialized" {
+                return (StatusCode::ACCEPTED, Json(json!({}))).into_response();
+            }
+            if method != "tools/call" {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            let name = body
+                .get("params")
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let payload = if name == "list_skills" {
+                let count = pages.0.fetch_add(1, Ordering::SeqCst);
+                if count == 0 {
+                    // First page supplies one compatible, query-matching skill
+                    // and advertises more pages that must never be requested.
+                    json!({
+                        "skills": [{
+                            "name": "toolkit-alpha",
+                            "dcc": "",
+                            "loaded": false,
+                            "description": "A toolkit matching the query",
+                            "tags": ["toolkit"]
+                        }],
+                        "total": 10_000,
+                        "offset": 0,
+                        "next_offset": 50,
+                    })
+                } else {
+                    json!({
+                        "skills": [],
+                        "total": 10_000,
+                        "offset": count * 50,
+                        "next_offset": (count + 1) * 50,
+                    })
+                }
+            } else {
+                json!({ "tools": [], "skill_candidates": [] })
+            };
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "isError": false,
+                    "content": [{"type": "text", "text": payload.to_string()}]
+                }
+            }))
+            .into_response()
+        }
+
+        let pages = Pages::default();
+        let app = Router::new()
+            .route("/mcp", post(mcp_handler))
+            .with_state(pages.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let url = format!("http://{addr}/mcp");
+        let mut payload = json!({ "tools": [], "skill_candidates": [] });
+        let truncated = merge_candidates_for_dcc(&url, "toolkit", "maya", 1, &mut payload)
+            .await
+            .expect("candidate merge succeeds");
+        assert!(!truncated, "scan stopped before any known page went unread");
+        assert_eq!(
+            pages.0.load(Ordering::SeqCst),
+            1,
+            "scan must stop once the compatible prefix fills the budget"
         );
 
         server.abort();
@@ -4464,7 +4614,7 @@ mod tests {
 
         let url = format!("http://{addr}/mcp");
         let mut payload = json!({ "tools": [], "skill_candidates": [] });
-        let truncated = merge_candidates_for_dcc(&url, "toolkit", "maya", &mut payload)
+        let truncated = merge_candidates_for_dcc(&url, "toolkit", "maya", usize::MAX, &mut payload)
             .await
             .expect("candidate merge succeeds despite continuation failure");
         assert!(

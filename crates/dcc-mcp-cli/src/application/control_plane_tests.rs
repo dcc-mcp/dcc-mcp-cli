@@ -2163,3 +2163,70 @@ async fn local_search_failed_gateway_recovery_retains_gateway_error() {
 
     gateway_server.abort();
 }
+
+/// A dispatch-only sidecar must not be probed on its dispatch endpoint: the
+/// host RPC failure returns -32000 (not a discovery-unsupported -32601), so a
+/// probe would silently skip the enabled gateway retry. The control plane
+/// must classify the typed missing-discovery error and retry via the gateway.
+#[tokio::test]
+async fn local_search_dispatch_only_sidecar_retries_via_gateway_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn gateway_search(
+        axum::extract::State(calls): axum::extract::State<std::sync::Arc<AtomicUsize>>,
+    ) -> Json<Value> {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Json(json!({"total": 1, "hits": [{"slug": "maya.abc.ping"}]}))
+    }
+
+    let gateway_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route("/v1/search", post(gateway_search))
+        .with_state(gateway_calls.clone())
+        .layer(middleware::from_fn(echo_request_id));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gateway_addr = listener.local_addr().unwrap();
+    let gateway_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let registry = tempdir().unwrap();
+    let file_registry = FileRegistry::new(registry.path()).unwrap();
+    let mut entry = ServiceEntry::new("maya", "127.0.0.1", 0);
+    entry
+        .metadata
+        .insert("dcc_mcp_role".to_string(), "per-dcc-sidecar".to_string());
+    entry
+        .metadata
+        .insert("dispatch_status".to_string(), "ready".to_string());
+    // No discovery_mcp_url: direct discovery is unsupported, so the search
+    // must fail with a typed error before touching this dispatch endpoint.
+    entry
+        .metadata
+        .insert("mcp_url".to_string(), "http://127.0.0.1:1/mcp".to_string());
+    file_registry.register(entry).unwrap();
+
+    let control = DccControlPlane::new(
+        GatewayTarget::Local,
+        Endpoint::new(format!("http://{gateway_addr}")),
+        Some(registry.path().to_path_buf()),
+        false,
+    );
+
+    let result = control
+        .search(SearchRequest {
+            query: Some("scene".into()),
+            dcc_type: Some("maya".into()),
+            instance_id: None,
+            limit: Some(5),
+            gateway_only: None,
+        })
+        .await
+        .expect("gateway retry must recover dispatch-only sidecar");
+    assert_eq!(result["total"], 1);
+    assert_eq!(
+        gateway_calls.load(Ordering::SeqCst),
+        1,
+        "gateway retry must be triggered exactly once"
+    );
+
+    gateway_server.abort();
+}
