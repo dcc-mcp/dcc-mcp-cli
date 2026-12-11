@@ -43,6 +43,21 @@ struct DccSpec {
     vendor_roots: &'static [&'static str],
 }
 
+/// Canonical DCC types recognized by discovery, in catalog form.
+pub fn supported_dcc_types() -> impl Iterator<Item = &'static str> {
+    SPECS.iter().map(|spec| spec.dcc_type)
+}
+
+/// Resolve a user-supplied DCC type to its canonical catalog form.
+/// Matching ignores case and separators, so `3ds Max` maps to `3dsmax`.
+pub fn canonical_dcc_type(value: &str) -> Option<&'static str> {
+    let key = normalize_key(value);
+    SPECS
+        .iter()
+        .find(|spec| normalize_key(spec.dcc_type) == key)
+        .map(|spec| spec.dcc_type)
+}
+
 const SPECS: &[DccSpec] = &[
     DccSpec {
         dcc_type: "maya",
@@ -440,6 +455,18 @@ fn dedupe_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_dcc_type_maps_aliases_and_rejects_unknown() {
+        assert_eq!(canonical_dcc_type("maya"), Some("maya"));
+        assert_eq!(canonical_dcc_type("MAYA"), Some("maya"));
+        assert_eq!(canonical_dcc_type("3ds Max"), Some("3dsmax"));
+        assert_eq!(canonical_dcc_type("3dsmax"), Some("3dsmax"));
+        assert_eq!(canonical_dcc_type("after effects"), Some("aftereffects"));
+        assert_eq!(canonical_dcc_type("maya; rm -rf /"), None);
+        assert_eq!(canonical_dcc_type(""), None);
+        assert!(supported_dcc_types().any(|t| t == "blender"));
+    }
 
     #[test]
     fn houdini_version_ignores_python_and_thm_variant_numbers() {

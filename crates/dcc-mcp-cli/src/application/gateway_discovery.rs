@@ -23,6 +23,23 @@ const GATEWAY_BINARY_NAME_WITH_EXT: &str = GATEWAY_BINARY_NAME;
 /// Environment variable to override the GitHub Releases download base URL.
 const ENV_GITHUB_RELEASE_BASE: &str = "DCC_MCP_GATEWAY_DOWNLOAD_BASE";
 
+/// Environment variable to pin a different released gateway version at runtime.
+///
+/// The bundled SDK tag determines the compile-time default, but a gateway that
+/// publishes lifecycle events on `/v1/events` may only exist in a newer release.
+/// Operators can opt into such a release without rebuilding the CLI.
+pub(crate) const ENV_GATEWAY_VERSION: &str = "DCC_MCP_GATEWAY_VERSION";
+
+/// Resolve the gateway version to download: an explicit, non-empty override
+/// wins over the compile-time bundled SDK tag.
+pub(crate) fn gateway_version() -> String {
+    std::env::var(ENV_GATEWAY_VERSION)
+        .ok()
+        .map(|value| value.trim().trim_start_matches('v').to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| env!("DCC_MCP_BUNDLED_CORE_VERSION").to_string())
+}
+
 /// Default GitHub Releases base URL for gateway binary downloads.
 const DEFAULT_GITHUB_RELEASE_BASE: &str =
     "https://github.com/dcc-mcp/dcc-mcp-core/releases/download";
@@ -58,8 +75,8 @@ pub async fn resolve_gateway_bin(gateway_bin: Option<&PathBuf>) -> anyhow::Resul
     }
 
     // Layer 3: GitHub Releases download
-    let version = env!("DCC_MCP_BUNDLED_CORE_VERSION");
-    if let Ok(downloaded) = download_from_github_releases(version).await {
+    let version = gateway_version();
+    if let Ok(downloaded) = download_from_github_releases(&version).await {
         return Ok(downloaded);
     }
 
@@ -67,6 +84,44 @@ pub async fn resolve_gateway_bin(gateway_bin: Option<&PathBuf>) -> anyhow::Resul
     let current =
         std::env::current_exe().context("resolving current executable for sub-command fallback")?;
     Ok(current)
+}
+
+/// Resolve the gateway binary for an *install* verification, such as
+/// `dccmcp setup --yes`.
+///
+/// Unlike [`resolve_gateway_bin`], this deliberately omits the final
+/// "current executable" fallback: that sub-command shim is not a real
+/// installed server, and reporting it as a successful installation was the
+/// root of the false-positive gateway status in onboarding. If no genuine
+/// gateway binary can be found beside the CLI, in the cache, or from a
+/// GitHub Releases download, this returns an error so callers can report the
+/// install as failed.
+pub async fn resolve_gateway_bin_for_install(
+    gateway_bin: Option<&PathBuf>,
+) -> anyhow::Result<PathBuf> {
+    // Layer 0: Explicit path provided by caller
+    if let Some(explicit) = gateway_bin {
+        if explicit.exists() {
+            return Ok(explicit.clone());
+        }
+        anyhow::bail!("explicit gateway binary not found: {}", explicit.display());
+    }
+
+    // Layer 1: Same-directory lookup
+    if let Some(found) = find_in_same_dir() {
+        return Ok(found);
+    }
+
+    // Layer 2: Cached binary from a previous download
+    if let Some(cached) = find_cached_binary() {
+        return Ok(cached);
+    }
+
+    // Layer 3: GitHub Releases download
+    let version = gateway_version();
+    download_from_github_releases(&version)
+        .await
+        .with_context(|| format!("downloading dcc-mcp-server {version} from GitHub Releases"))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -380,21 +435,42 @@ fn binary_diagnostic(
     }
 }
 
-fn probe_binary_version(path: &std::path::Path) -> (Option<String>, Option<String>) {
-    match std::process::Command::new(path).arg("--version").output() {
+/// Extract a plain `major.minor.patch` version from a `--version` banner.
+///
+/// Released gateways print `dcc-mcp-server 0.22.5`; custom builds may add a
+/// suffix. Callers compare only the numeric core so a pre-release tag does not
+/// spuriously fail a capability check.
+pub(crate) fn parse_binary_version(text: &str) -> Option<semver::Version> {
+    text.split_whitespace().find_map(|token| {
+        let token = token.trim_start_matches('v').trim_matches(',');
+        semver::Version::parse(token).ok()
+    })
+}
+
+/// Probe the *selected* gateway binary's version by running `--version`.
+///
+/// Returns `(reported_banner, parsed_version, error)`. A banner without a
+/// parseable version is reported but never treated as compatible — setup must
+/// not claim an unverified gateway can serve lifecycle events.
+pub(crate) fn probe_binary_version_detail(
+    path: &std::path::Path,
+) -> (Option<String>, Option<semver::Version>, Option<String>) {
+    let (banner, error) = match std::process::Command::new(path).arg("--version").output() {
         Ok(output) if output.status.success() => {
             let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
             if !text.is_empty() {
-                return (Some(text), None);
+                (Some(text), None)
+            } else {
+                let text = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                if !text.is_empty() {
+                    (Some(text), None)
+                } else {
+                    (
+                        None,
+                        Some("--version succeeded but produced no output".to_string()),
+                    )
+                }
             }
-            let text = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            if !text.is_empty() {
-                return (Some(text), None);
-            }
-            (
-                None,
-                Some("--version succeeded but produced no output".to_string()),
-            )
         }
         Ok(output) => {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -406,7 +482,14 @@ fn probe_binary_version(path: &std::path::Path) -> (Option<String>, Option<Strin
             (None, Some(message))
         }
         Err(err) => (None, Some(format!("running --version failed: {err}"))),
-    }
+    };
+    let parsed = banner.as_deref().and_then(parse_binary_version);
+    (banner, parsed, error)
+}
+
+fn probe_binary_version(path: &std::path::Path) -> (Option<String>, Option<String>) {
+    let (banner, _parsed, error) = probe_binary_version_detail(path);
+    (banner, error)
 }
 
 // ── Layer 1: Same-directory lookup ──────────────────────────────────────
@@ -429,7 +512,7 @@ fn find_in_same_dir() -> Option<PathBuf> {
 /// Look for a previously downloaded gateway binary in the cache directory.
 fn find_cached_binary() -> Option<PathBuf> {
     let cache_dir = gateway_cache_dir()?;
-    let version = env!("DCC_MCP_BUNDLED_CORE_VERSION");
+    let version = gateway_version();
     let cached = cache_dir.join(version).join(GATEWAY_BINARY_NAME_WITH_EXT);
     if cached.is_file() { Some(cached) } else { None }
 }
@@ -656,6 +739,16 @@ mod tests {
                 path.display()
             );
         }
+    }
+
+    #[test]
+    fn test_gateway_version_override_is_normalized() {
+        // The environment is process-global; only assert the pure normalization
+        // contract by checking the helper returns either a clean override or the
+        // bundled default, never a leading 'v' or empty string.
+        let version = gateway_version();
+        assert!(!version.is_empty());
+        assert!(!version.starts_with('v'));
     }
 
     #[test]

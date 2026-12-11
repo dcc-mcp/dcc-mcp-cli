@@ -177,7 +177,7 @@ impl Args {
             args.no_update_maintenance = true;
             args.no_auto_gateway = true;
         }
-        if matches!(&args.command, Command::Doctor { .. }) {
+        if matches!(&args.command, Command::Doctor { .. } | Command::Setup(_)) {
             // Diagnostics must not mutate the inspected installation or update caches.
             // Keep the existing bounded version and adapter-import probes unchanged.
             args.no_update_maintenance = true;
@@ -353,6 +353,19 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
         }
         return Ok(());
     }
+    if let Command::Setup(setup) = command {
+        // Onboarding never needs a running gateway; dispatch before that machinery.
+        let outcome = super::setup_cmd::run_setup(setup).await?;
+        let exit_code = outcome.exit_code;
+        // Compute the selected payload before exiting so a failed install
+        // cannot be mistaken for a successful run just because serialization
+        // succeeded. The exit code is derived from the full, untrimmed plan.
+        writer.write_data(&result_output::select_fields(outcome.value, &select))?;
+        if exit_code != 0 {
+            std::process::exit(exit_code);
+        }
+        return Ok(());
+    }
     if let Command::Components {
         action: action @ super::components_cmd::ComponentsAction::InstallVerified(_),
     } = command
@@ -428,6 +441,18 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
         .await?;
     }
 
+    if let Command::Events(events) = command {
+        // The event stream owns stdout as line-delimited JSON. It runs after
+        // gateway auto-start but bypasses the generic writer and maintenance
+        // surface, which would otherwise append a summary object and mix
+        // non-event lines into the NDJSON contract.
+        let code = super::setup_cmd::run_events(&base_url, &events).await?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
+
     let mut failed = false;
     let mut exit_code = ExitCode::GeneralError;
     let mut explicit_exit_code = None;
@@ -435,6 +460,8 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
     let mut value = match command {
         Command::Cua { .. } => unreachable!("CUA was forwarded before setup"),
         Command::Mcp { action } => mcp::run(action, &base_url, agent_session_id.as_deref()).await?,
+        Command::Setup(_) => unreachable!("setup was dispatched before gateway setup"),
+        Command::Events(_) => unreachable!("events were dispatched after gateway auto-start"),
         Command::Discover { dcc_type, paths } => to_json(
             crate::application::dcc_discovery::discover_dcc_installations(
                 dcc_type.as_deref(),
