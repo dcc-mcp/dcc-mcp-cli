@@ -815,6 +815,11 @@ fn local_search_routes_ready_sidecar_and_skips_unavailable_rows() {
     ready_sidecar
         .metadata
         .insert("mcp_url".to_string(), fixture.mcp_url());
+    // This fixture serves discovery on its own endpoint; advertise it so the
+    // sidecar is a direct-discovery target rather than dispatch-only.
+    ready_sidecar
+        .metadata
+        .insert("discovery_mcp_url".to_string(), fixture.mcp_url());
     let ready_id = ready_sidecar.instance_id.to_string();
     file_registry.register(ready_sidecar).unwrap();
 
