@@ -5,13 +5,15 @@
 //! short-circuits on a relaxed atomic load (`< 2 ns` no-op) without
 //! allocating strings or `TargetRef` payloads.
 
-use std::future::Future;
+mod dispatch;
+#[cfg(any(windows, test))]
+mod window;
+pub(crate) use dispatch::{CallProducer, DispatchTarget};
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use agent_buddy_client::BuddyClient;
 use agent_buddy_protocol::{BuddyEvent, BuddyStatus, OravPhase, TargetRef};
-use serde_json::Value;
 
 const DEFAULT_CLI_SESSION_ID: &str = "dccmcp-cli";
 const FEEDBACK_ACK_TIMEOUT: Duration = Duration::from_millis(100);
@@ -19,103 +21,20 @@ const TERMINAL_ACK_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// CLI processes can exit immediately after a result or cancellation. Use one
 /// ordered channel with acknowledgements so no queued begin can outlive its end.
-fn emit(client: &BuddyClient, event: BuddyEvent) {
-    // The process can exit as soon as a terminal status is emitted.
-    let timeout = match &event {
+fn ack_timeout(event: &BuddyEvent) -> Duration {
+    match event {
         BuddyEvent::Status {
             status: BuddyStatus::Done | BuddyStatus::Failed,
             ..
         } => TERMINAL_ACK_TIMEOUT,
+        BuddyEvent::SessionStart { .. } | BuddyEvent::SessionEnd { .. } => TERMINAL_ACK_TIMEOUT,
         _ => FEEDBACK_ACK_TIMEOUT,
-    };
+    }
+}
+
+fn emit(client: &BuddyClient, event: BuddyEvent) {
+    let timeout = ack_timeout(&event);
     let _ = client.emit_sync(event, timeout);
-}
-
-/// Report pending responses without retrying work or inventing progress.
-pub(crate) async fn observe_call<F: Future>(
-    client: &BuddyClient,
-    meta: Option<&Value>,
-    dcc_type: Option<&str>,
-    tool_slug: &str,
-    future: F,
-) -> F::Output {
-    observe_call_with_delay(
-        client,
-        meta,
-        dcc_type,
-        tool_slug,
-        Duration::from_millis(350),
-        future,
-    )
-    .await
-}
-
-async fn observe_call_with_delay<F: Future>(
-    client: &BuddyClient,
-    meta: Option<&Value>,
-    dcc_type: Option<&str>,
-    tool_slug: &str,
-    delay: Duration,
-    future: F,
-) -> F::Output {
-    if !client.is_connected() {
-        return future.await;
-    }
-    let mut guard = PendingCall {
-        client,
-        meta,
-        dcc_type,
-        tool_slug,
-        finished: false,
-    };
-    tokio::pin!(future);
-    let result = tokio::select! {
-        biased;
-        value = &mut future => value,
-        _ = tokio::time::sleep(delay) => {
-            let target = build_target(dcc_type, Some(tool_slug));
-            emit(client, BuddyEvent::Status {
-                session: resolve_session_id(meta),
-                status: BuddyStatus::Busy,
-                detail: Some("Waiting for application".to_owned()),
-                progress: None,
-                target: target.clone(),
-            });
-            emit(client, BuddyEvent::Orav {
-                session: resolve_session_id(meta),
-                phase: OravPhase::Verify,
-                ok: None,
-                detail: Some(tool_slug.to_owned()),
-                target,
-            });
-            future.await
-        }
-    };
-    guard.finished = true;
-    result
-}
-
-struct PendingCall<'a> {
-    client: &'a BuddyClient,
-    meta: Option<&'a Value>,
-    dcc_type: Option<&'a str>,
-    tool_slug: &'a str,
-    finished: bool,
-}
-
-impl Drop for PendingCall<'_> {
-    fn drop(&mut self) {
-        if !self.finished {
-            emit_call_end(
-                self.client,
-                self.meta,
-                self.dcc_type,
-                self.tool_slug,
-                false,
-                Some("Call interrupted; result not verified"),
-            );
-        }
-    }
 }
 
 /// Pre-migration companion IPC endpoint. The 0.3 protocol renamed the default
@@ -285,18 +204,22 @@ fn upstream_rejects_force<E: sidecarkit::EnvSource>(env: &E) -> bool {
     !report.allow_connect
 }
 
-pub(crate) fn global_client() -> &'static BuddyClient {
-    static NOOP: OnceLock<BuddyClient> = OnceLock::new();
-    static CONNECT: OnceLock<BuddyClient> = OnceLock::new();
+pub(crate) fn global_client() -> BuddyClient {
+    global_producer().client()
+}
+
+pub(crate) fn global_producer() -> &'static CallProducer {
+    static NOOP: OnceLock<CallProducer> = OnceLock::new();
+    static CONNECT: OnceLock<CallProducer> = OnceLock::new();
     let report = evaluate_suppression();
     if suppress_buddy(&report) {
-        NOOP.get_or_init(BuddyClient::noop)
+        NOOP.get_or_init(|| CallProducer::new(BuddyClient::noop()))
     } else {
         // An explicit force override (canonical or legacy) must reach the
         // companion even under CI/test; connect directly instead of going
         // through the upstream policy that would re-suppress it (see the doc
         // comment on `connect_global_client`).
-        CONNECT.get_or_init(|| connect_global_client(force_attach(&report)))
+        CONNECT.get_or_init(|| CallProducer::new(connect_global_client(force_attach(&report))))
     }
 }
 
@@ -326,34 +249,6 @@ pub(crate) fn emit_search_end(
         return;
     }
     emit_search_end_inner(client, dcc_type, ok, detail);
-}
-
-#[inline(always)]
-pub(crate) fn emit_call_begin(
-    client: &BuddyClient,
-    meta: Option<&Value>,
-    dcc_type: Option<&str>,
-    tool_slug: &str,
-) {
-    if !client.is_connected() {
-        return;
-    }
-    emit_call_begin_inner(client, meta, dcc_type, tool_slug);
-}
-
-#[inline(always)]
-pub(crate) fn emit_call_end(
-    client: &BuddyClient,
-    meta: Option<&Value>,
-    dcc_type: Option<&str>,
-    tool_slug: &str,
-    ok: bool,
-    detail: Option<&str>,
-) {
-    if !client.is_connected() {
-        return;
-    }
-    emit_call_end_inner(client, meta, dcc_type, tool_slug, ok, detail);
 }
 
 #[inline(always)]
@@ -388,7 +283,7 @@ pub(crate) fn emit_gateway_failed(client: &BuddyClient, host: &str, port: u16, e
 #[cold]
 #[inline(never)]
 fn emit_search_begin_inner(client: &BuddyClient, dcc_type: Option<&str>, query: Option<&str>) {
-    let session = resolve_session_id(None);
+    let session = DEFAULT_CLI_SESSION_ID.to_owned();
     let detail = query
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -424,7 +319,7 @@ fn emit_search_end_inner(
     ok: bool,
     detail: Option<&str>,
 ) {
-    let session = resolve_session_id(None);
+    let session = DEFAULT_CLI_SESSION_ID.to_owned();
     let detail = detail
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -458,87 +353,11 @@ fn emit_search_end_inner(
 
 #[cold]
 #[inline(never)]
-fn emit_call_begin_inner(
-    client: &BuddyClient,
-    meta: Option<&Value>,
-    dcc_type: Option<&str>,
-    tool_slug: &str,
-) {
-    let session = resolve_session_id(meta);
-    let detail = Some(tool_slug.to_string());
-    let target = build_target(dcc_type, Some(tool_slug));
-    emit(
-        client,
-        BuddyEvent::Status {
-            session: session.clone(),
-            status: BuddyStatus::Busy,
-            detail: detail.clone(),
-            progress: None,
-            target: target.clone(),
-        },
-    );
-    emit(
-        client,
-        BuddyEvent::Orav {
-            session,
-            phase: OravPhase::Act,
-            ok: None,
-            detail,
-            target,
-        },
-    );
-}
-
-#[cold]
-#[inline(never)]
-fn emit_call_end_inner(
-    client: &BuddyClient,
-    meta: Option<&Value>,
-    dcc_type: Option<&str>,
-    tool_slug: &str,
-    ok: bool,
-    detail: Option<&str>,
-) {
-    let session = resolve_session_id(meta);
-    let detail = detail
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .or_else(|| Some(tool_slug.to_string()));
-    let target = build_target(dcc_type, Some(tool_slug));
-    emit(
-        client,
-        BuddyEvent::Orav {
-            session: session.clone(),
-            phase: OravPhase::Verify,
-            ok: Some(ok),
-            detail: detail.clone(),
-            target: target.clone(),
-        },
-    );
-    emit(
-        client,
-        BuddyEvent::Status {
-            session,
-            status: if ok {
-                BuddyStatus::Done
-            } else {
-                BuddyStatus::Failed
-            },
-            detail,
-            progress: None,
-            target,
-        },
-    );
-}
-
-#[cold]
-#[inline(never)]
 fn emit_gateway_connecting_inner(client: &BuddyClient, host: &str, port: u16) {
     emit(
         client,
         BuddyEvent::Status {
-            session: resolve_session_id(None),
+            session: DEFAULT_CLI_SESSION_ID.to_owned(),
             status: BuddyStatus::Connecting,
             detail: Some(format!("{host}:{port}")),
             progress: None,
@@ -553,7 +372,7 @@ fn emit_gateway_healthy_inner(client: &BuddyClient, host: &str, port: u16, alrea
     emit(
         client,
         BuddyEvent::Status {
-            session: resolve_session_id(None),
+            session: DEFAULT_CLI_SESSION_ID.to_owned(),
             status: if already_running {
                 BuddyStatus::Idle
             } else {
@@ -572,39 +391,13 @@ fn emit_gateway_failed_inner(client: &BuddyClient, host: &str, port: u16, error:
     emit(
         client,
         BuddyEvent::Status {
-            session: resolve_session_id(None),
+            session: DEFAULT_CLI_SESSION_ID.to_owned(),
             status: BuddyStatus::Failed,
             detail: Some(format!("{host}:{port}: {error}")),
             progress: None,
             target: build_target(Some("gateway"), Some("ensure")),
         },
     );
-}
-
-fn resolve_session_id(meta: Option<&Value>) -> String {
-    if let Some(meta) = meta {
-        for pointer in [
-            "/agent_context/session_id",
-            "/_meta/agent_context/session_id",
-            "/calls/0/meta/agent_context/session_id",
-        ] {
-            if let Some(session_id) = meta
-                .pointer(pointer)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                return session_id.to_string();
-            }
-        }
-    }
-    if let Ok(session_id) = std::env::var("DCC_MCP_AGENT_SESSION_ID") {
-        let trimmed = session_id.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    DEFAULT_CLI_SESSION_ID.to_string()
 }
 
 fn build_target(app: Option<&str>, label: Option<&str>) -> Option<TargetRef> {
@@ -637,6 +430,8 @@ pub(crate) mod test_support {
     struct RecordingTransport {
         frames: Arc<Mutex<Vec<String>>>,
         pong: Option<u64>,
+        supports_ownership: bool,
+        miss_ack_at: Option<usize>,
         ack_budgets: Arc<Mutex<Vec<Duration>>>,
     }
 
@@ -650,12 +445,20 @@ pub(crate) mod test_support {
         }
 
         fn read_line_timeout(&mut self, timeout: Duration) -> std::io::Result<Option<String>> {
-            self.ack_budgets.lock().unwrap().push(timeout);
+            let mut budgets = self.ack_budgets.lock().unwrap();
+            budgets.push(timeout);
+            if Some(budgets.len()) == self.miss_ack_at {
+                self.pong.take();
+                return Ok(None);
+            }
             Ok(self.pong.take().map(|token| {
-                serde_json::json!({
+                let mut pong = serde_json::json!({
                     "pong": token, "protocol_version": 2, "version": "test", "pid": 1
-                })
-                .to_string()
+                });
+                if self.supports_ownership {
+                    pong["capabilities"] = serde_json::json!(["connection_owned"]);
+                }
+                pong.to_string()
             }))
         }
     }
@@ -682,95 +485,168 @@ pub(crate) mod test_support {
         ));
     }
 
-    #[tokio::test]
-    async fn pending_tool_response_is_reported_without_changing_result() {
-        let (client, frames) = recording_client();
-        let (release, response) = tokio::sync::oneshot::channel();
-        let pending = observe_call_with_delay(
-            &client,
-            None,
-            Some("maya"),
-            "publish",
-            Duration::from_millis(1),
-            async {
-                response.await.unwrap();
-                42
-            },
+    #[test]
+    fn independent_connections_to_same_endpoint_keep_separate_lifetimes() {
+        let (one, events_one) = recording_client();
+        let (two, events_two) = recording_client();
+        assert_eq!(one.endpoint(), two.endpoint());
+        let a = CallProducer::new(one);
+        let b = CallProducer::new(two);
+        let meta = serde_json::json!({"agent_context":{"session_id":"artist"}});
+        let first = a.begin(Some(&meta), "one", DispatchTarget::default());
+        let second = b.begin(Some(&meta), "two", DispatchTarget::default());
+        first.finish(true, None);
+        assert!(matches!(
+            decode_events(&events_one, 0).last(),
+            Some(BuddyEvent::SessionEnd { .. })
+        ));
+        assert!(matches!(
+            decode_events(&events_two, 0).first(),
+            Some(BuddyEvent::SessionStart { .. })
+        ));
+        assert!(
+            !decode_events(&events_two, 0)
+                .iter()
+                .any(|e| matches!(e, BuddyEvent::SessionEnd { .. }))
         );
-        let (value, _) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(pending, async {
-                while frames.lock().unwrap().len() < 2 {
-                    tokio::task::yield_now().await;
-                }
-                release.send(()).unwrap();
+        second.finish(true, None);
+        assert!(matches!(
+            decode_events(&events_two, 0).last(),
+            Some(BuddyEvent::SessionEnd { .. })
+        ));
+    }
+
+    #[test]
+    fn overlapping_producers_retry_unacknowledged_start_and_share_last_release() {
+        let (client, frames) =
+            recording_client_with_fault(Arc::default(), true, Some(1), "mock://cli-test");
+        let a = CallProducer::new(client.clone());
+        let b = CallProducer::new(client);
+        let meta = serde_json::json!({"agent_context":{"session_id":"artist"}});
+        let first = a.begin(Some(&meta), "first", DispatchTarget::default());
+        assert!(decode_events(&frames, 0).is_empty());
+        let second = b.begin(Some(&meta), "second", DispatchTarget::default());
+        let third = a.begin(Some(&meta), "third", DispatchTarget::default());
+        second.finish(true, None);
+        first.finish(false, None);
+        let during = decode_events(&frames, 0);
+        assert_eq!(
+            during
+                .iter()
+                .filter(|e| matches!(e, BuddyEvent::SessionStart { .. }))
+                .count(),
+            1
+        );
+        assert!(
+            !during
+                .iter()
+                .any(|e| matches!(e, BuddyEvent::SessionEnd { .. }))
+        );
+        third.finish(true, None);
+        assert!(
+            matches!(decode_events(&frames,0).last(),Some(BuddyEvent::SessionEnd{session}) if session=="artist")
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_calls_release_only_after_the_last_guard() {
+        let (client, frames) = recording_client();
+        let producer = CallProducer::new(client);
+        let meta = serde_json::json!({"agent_context":{"session_id":"artist","role":"anim","parent_session_id":"director"}});
+        let target = || DispatchTarget::app(Some("maya"));
+        let waiting = producer.observe(Some(&meta), "bake", target(), std::future::pending());
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("fixture returned early"),
+            _ = std::future::ready(()) => {}
+        }
+        let failure = producer
+            .observe(Some(&meta), "preview", target(), async {
+                Ok(serde_json::json!({"isError":true}))
             })
-        })
-        .await
-        .expect("pending feedback must precede the response");
-        assert_eq!(value, 42);
-        let events = decode_events(&frames, 2);
-        assert!(matches!(
-            &events[0],
-            BuddyEvent::Status {
-                status: BuddyStatus::Busy,
-                progress: None,
-                ..
-            }
-        ));
-        assert!(matches!(
-            &events[1],
+            .await
+            .unwrap();
+        assert_eq!(failure["isError"], true);
+        let during = decode_events(&frames, 6);
+        assert_eq!(
+            during
+                .iter()
+                .filter(|event| matches!(event, BuddyEvent::SessionStart { .. }))
+                .count(),
+            1
+        );
+        assert!(during.iter().any(|event| matches!(
+            event,
             BuddyEvent::Orav {
-                phase: OravPhase::Verify,
-                ok: None,
+                ok: Some(false),
                 ..
             }
-        ));
+        )));
+        assert!(!during.iter().any(|event| matches!(
+            event,
+            BuddyEvent::SessionEnd { .. }
+                | BuddyEvent::Status {
+                    status: BuddyStatus::Done | BuddyStatus::Failed,
+                    ..
+                }
+        )));
+        // Poll through the waiting threshold without executing the tool again.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), &mut waiting)
+                .await
+                .is_err()
+        );
+        assert!(decode_events(&frames, 8).iter().any(|event| matches!(event, BuddyEvent::Status {detail: Some(d), ..} if d == "Waiting for application")));
     }
 
     #[tokio::test]
-    async fn ready_response_does_not_flash_waiting() {
+    async fn dropped_attributed_dispatch_verifies_failure_and_releases_once() {
         let (client, frames) = recording_client();
-        let result = observe_call(&client, None, None, "publish", std::future::ready(9)).await;
-        assert_eq!(result, 9);
-        assert!(frames.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn interrupted_response_does_not_leave_companion_busy() {
-        let (client, frames) = recording_client();
+        let producer = CallProducer::new(client);
+        let meta = serde_json::json!({"agent_context":{"session_id":"worker"}});
         let result = tokio::time::timeout(
-            Duration::from_millis(15),
-            observe_call_with_delay(
-                &client,
-                None,
-                Some("houdini"),
-                "publish",
-                Duration::from_millis(1),
-                std::future::pending::<()>(),
+            Duration::from_millis(5),
+            producer.observe(
+                Some(&meta),
+                "cancel",
+                DispatchTarget::default(),
+                std::future::pending(),
             ),
         )
         .await;
         assert!(result.is_err());
-        let events = decode_events(&frames, 4);
-        assert!(events.len() >= 2);
-        let terminal = &events[events.len() - 2..];
-        assert!(matches!(
-            &terminal[0],
-            BuddyEvent::Orav {
-                phase: OravPhase::Verify,
-                ok: Some(false),
-                ..
-            }
-        ));
-        assert!(matches!(
-            &terminal[1],
-            BuddyEvent::Status {
-                status: BuddyStatus::Failed,
-                ..
-            }
-        ));
+        let events = decode_events(&frames, 6);
+        assert!(
+            matches!(&events[4], BuddyEvent::Status { status: BuddyStatus::Failed, detail: Some(d), ..} if d.contains("interrupted"))
+        );
+        assert!(matches!(&events[5], BuddyEvent::SessionEnd { session } if session == "worker"));
     }
 
+    #[tokio::test]
+    async fn unbound_actor_omits_label_only_targets() {
+        let (client, frames) = recording_client();
+        let producer = CallProducer::new(client);
+        let meta = serde_json::json!({"agent_context":{"session_id":"cua-actor"}});
+        producer
+            .observe(
+                Some(&meta),
+                "inspect",
+                DispatchTarget::app(Some("maya")),
+                async { Ok(serde_json::json!({"ok":true})) },
+            )
+            .await
+            .unwrap();
+        for event in decode_events(&frames, 6) {
+            match event {
+                BuddyEvent::SessionStart { target, .. }
+                | BuddyEvent::Status { target, .. }
+                | BuddyEvent::Orav { target, .. } => assert!(target.is_none()),
+                BuddyEvent::SessionEnd { .. } => {}
+                _ => panic!("unexpected dispatch event"),
+            }
+        }
+    }
     #[test]
     fn legacy_endpoint_differs_from_canonical_only_on_windows() {
         #[cfg(windows)]
@@ -786,35 +662,72 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn recording_client() -> (BuddyClient, Arc<Mutex<Vec<String>>>) {
-        recording_client_with_budgets(Arc::default())
+        recording_client_with_budgets(Arc::default(), true)
     }
 
     fn recording_client_with_budgets(
         ack_budgets: Arc<Mutex<Vec<Duration>>>,
+        supports_ownership: bool,
+    ) -> (BuddyClient, Arc<Mutex<Vec<String>>>) {
+        recording_client_with_fault(ack_budgets, supports_ownership, None, "mock://cli-test")
+    }
+    pub(super) fn recording_client_with_fault(
+        ack_budgets: Arc<Mutex<Vec<Duration>>>,
+        supports_ownership: bool,
+        miss_ack_at: Option<usize>,
+        endpoint: &str,
     ) -> (BuddyClient, Arc<Mutex<Vec<String>>>) {
         let frames = Arc::new(Mutex::new(Vec::new()));
         let client = BuddyClient::from_transports(
-            "mock://cli-test",
+            endpoint,
             Box::new(RecordingTransport {
                 frames: Arc::clone(&frames),
                 pong: None,
+                supports_ownership,
+                miss_ack_at: None,
                 ack_budgets: Arc::clone(&ack_budgets),
             }),
             Box::new(RecordingTransport {
                 frames: Arc::clone(&frames),
                 pong: None,
+                supports_ownership,
+                miss_ack_at,
                 ack_budgets,
             }),
         );
         (client, frames)
     }
 
+    #[tokio::test]
+    async fn legacy_daemon_receives_no_attributed_events_and_the_tool_still_runs() {
+        let (client, frames) = recording_client_with_budgets(Arc::default(), false);
+        let producer = CallProducer::new(client);
+        let meta = serde_json::json!({"agent_context":{"session_id":"artist"}});
+        let payload = serde_json::json!({"ok":true});
+        let result = producer
+            .observe(Some(&meta), "inspect", DispatchTarget::default(), async {
+                Ok(payload.clone())
+            })
+            .await
+            .unwrap();
+        assert_eq!(result, payload);
+        let frames = frames.lock().unwrap();
+        assert!(!frames.is_empty());
+        assert!(frames.iter().all(|line| matches!(
+            BuddyCommand::from_jsonl(line).unwrap(),
+            BuddyCommand::Ping { .. }
+        )));
+    }
+
     #[test]
     fn call_completion_allows_a_delayed_terminal_ack() {
         for ok in [true, false] {
             let budgets = Arc::default();
-            let (client, _) = recording_client_with_budgets(Arc::clone(&budgets));
-            emit_call_end(&client, None, Some("maya"), "publish", ok, None);
+            let (client, _) = recording_client_with_budgets(Arc::clone(&budgets), true);
+            let producer = CallProducer::new(client);
+            let call = producer.begin(None, "publish", DispatchTarget::default());
+            budgets.lock().unwrap().clear();
+            call.finish(ok, None);
             let observed = budgets.lock().unwrap();
             assert_eq!(observed.len(), 2);
             assert!(observed[0] <= FEEDBACK_ACK_TIMEOUT);

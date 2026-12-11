@@ -25,21 +25,21 @@ mod tests {
     #[tokio::test]
     async fn interrupt_finishes_pending_feedback_before_returning() {
         let (client, frames) = buddy::test_support::recording_client();
+        let producer = buddy::CallProducer::new(client);
         let result = until_interrupt(
-            buddy::observe_call(
-                &client,
+            producer.observe(
                 None,
-                Some("maya"),
                 "publish",
-                std::future::pending::<()>(),
+                buddy::DispatchTarget::app(Some("maya")),
+                std::future::pending(),
             ),
             std::future::ready(Ok(())),
         )
         .await;
         assert!(result.is_none());
-        let events = buddy::test_support::decode_events(&frames, 2);
+        let events = buddy::test_support::decode_events(&frames, 4);
         assert!(matches!(
-            events[0],
+            events[2],
             BuddyEvent::Orav {
                 phase: OravPhase::Verify,
                 ok: Some(false),
@@ -47,7 +47,7 @@ mod tests {
             }
         ));
         assert!(matches!(
-            events[1],
+            events[3],
             BuddyEvent::Status {
                 status: BuddyStatus::Failed,
                 ..

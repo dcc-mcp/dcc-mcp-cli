@@ -311,7 +311,14 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
     } = args;
 
     if let Command::Cua { args } = &command {
-        std::process::exit(crate::application::cua::run_async(args, non_interactive).await?);
+        std::process::exit(
+            crate::application::cua::run_with_actor(
+                args,
+                non_interactive,
+                agent_session_id.as_deref(),
+            )
+            .await?,
+        );
     }
     let transport = transport_args.transport;
     let output = match &command {

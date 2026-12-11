@@ -72,7 +72,7 @@ pub struct EnsureGatewayArgs {
 
 /// Ensure the gateway is reachable at `host:port`, launching it once if needed.
 pub async fn ensure_gateway_running(args: &EnsureGatewayArgs) -> anyhow::Result<EnsureResult> {
-    ensure_gateway_running_with_buddy(args, buddy::global_client()).await
+    ensure_gateway_running_with_buddy(args, &buddy::global_client()).await
 }
 
 pub(crate) async fn ensure_gateway_running_with_buddy(

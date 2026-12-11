@@ -55,7 +55,7 @@ const HOST_PROGRESS_METADATA_KEYS: &[&str] = &[
     "progress_message",
 ];
 /// Metadata keys that may carry a native window handle when the adapter has one.
-const WINDOW_HANDLE_METADATA_KEYS: &[&str] = &[
+pub(crate) const WINDOW_HANDLE_METADATA_KEYS: &[&str] = &[
     "window_handle",
     "native_window_handle",
     "hwnd",

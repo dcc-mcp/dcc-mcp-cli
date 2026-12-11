@@ -25,7 +25,7 @@ const DEFAULT_REQUIRED_READINESS_FIELDS: &[&str] =
     &["process", "dcc", "skill_catalog", "dispatcher"];
 
 pub async fn search_local(registry_dir: PathBuf, request: SearchRequest) -> anyhow::Result<Value> {
-    search_local_with_buddy(registry_dir, request, buddy::global_client()).await
+    search_local_with_buddy(registry_dir, request, &buddy::global_client()).await
 }
 
 pub(crate) async fn search_local_with_buddy(
@@ -432,7 +432,7 @@ pub async fn call_local(
         arguments,
         meta,
         timeout,
-        buddy::global_client(),
+        buddy::global_producer(),
     )
     .await
 }
@@ -446,98 +446,84 @@ pub(crate) async fn call_local_with_buddy(
     arguments: Value,
     meta: Option<Value>,
     timeout: Duration,
-    buddy: &BuddyClient,
-) -> anyhow::Result<Value> {
-    let buddy_connected = buddy.is_connected();
-    let buddy_slug = buddy_connected.then(|| tool_slug.clone());
-    let buddy_dcc = buddy_connected.then(|| dcc_type.clone()).flatten();
-    let buddy_meta = buddy_connected.then(|| meta.clone()).flatten();
-    if buddy_connected {
-        buddy::emit_call_begin(
-            buddy,
-            buddy_meta.as_ref(),
-            buddy_dcc.as_deref(),
-            buddy_slug.as_deref().unwrap_or_default(),
-        );
-    }
-    let request = call_local_inner(
-        registry_dir,
-        tool_slug,
-        dcc_type,
-        instance_id,
-        arguments,
-        meta,
-        timeout,
-    );
-    let result = buddy::observe_call(
-        buddy,
-        buddy_meta.as_ref(),
-        buddy_dcc.as_deref(),
-        buddy_slug.as_deref().unwrap_or_default(),
-        request,
-    )
-    .await;
-    if buddy_connected {
-        let ok = result.as_ref().is_ok_and(call_result_succeeded);
-        let resolved_dcc = result
-            .as_ref()
-            .ok()
-            .and_then(|value| value.get("dcc_type").and_then(Value::as_str))
-            .map(str::to_string)
-            .or(buddy_dcc);
-        let err_detail = result.as_ref().err().map(ToString::to_string);
-        buddy::emit_call_end(
-            buddy,
-            buddy_meta.as_ref(),
-            resolved_dcc.as_deref(),
-            buddy_slug.as_deref().unwrap_or_default(),
-            ok,
-            err_detail.as_deref(),
-        );
-    }
-    result
-}
-
-async fn call_local_inner(
-    registry_dir: PathBuf,
-    tool_slug: String,
-    dcc_type: Option<String>,
-    instance_id: Option<String>,
-    arguments: Value,
-    meta: Option<Value>,
-    timeout: Duration,
+    producer: &buddy::CallProducer,
 ) -> anyhow::Result<Value> {
     let route = resolve_tool_route(
         &registry_dir,
         &tool_slug,
         dcc_type.as_deref(),
         instance_id.as_deref(),
-    )?;
-    enforce_active_instance_lease(&route.entry, meta.as_ref())?;
-    let result = mcp_call_tool_with_timeout(
-        &local_instance::mcp_url(&route.entry),
-        &route.backend_tool,
-        arguments.clone(),
-        meta,
-        timeout,
     )
-    .await
-    .with_context(|| format!("calling local tool {}", route.tool_slug))?;
+    .and_then(|route| {
+        enforce_active_instance_lease(&route.entry, meta.as_ref())?;
+        Ok(route)
+    });
+    let target = if producer.attributed(meta.as_ref()) {
+        route
+            .as_ref()
+            .ok()
+            .map(|route| buddy::DispatchTarget::instance(&route.entry))
+            .unwrap_or_else(|| buddy::DispatchTarget::app(dcc_type.as_deref()))
+    } else {
+        buddy::DispatchTarget::app(dcc_type.as_deref())
+    };
+    producer
+        .observe(meta.as_ref(), &tool_slug, target, async {
+            let route = route?;
+            let endpoint = local_instance::mcp_url(&route.entry);
+            let mut client = McpHttpClient::with_timeout(&endpoint, timeout)?;
+            client.initialize().await?;
+            // Window discovery, Buddy acknowledgements and MCP initialization
+            // can all yield. Recheck the exact UUID on its negotiated endpoint.
+            current_tool_entry(&registry_dir, &route.entry, &endpoint, meta.as_ref())?;
+            let result = call_initialized_tool(
+                &mut client,
+                &route.backend_tool,
+                arguments.clone(),
+                meta.clone(),
+            )
+            .await
+            .with_context(|| format!("calling local tool {}", route.tool_slug))?;
 
-    Ok(json!({
-        "success": !result.get("isError").and_then(Value::as_bool).unwrap_or(false),
-        "tool_slug": route.tool_slug,
-        "backend_tool": route.backend_tool,
-        "dcc_type": route.entry.dcc_type,
-        "instance_id": route.entry.instance_id.to_string(),
-        "instance_short": local_instance::instance_short(&route.entry),
-        "arguments": arguments,
-        "result": result,
-        "source": "local_mcp",
-    }))
+            Ok(json!({
+                "success": !result.get("isError").and_then(Value::as_bool).unwrap_or(false),
+                "tool_slug": route.tool_slug,
+                "backend_tool": route.backend_tool,
+                "dcc_type": route.entry.dcc_type,
+                "instance_id": route.entry.instance_id.to_string(),
+                "instance_short": local_instance::instance_short(&route.entry),
+                "arguments": arguments,
+                "result": result,
+                "source": "local_mcp",
+            }))
+        })
+        .await
 }
 
-fn enforce_active_instance_lease(entry: &ServiceEntry, meta: Option<&Value>) -> anyhow::Result<()> {
+fn current_tool_entry(
+    registry: &Path,
+    selected: &ServiceEntry,
+    endpoint: &str,
+    meta: Option<&Value>,
+) -> anyhow::Result<()> {
+    let current = local_instance::select_one_routable_entry(
+        registry,
+        Some(&selected.dcc_type),
+        Some(&selected.instance_id.to_string()),
+    )?;
+    anyhow::ensure!(
+        local_instance::mcp_url(&current) == endpoint
+            && current.pid == selected.pid
+            && current.host_pid == selected.host_pid,
+        "selected instance changed during call setup"
+    );
+    enforce_active_instance_lease(&current, meta)
+}
+
+pub(crate) fn enforce_active_instance_lease(
+    entry: &ServiceEntry,
+    meta: Option<&Value>,
+) -> anyhow::Result<()> {
     let request_owner = meta
         .and_then(|value| value.get("lease_owner"))
         .and_then(Value::as_str);
@@ -899,17 +885,16 @@ async fn mcp_call_tool(
     arguments: Value,
     meta: Option<Value>,
 ) -> anyhow::Result<Value> {
-    mcp_call_tool_with_timeout(mcp_url, name, arguments, meta, Duration::from_secs(30)).await
+    let mut client = McpHttpClient::with_timeout(mcp_url, Duration::from_secs(30))?;
+    call_initialized_tool(&mut client, name, arguments, meta).await
 }
 
-async fn mcp_call_tool_with_timeout(
-    mcp_url: &str,
+async fn call_initialized_tool(
+    client: &mut McpHttpClient,
     name: &str,
     arguments: Value,
     meta: Option<Value>,
-    timeout: Duration,
 ) -> anyhow::Result<Value> {
-    let mut client = McpHttpClient::with_timeout(mcp_url, timeout)?;
     let mut params = json!({
         "name": name,
         "arguments": arguments,
@@ -1148,6 +1133,34 @@ fn metadata_value<'a>(entry: &'a ServiceEntry, keys: &[&str]) -> Option<&'a str>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refreshed_route_observes_new_lease_on_same_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry =
+            dcc_mcp_transport::discovery::file_registry::FileRegistry::new(dir.path()).unwrap();
+        let selected = ServiceEntry::new("blender", "127.0.0.1", 17007);
+        registry.register(selected.clone()).unwrap();
+        let endpoint = local_instance::mcp_url(&selected);
+        assert!(current_tool_entry(dir.path(), &selected, &endpoint, None).is_ok());
+        let mut changed = selected.clone();
+        changed.acquire_lease(
+            "sibling",
+            None,
+            Some(SystemTime::now() + Duration::from_secs(60)),
+        );
+        registry.register(changed).unwrap();
+        assert!(current_tool_entry(dir.path(), &selected, &endpoint, None).is_err());
+        assert!(
+            current_tool_entry(
+                dir.path(),
+                &selected,
+                &endpoint,
+                Some(&json!({"lease_owner":"sibling"}))
+            )
+            .is_ok()
+        );
+    }
 
     #[test]
     fn local_tool_slug_round_trips() {

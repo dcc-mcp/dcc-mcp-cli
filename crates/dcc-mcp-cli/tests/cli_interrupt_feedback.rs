@@ -72,7 +72,7 @@ impl BuddyServer {
                                         // its acknowledgement wait, so exit cannot race it.
                                         sender.send(json!({"type":"terminal_ack"})).unwrap();
                                     }
-                                    let reply = json!({"pong":value["token"], "version":"test", "protocol_version":2, "pid":std::process::id()});
+                                    let reply = json!({"pong":value["token"], "version":"test", "protocol_version":2, "capabilities":["connection_owned"], "pid":std::process::id()});
                                     if writeln!(reader.get_mut(), "{reply}").is_err() {
                                         break;
                                     }
@@ -207,5 +207,6 @@ async fn sigint_acknowledges_failed_feedback_before_the_cli_exits() {
             .unwrap()["status"],
         "failed"
     );
+    assert_eq!(events.last().unwrap()["type"], "session_end");
     server.abort();
 }
