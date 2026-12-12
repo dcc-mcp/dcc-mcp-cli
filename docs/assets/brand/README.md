@@ -1,9 +1,9 @@
-# DCC-MCP family artwork
+# DCC Buddy CLI artwork
 
-These SVGs are unchanged copies from `dcc-mcp/artwork`, Studio `0.2.0-rc.1`
+The DCC-MCP family SVGs are unchanged copies from `dcc-mcp/artwork`, Studio `0.2.0-rc.1`
 (2026-12-12, candidate). The [pinned originals][source] have identical bytes.
 
-The README selects the light or dark master for its background. The
+The README uses the [DCC Buddy lockups](artwork.json) for light and dark backgrounds. The family masters remain available for organization references. The
 [Windows commands](../../../crates/dcc-mcp-cli/assets/README.md) keep the
 Client icon.
 

@@ -1,15 +1,13 @@
-# DCC-MCP CLI
+# DCC Buddy CLI
 
 <!-- markdownlint-configure-file
 { "MD033": { "allowed_elements": ["picture", "source", "img"] } } -->
 <picture>
-  <source media="(prefers-color-scheme: dark)"
-          srcset="docs/assets/brand/dcc-mcp-wordmark-dark.svg">
-  <img src="docs/assets/brand/dcc-mcp-wordmark-light.svg"
-       width="270" height="72" alt="DCC-MCP">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/dcc-buddy-dark.svg">
+  <img src="docs/assets/brand/dcc-buddy-light.svg" width="252" alt="DCC Buddy">
 </picture>
 
-`dccmcp` is the standalone command-line control plane for DCC-MCP. It
+`dccmcp` is the standalone command-line control plane for the DCC-MCP ecosystem. It
 discovers DCC installations, connects agents to MCP endpoints, manages gateway
 profiles, installs adapter skills, and exposes the generic MCP client surface.
 
