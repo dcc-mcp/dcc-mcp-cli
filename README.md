@@ -6,7 +6,7 @@
   <source media="(prefers-color-scheme: dark)"
           srcset="docs/assets/brand/dcc-mcp-wordmark-dark.svg">
   <img src="docs/assets/brand/dcc-mcp-wordmark-light.svg"
-       width="270" height="120" alt="DCC-MCP">
+       width="270" height="72" alt="DCC-MCP">
 </picture>
 
 `dccmcp` is the standalone command-line control plane for DCC-MCP. It
