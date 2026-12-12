@@ -31,7 +31,7 @@ use crate::domain::start_instance::{
     BlockingState, DCC_TYPE_ENV, LIFECYCLE_OPERATION_SCHEMA_VERSION, LaunchPlan, LaunchStage,
     LifecycleOperation, OPERATION_ID_ENV, OPERATION_METADATA_KEYS, PROJECT_ENV,
     PROJECT_METADATA_KEYS, START_INSTANCE_REPORT_SCHEMA_VERSION, StartInstanceRequest,
-    classify_blocking_state,
+    classify_blocking_state, unix_now_secs,
 };
 
 pub mod plan;
@@ -62,6 +62,11 @@ pub(crate) const WINDOW_HANDLE_METADATA_KEYS: &[&str] = &[
     "dcc_mcp_window_handle",
     "dcc_mcp.window_handle",
 ];
+
+/// Allow a spawned editor one normal startup window to register if the
+/// launching CLI exits before recording its PID. A retry's wait budget must
+/// never shorten or extend that original window.
+const RESERVATION_SECS: u64 = 300;
 
 /// Run one project-bound start-and-wait operation and return its terminal report.
 ///
@@ -215,13 +220,21 @@ pub async fn start_instance(request: StartInstanceRequest) -> anyhow::Result<Val
             ));
         }
         Reuse::PendingOwner { owning_operation } => {
-            let mut value = report.failure(
-                LaunchStage::Reuse,
-                BlockingState::AdapterBootstrap,
+            let detail = if owning_operation.pid.is_some() {
                 format!(
                     "{dcc_type} process owned by operation {} is alive without a matching live registration",
                     owning_operation.operation_id
-                ),
+                )
+            } else {
+                format!(
+                    "operation {} reserved this {dcc_type} launch and has not recorded its process yet",
+                    owning_operation.operation_id
+                )
+            };
+            let mut value = report.failure(
+                LaunchStage::Reuse,
+                BlockingState::AdapterBootstrap,
+                detail,
                 json!({
                     "pending_operation": operation_summary(&owning_operation),
                     "launch_plan": plan.summary(),
@@ -373,10 +386,21 @@ pub async fn start_instance(request: StartInstanceRequest) -> anyhow::Result<Val
         ));
     }
 
+    // Persist the real operation id before process creation. Until the pid is
+    // recorded, this is a bounded reservation: a concurrent request converges
+    // on it, and a later request can recover it if this launcher dies.
+    // A reservation authorizes neither a stop nor a claim of process ownership.
+    operation.blocking_state = Some(BlockingState::AdapterBootstrap.as_str().to_owned());
+    operation.touch();
+    store.save(&operation)?;
+
     // ── Stage: launch ───────────────────────────────────────────────────────
     let child = match spawn_host(&plan, &dcc_type, &project, &operation_id) {
         Ok(child) => child,
         Err(error) => {
+            operation.blocking_state = Some(BlockingState::LaunchFailed.as_str().to_string());
+            operation.touch();
+            store.release_failed_launch(&operation)?;
             return Ok(report.failure(
                 LaunchStage::Launch,
                 BlockingState::LaunchFailed,
@@ -393,9 +417,12 @@ pub async fn start_instance(request: StartInstanceRequest) -> anyhow::Result<Val
 
     operation.launched = true;
     operation.owned = true;
+    operation.blocking_state = None;
     operation.pid = Some(pid);
     operation.touch();
-    store.save(&operation)?;
+    // The index already names this operation. Replace just the reservation,
+    // atomically, so a failed record write leaves the reservation in place.
+    store.save_unbound(&operation)?;
     // The owner is now durable, so a concurrent identical request can observe
     // it. Registration and readiness may take seconds and must not serialize
     // unrelated progress behind this project lock.
@@ -631,14 +658,17 @@ fn find_reusable(
         // record, even when an unbound instance is concurrently available.
         // An explicit selector must be reconciled against a matching live row.
         if let Some(operation) = owning_operation.as_ref()
-            && operation.owned
             && instance_hint.is_none()
-            && owned_pid.is_some_and(crate::application::gateway_ensure::is_process_alive)
+            && ((operation.owned
+                && owned_pid.is_some_and(crate::application::gateway_ensure::is_process_alive))
+                || is_live_launch_reservation(operation))
         {
             return Ok(Reuse::PendingOwner {
                 owning_operation: operation.clone(),
             });
         }
+        // An expired reservation is superseded by the next authorized
+        // launch. Lookup itself never deletes a record or edits the index.
         // No project-bound or owned row. A routable, unbound instance opened
         // manually is still reusable: discover it and let the shared decision
         // rule decide whether to attach rather than launching a duplicate host.
@@ -748,6 +778,15 @@ fn find_reusable(
         entry,
         owning_operation,
     })
+}
+
+fn is_live_launch_reservation(operation: &LifecycleOperation) -> bool {
+    operation.blocking_state.as_deref() == Some(BlockingState::AdapterBootstrap.as_str())
+        && !operation.owned
+        && !operation.launched
+        && operation.pid.is_none()
+        && operation.instance_id.is_none()
+        && unix_now_secs().saturating_sub(operation.updated_at_unix) < RESERVATION_SECS
 }
 
 fn entry_matches_operation(entry: &ServiceEntry, operation: &LifecycleOperation) -> bool {

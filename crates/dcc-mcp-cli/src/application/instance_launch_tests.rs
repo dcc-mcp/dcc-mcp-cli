@@ -151,6 +151,34 @@ fn argv_for(executable: &Path, flag: &str) -> Vec<String> {
     .collect()
 }
 
+fn reservation(project: &Path, operation_id: &str, age_secs: u64) -> LifecycleOperation {
+    let mut operation = LifecycleOperation::new(
+        operation_id,
+        "unity",
+        project,
+        Path::new("/opt/Unity"),
+        None,
+    );
+    operation.blocking_state = Some(BlockingState::AdapterBootstrap.as_str().to_owned());
+    operation.updated_at_unix = unix_now_secs().saturating_sub(age_secs);
+    operation
+}
+
+/// A plan whose verified `argv[0]` is a regular file without an executable
+/// format. Plan validation accepts it, while `Command::spawn` fails at the
+/// launch stage without starting a real DCC process.
+fn spawn_failure_plan(root: &Path) -> (PathBuf, Vec<String>) {
+    let executable = root.join("not-a-real-executable");
+    std::fs::write(&executable, b"not an executable image\n").unwrap();
+    (
+        executable.clone(),
+        vec![
+            executable.display().to_string(),
+            PLACEHOLDER_PROJECT.to_string(),
+        ],
+    )
+}
+
 // ── Stage: resolve plan ────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -281,6 +309,121 @@ async fn launching_a_gui_host_requires_authorization() {
 }
 
 // ── Stage: launch + registration ───────────────────────────────────────────
+
+#[tokio::test]
+async fn spawn_failure_releases_the_launch_reservation_for_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bad_program, argv) = spawn_failure_plan(dir.path());
+    let project = project_with_plan(dir.path(), "MyProject", &argv);
+    write_project_plan(&project, &bad_program, &argv);
+    let registry = dir.path().join("registry");
+    let store = LifecycleStore::new(&registry);
+
+    let value = start_instance(request(&project, &registry, 300))
+        .await
+        .unwrap();
+    assert_eq!(value["ok"], false, "{value}");
+    assert_eq!(value["blocking_state"], "launch_failed", "{value}");
+    assert_eq!(value["stage"], "launch", "{value}");
+    assert!(store.find_owned("unity", &project).unwrap().is_none());
+    let failed = store
+        .load(value["operation_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(!failed.owned && !failed.launched && failed.pid.is_none());
+    assert_eq!(failed.blocking_state.as_deref(), Some("launch_failed"));
+    let retry = start_instance(request(&project, &registry, 300))
+        .await
+        .unwrap();
+    assert_eq!(retry["blocking_state"], "launch_failed");
+    assert_ne!(retry["operation_id"], value["operation_id"]);
+}
+
+#[tokio::test]
+async fn live_reservation_converges_without_spawning_a_second_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "MyProject", &argv_for(&executable, flag));
+    let registry = dir.path().join("registry");
+    let store = LifecycleStore::new(&registry);
+    // A short retry timeout cannot bypass an earlier reservation.
+    let owner = reservation(&project, "reserved-op", 60);
+    store.save(&owner).unwrap();
+
+    let value = start_instance(request(&project, &registry, 300))
+        .await
+        .unwrap();
+    assert_eq!(value["launched"], false, "{value}");
+    assert_eq!(value["blocking_state"], "adapter_bootstrap", "{value}");
+    assert_eq!(value["converged_on_operation_id"], "reserved-op");
+    assert_eq!(
+        value["diagnostics"]["pending_operation"]["operation_id"],
+        "reserved-op"
+    );
+    assert_eq!(
+        value["diagnostics"]["pending_operation"]["pid"],
+        serde_json::Value::Null
+    );
+    assert_eq!(value["diagnostics"]["pending_operation"]["owned"], false);
+    assert_eq!(value["diagnostics"]["pending_operation"]["launched"], false);
+    assert_eq!(
+        store
+            .find_owned("unity", &project)
+            .unwrap()
+            .unwrap()
+            .operation_id,
+        "reserved-op"
+    );
+}
+
+#[tokio::test]
+async fn expired_reservation_is_released_before_a_new_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "MyProject", &argv_for(&executable, flag));
+    let registry = dir.path().join("registry");
+    let store = LifecycleStore::new(&registry);
+    let owner = reservation(&project, "dead-launcher-op", RESERVATION_SECS + 1);
+    store.save(&owner).unwrap();
+
+    let value = start_instance(request(&project, &registry, 300))
+        .await
+        .unwrap();
+    assert_eq!(value["launched"], true, "{value}");
+    assert!(value["operation_id"].as_str() != Some("dead-launcher-op"));
+    let prior = store.load("dead-launcher-op").unwrap().unwrap();
+    assert_eq!(prior.operation_id, owner.operation_id);
+    assert_eq!(prior.updated_at_unix, owner.updated_at_unix);
+    assert!(!prior.launched && !prior.owned);
+    let owner = store.find_owned("unity", &project).unwrap().unwrap();
+    assert_eq!(owner.operation_id, value["operation_id"]);
+    assert!(owner.pid.is_some(), "a real pid must be recorded");
+}
+
+#[tokio::test]
+async fn explicit_instance_selector_does_not_clear_a_reservation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (executable, flag) = noop_executable();
+    let project = project_with_plan(dir.path(), "MyProject", &argv_for(&executable, flag));
+    let registry = dir.path().join("registry");
+    let store = LifecycleStore::new(&registry);
+    let owner = reservation(&project, "dead-launcher-op", RESERVATION_SECS + 1);
+    store.save(&owner).unwrap();
+
+    let mut req = request(&project, &registry, 300);
+    req.instance_id = Some(uuid::Uuid::new_v4().to_string());
+    let value = start_instance(req).await.unwrap();
+    assert_eq!(value["blocking_state"], "instance_unavailable", "{value}");
+    assert_eq!(value["launched"], false, "{value}");
+    assert_eq!(
+        store
+            .find_owned("unity", &project)
+            .unwrap()
+            .unwrap()
+            .operation_id,
+        "dead-launcher-op"
+    );
+}
 
 #[tokio::test]
 async fn launch_is_reported_and_registration_timeout_is_structured() {

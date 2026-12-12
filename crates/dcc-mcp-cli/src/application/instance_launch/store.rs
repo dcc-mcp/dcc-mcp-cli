@@ -140,6 +140,30 @@ impl LifecycleStore {
         self.save_record(operation)
     }
 
+    /// Keep a diagnostic record after a definitive spawn failure. Only the
+    /// launcher holding the project lock may release its own index entry.
+    pub(super) fn release_failed_launch(
+        &self,
+        operation: &LifecycleOperation,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !operation.owned
+                && !operation.launched
+                && operation.pid.is_none()
+                && operation.instance_id.is_none(),
+            "cannot release an operation with a running host"
+        );
+        let _index_lock = self.lock_index()?;
+        let mut index = self.read_index()?;
+        let key = binding_key(&operation.dcc_type, &operation.project);
+        if index.operations.get(&key) == Some(&operation.operation_id) {
+            self.save_record(operation)?;
+            index.operations.remove(&key);
+            self.write_index(&index)?;
+        }
+        Ok(())
+    }
+
     fn save_record(&self, operation: &LifecycleOperation) -> anyhow::Result<()> {
         self.create_dir()?;
         let path = self.operation_path(&operation.operation_id);
