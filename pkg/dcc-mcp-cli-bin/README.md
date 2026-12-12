@@ -1,4 +1,4 @@
-# dcc-mcp-cli-bin — PyPI wrapper for the `dcc-mcp-cli` binary
+# DCC-MCP CLI for PyPI
 
 This directory builds the `dcc-mcp-cli` PyPI project: one platform-specific
 wheel per platform that exposes both `dccmcp` and the compatibility entry point `dcc-mcp-cli`.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render the Homebrew formula for the standalone DCCMCP CLI."""
+"""Render the Homebrew formula for the standalone DCC-MCP CLI."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ def render_formula(*, version: str, url: str, sha256: str) -> str:
         raise ValueError("url must point to the macOS universal2 dccmcp asset")
 
     return f'''class Dccmcp < Formula
-  desc "DCCMCP command-line control plane for DCC discovery and MCP calls"
+  desc "DCC-MCP command-line control plane for DCC discovery and MCP calls"
   homepage "https://github.com/dcc-mcp/dcc-mcp-cli"
   url "{url}"
   sha256 "{sha256.lower()}"

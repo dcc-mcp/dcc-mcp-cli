@@ -36,10 +36,10 @@ MIN_VERSION = (0, 21, 0)
 MANIFEST_VERSION = "1.12.0"
 DEFAULT_LOCALE = "en-US"
 
-PUBLISHER = "DCC MCP"
+PUBLISHER = "DCC-MCP"
 PUBLISHER_URL = "https://github.com/dcc-mcp"
 PUBLISHER_SUPPORT_URL = "https://github.com/dcc-mcp/dcc-mcp-cli/issues"
-PACKAGE_NAME = "DCC MCP CLI"
+PACKAGE_NAME = "DCC-MCP CLI"
 PACKAGE_URL = "https://github.com/dcc-mcp/dcc-mcp-cli"
 LICENSE = "MIT"
 LICENSE_URL = "https://github.com/dcc-mcp/dcc-mcp-cli/blob/main/LICENSE"

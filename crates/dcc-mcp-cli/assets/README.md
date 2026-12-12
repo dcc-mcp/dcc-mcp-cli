@@ -1,5 +1,11 @@
 # Windows client icon
 
+The Client role uses Return / Sweep from
+`backup/2026-12-12/marks/client.svg` ([original][mark]). The matching
+`backup/2026-12-12/exports/client/app.ico` retains the digest below.
+
+[mark]: https://github.com/dcc-mcp/artwork/blob/86cf44ff5d8b1232fc8c1ac8e6544beb2994dac4/marks/client.svg
+
 `client.ico` is a byte-for-byte copy of the [Return (D) client icon](https://github.com/dcc-mcp/artwork/blob/86cf44ff5d8b1232fc8c1ac8e6544beb2994dac4/exports/client/app.ico) from `dcc-mcp/artwork`.
 The [upstream manifest](https://github.com/dcc-mcp/artwork/blob/86cf44ff5d8b1232fc8c1ac8e6544beb2994dac4/exports/manifest.json) records its SHA-256:
 
