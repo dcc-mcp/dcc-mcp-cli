@@ -2,9 +2,13 @@ use clap::Subcommand;
 use serde_json::Value;
 
 use super::output::{ExitCode, OutputWriter};
+use crate::application::update::policy::{
+    POLICY_COMMAND, PolicyChangeError, load_policy, load_record, policy_path, set_policy_checked,
+};
 use crate::application::update::{
-    CLI_VERSION, UpdateService, cached_cli_update, is_background_refresh, just_applied_status,
-    record_cli_update, runtime_cli_name, spawn_cli_update_refresh,
+    CLI_VERSION, SkillSyncMode, UpdatePolicy, UpdateService, cached_cli_update,
+    enrich_notice_fields, is_background_refresh, just_applied_status, record_cli_update,
+    run_skill_sync, runtime_cli_name, spawn_cli_update_refresh,
 };
 
 #[derive(Debug, Subcommand)]
@@ -34,6 +38,38 @@ pub(crate) enum UpdateAction {
         #[arg(long)]
         yes: bool,
     },
+    /// View or change the persistent CLI update policy (`ask`, `auto`, `off`).
+    Policy {
+        #[command(subcommand)]
+        action: Option<PolicyAction>,
+    },
+    /// Check or refresh installed official DCC-MCP Skills from GitHub Releases.
+    Skills(SkillsArgs),
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub(crate) enum PolicyAction {
+    /// Show the current persistent update policy (default).
+    Show,
+    /// Set the persistent update policy (`ask`, `auto`, or `off`).
+    Set {
+        /// Update policy mode (`ask`, `auto`, or `off`).
+        #[arg(value_enum)]
+        policy: UpdatePolicy,
+        /// Required confirmation flag when setting policy to `auto`.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Debug, Clone, clap::Args)]
+pub(crate) struct SkillsArgs {
+    /// Only check installed official Skills without modifying files (default).
+    #[arg(long, conflicts_with = "apply")]
+    pub check: bool,
+    /// Download, verify SHA-256, and refresh outdated installed official Skills.
+    #[arg(long, conflicts_with = "check")]
+    pub apply: bool,
 }
 
 #[derive(Debug, Clone, clap::Args)]
@@ -176,6 +212,8 @@ pub(crate) async fn run(
             let _ = yes;
             run_apply(base_url, binary.as_deref(), current_version.as_deref()).await?
         }
+        Some(UpdateAction::Policy { action }) => return run_policy(action),
+        Some(UpdateAction::Skills(args)) => return run_skills(args).await,
     };
     Ok(UpdateCommandResult {
         failed: exit_code != ExitCode::Success,
@@ -207,6 +245,97 @@ async fn run_apply(
     Ok((value, exit_code))
 }
 
+fn run_policy(action: Option<PolicyAction>) -> anyhow::Result<UpdateCommandResult> {
+    let path = policy_path();
+    let path_str = path.to_string_lossy().into_owned();
+    match action.unwrap_or(PolicyAction::Show) {
+        PolicyAction::Show => {
+            let record = load_record();
+            let policy = record.as_ref().map(|r| r.policy).unwrap_or_default();
+            Ok(UpdateCommandResult {
+                failed: false,
+                exit_code: ExitCode::Success,
+                value: serde_json::json!({
+                    "status": "ok",
+                    "schema_version": 1,
+                    "policy": policy.as_str(),
+                    "configured": record.is_some(),
+                    "updated_at": record.map(|r| r.updated_at),
+                    "path": path_str,
+                    "same_major_only": true,
+                    "policy_command": POLICY_COMMAND,
+                }),
+            })
+        }
+        PolicyAction::Set { policy, yes } => {
+            let previous = load_policy();
+            match set_policy_checked(policy, yes) {
+                Ok(record) => Ok(UpdateCommandResult {
+                    failed: false,
+                    exit_code: ExitCode::Success,
+                    value: serde_json::json!({
+                        "status": "updated",
+                        "schema_version": record.schema_version,
+                        "policy": record.policy.as_str(),
+                        "previous_policy": previous.as_str(),
+                        "updated_at": record.updated_at,
+                        "path": path_str,
+                        "same_major_only": true,
+                    }),
+                }),
+                Err(PolicyChangeError::ConfirmationRequired) => Ok(UpdateCommandResult {
+                    failed: true,
+                    exit_code: ExitCode::InvalidInput,
+                    value: serde_json::json!({
+                        "status": "confirmation_required",
+                        "error": "confirmation_required",
+                        "message": "Setting update policy to `auto` requires `--yes`.",
+                        "policy": previous.as_str(),
+                        "requested_policy": "auto",
+                        "required_flag": "--yes",
+                        "policy_command": POLICY_COMMAND,
+                    }),
+                }),
+                Err(PolicyChangeError::Storage(err)) => Err(err),
+            }
+        }
+    }
+}
+
+pub(crate) async fn run_skills(args: SkillsArgs) -> anyhow::Result<UpdateCommandResult> {
+    let mode = if args.apply {
+        SkillSyncMode::Apply
+    } else {
+        SkillSyncMode::Check
+    };
+    match run_skill_sync(mode).await {
+        Ok(report) => {
+            let failed = report.error.is_some();
+            let exit_code = if failed {
+                ExitCode::Unavailable
+            } else {
+                ExitCode::Success
+            };
+            Ok(UpdateCommandResult {
+                failed,
+                exit_code,
+                value: serde_json::to_value(report)?,
+            })
+        }
+        Err(err) => Ok(UpdateCommandResult {
+            failed: true,
+            exit_code: ExitCode::Unavailable,
+            value: serde_json::json!({
+                "status": if args.apply { "refresh_failed" } else { "check_failed" },
+                "error": "skill_sync_failed",
+                "message": err.to_string(),
+                "mode": if args.apply { "apply" } else { "check" },
+                "reload_required": false,
+            }),
+        }),
+    }
+}
+
 pub(crate) fn surface_cached_cli_update(
     value: &mut Value,
     writer: &OutputWriter,
@@ -219,7 +348,8 @@ pub(crate) fn surface_cached_cli_update(
 
     let cached = cached_cli_update();
     let status = just_applied_status().or(cached.notification);
-    if let Some(status) = status {
+    if let Some(mut status) = status {
+        enrich_notice_fields(&mut status);
         if let Some(object) = value.as_object_mut() {
             object.insert("cli_update".into(), status.clone());
         }

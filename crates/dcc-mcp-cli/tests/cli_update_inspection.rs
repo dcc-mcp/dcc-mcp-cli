@@ -347,6 +347,31 @@ fn malformed_inspection_and_help_never_enter_legacy_startup() {
 }
 
 #[test]
+fn skills_check_and_bare_skills_bypass_staged_update() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let dead_base = format!("http://127.0.0.1:{port}/dcc-mcp/dcc-mcp-agent-plugins");
+
+    for args in [
+        vec!["--output", "json", "update", "skills"],
+        vec!["--output", "json", "update", "skills", "--check"],
+    ] {
+        let isolated = IsolatedCli::new();
+        let output = isolated
+            .command()
+            .args(args)
+            .env("DCC_MCP_SKILL_SYNC_BASE_URL", &dead_base)
+            .env("DCC_MCP_SKILL_SYNC_HOME", isolated.root.path().join("home"))
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        isolated.assert_staging_untouched();
+        assert!(!isolated.cache_root().exists());
+    }
+}
+
+#[test]
 fn offline_cache_is_unchanged_and_does_not_inherit_fix_claims() {
     let isolated = IsolatedCli::new();
     let cache = isolated.cache_root().join("dcc-mcp/update/cli-check.json");

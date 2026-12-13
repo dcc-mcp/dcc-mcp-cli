@@ -6,10 +6,19 @@ use crate::domain::rest::Endpoint;
 
 mod cache;
 mod cli_release;
+pub mod policy;
+pub mod skill_sync;
 
 pub use cache::{
     ReadOnlyCliUpdateCache, cached_cli_update, is_background_refresh, is_update_restart,
     just_applied_status, read_cli_update_cache, record_cli_update, spawn_cli_update_refresh,
+};
+pub use policy::{
+    POLICY_COMMAND, UpdatePolicy, is_auto_eligible, is_auto_eligible_versions,
+    is_same_major_versions, load_policy, policy_path, set_policy_checked,
+};
+pub use skill_sync::{
+    SkillSyncMode, SkillSyncReport, refresh_paired_skills_best_effort, run_skill_sync,
 };
 
 pub(crate) fn runtime_cli_name() -> &'static str {
@@ -30,6 +39,7 @@ pub const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// the update policy and the post-apply notification point here so the
 /// advertised command cannot drift between them.
 const CLI_UPDATE_COMMAND: &str = "dcc-mcp-cli update";
+const UNIFIED_UPDATE_COMMAND: &str = "dccmcp update apply";
 
 const SUCCESS_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 const FAILURE_RETRY_INTERVAL_SECS: u64 = 60 * 60;
@@ -38,6 +48,7 @@ const FAILURE_RETRY_INTERVAL_SECS: u64 = 60 * 60;
 pub struct UpdateService {
     updater: Updater,
     cli: Option<cli_release::CliRelease>,
+    current_version: String,
 }
 
 impl UpdateService {
@@ -46,6 +57,7 @@ impl UpdateService {
             cli: matches!(binary_name, "dccmcp" | "dcc-mcp-cli")
                 .then(|| cli_release::CliRelease::new(binary_name, current_version)),
             updater: Updater::new(gateway_url, binary_name, current_version),
+            current_version: current_version.into(),
         }
     }
 
@@ -58,6 +70,7 @@ impl UpdateService {
             serde_json::json!({
                 "status": "check_failed", "error": "update_check_failed", "message": error.to_string(),
                 "update_available": false, "binary_name": self.updater.binary_name(),
+                "current_version": self.current_version,
             }),
             false,
             "live",
@@ -66,10 +79,23 @@ impl UpdateService {
     }
 
     pub async fn auto_update(&self) -> anyhow::Result<()> {
+        if is_auto_update_blocked() {
+            return Ok(());
+        }
         if !Updater::has_staged_update(self.updater.binary_name())? {
-            let result = self.apply_update().await?;
+            let result = self.apply_update_inner(true).await?;
             if result.get("error").is_some() {
                 anyhow::bail!("{}", result["message"]);
+            }
+            if result["status"] == "staged" {
+                let receipt = serde_json::json!({
+                    "auto_applied": true,
+                    "previous_version": result["current_version"],
+                    "version": result["latest_version"],
+                    "skills_refreshed": result["skills_refreshed"].as_u64().unwrap_or(0),
+                    "reload_required": result["reload_required"].as_bool().unwrap_or(false),
+                });
+                eprintln!("info: auto-staged CLI update: {receipt}");
             }
         }
         Ok(())
@@ -98,6 +124,7 @@ impl UpdateService {
                     "message": error.to_string(),
                     "update_available": false,
                     "binary_name": self.updater.binary_name(),
+                    "current_version": self.current_version,
                 }),
                 false,
             ),
@@ -123,14 +150,18 @@ impl UpdateService {
     /// carries an advisory naming the version that manager still records,
     /// because the staged update will move the binary past it.
     pub async fn apply_update(&self) -> anyhow::Result<Value> {
+        self.apply_update_inner(false).await
+    }
+
+    async fn apply_update_inner(&self, require_auto_eligible: bool) -> anyhow::Result<Value> {
         let package_manager = crate::application::package_manager::detect();
 
         if let Some(cli) = &self.cli {
-            let value = match cli.apply().await {
+            let value = match cli.apply_with_guard(require_auto_eligible).await {
                 Ok(value) => value,
                 Err(error) => return Ok(self.failure(&error)),
             };
-            let staged = value["update_available"] == true;
+            let staged = value["update_available"] == true && value["staged"] != Value::Bool(false);
             let mut value = enrich_check_payload(value, true, "live", unix_timestamp());
             if staged {
                 value["status"] = "staged".into();
@@ -138,6 +169,13 @@ impl UpdateService {
                 if let Some(marker) = package_manager {
                     value["package_manager"] = package_manager_advisory(&marker);
                 }
+                let skills_refresh = skill_sync::refresh_paired_skills_best_effort().await;
+                value["skills_refreshed"] = serde_json::json!(skills_refresh.skills_refreshed);
+                value["reload_required"] = Value::Bool(skills_refresh.reload_required);
+                value["skills_refresh"] = serde_json::to_value(&skills_refresh)?;
+            } else {
+                value["skills_refreshed"] = serde_json::json!(0);
+                value["reload_required"] = Value::Bool(false);
             }
             return Ok(value);
         }
@@ -152,6 +190,7 @@ impl UpdateService {
                         "message": error.to_string(),
                         "update_available": false,
                         "binary_name": self.updater.binary_name(),
+                        "current_version": self.current_version,
                     }),
                     false,
                     "live",
@@ -169,6 +208,25 @@ impl UpdateService {
                     "update_available": false,
                     "binary_name": self.updater.binary_name(),
                     "message": "Already running the latest version."
+                }),
+                true,
+                "live",
+                unix_timestamp(),
+            ));
+        }
+
+        if require_auto_eligible
+            && !policy::is_auto_eligible_versions(&info.current_version, &info.latest_version)
+        {
+            return Ok(enrich_check_payload(
+                serde_json::json!({
+                    "status": "auto_skipped",
+                    "current_version": info.current_version,
+                    "latest_version": info.latest_version,
+                    "update_available": true,
+                    "staged": false,
+                    "binary_name": self.updater.binary_name(),
+                    "message": "Automatic update skipped: release requires explicit confirmation (major upgrade or prerelease).",
                 }),
                 true,
                 "live",
@@ -273,7 +331,77 @@ fn enrich_check_payload(
         "update_policy".into(),
         update_policy(&binary_name, manager.as_deref()),
     );
+    if !object.contains_key("current_version") {
+        object.insert("current_version".into(), Value::String(CLI_VERSION.into()));
+    }
+    if !object.contains_key("skills_refreshed") {
+        object.insert("skills_refreshed".into(), serde_json::json!(0));
+    }
+    if !object.contains_key("reload_required") {
+        object.insert("reload_required".into(), Value::Bool(false));
+    }
+    enrich_notice_fields(&mut payload);
     payload
+}
+
+pub fn is_auto_update_blocked() -> bool {
+    cache::is_ci_env()
+        || cache::is_update_check_disabled()
+        || is_background_refresh()
+        || is_update_restart()
+        || policy::load_policy() == UpdatePolicy::Off
+}
+
+pub fn enrich_notice_fields(payload: &mut Value) {
+    enrich_notice_fields_with_policy(payload, policy::load_policy());
+}
+
+pub(super) fn enrich_notice_fields_with_policy(payload: &mut Value, active_policy: UpdatePolicy) {
+    let Some(object) = payload.as_object_mut() else {
+        return;
+    };
+    let binary_name = object
+        .get("binary_name")
+        .and_then(Value::as_str)
+        .unwrap_or(runtime_cli_name())
+        .to_owned();
+    let is_cli = matches!(binary_name.as_str(), "dccmcp" | "dcc-mcp-cli");
+    let current = object
+        .get("current_version")
+        .and_then(Value::as_str)
+        .unwrap_or(CLI_VERSION)
+        .to_owned();
+    let latest = object
+        .get("latest_version")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let same_major = if latest.is_empty() {
+        false
+    } else {
+        policy::is_same_major_versions(&current, &latest)
+    };
+    let auto_eligible = is_cli
+        && active_policy == UpdatePolicy::Auto
+        && !latest.is_empty()
+        && policy::is_auto_eligible_versions(&current, &latest);
+    let update_command = if is_cli {
+        UNIFIED_UPDATE_COMMAND.to_owned()
+    } else {
+        format!("dccmcp update apply --binary {binary_name}")
+    };
+    object.insert(
+        "policy".into(),
+        Value::String(active_policy.as_str().into()),
+    );
+    object.insert("same_major".into(), Value::Bool(same_major));
+    object.insert("auto_eligible".into(), Value::Bool(auto_eligible));
+    object.insert("update_command".into(), Value::String(update_command));
+    object.insert(
+        "policy_command".into(),
+        Value::String(policy::POLICY_COMMAND.into()),
+    );
+    object.insert("refreshes_skills".into(), Value::Bool(is_cli));
 }
 
 pub(super) fn mark_cached(mut payload: Value, cache_age_secs: u64) -> Value {
@@ -281,6 +409,7 @@ pub(super) fn mark_cached(mut payload: Value, cache_age_secs: u64) -> Value {
         check.insert("source".into(), Value::String("cache".into()));
         check.insert("cache_age_secs".into(), cache_age_secs.into());
     }
+    enrich_notice_fields(&mut payload);
     payload
 }
 
@@ -423,5 +552,75 @@ mod tests {
             FAILURE_RETRY_INTERVAL_SECS
         );
         assert_eq!(payload["compatibility"]["status"], "unknown");
+        assert_eq!(payload["current_version"], CLI_VERSION);
+        assert_eq!(payload["skills_refreshed"], 0);
+        assert_eq!(payload["reload_required"], false);
+    }
+
+    #[test]
+    fn non_cli_checks_scope_update_command_and_refreshes_skills() {
+        let mut payload = enrich_check_payload(
+            serde_json::json!({
+                "update_available": true,
+                "current_version": "0.18.16",
+                "latest_version": "0.18.17",
+                "binary_name": "dcc-mcp-server",
+            }),
+            true,
+            "live",
+            42,
+        );
+        enrich_notice_fields_with_policy(&mut payload, UpdatePolicy::Auto);
+        assert_eq!(
+            payload["update_command"],
+            "dccmcp update apply --binary dcc-mcp-server"
+        );
+        assert_eq!(payload["refreshes_skills"], false);
+        assert_eq!(payload["auto_eligible"], false);
+    }
+
+    #[tokio::test]
+    async fn auto_apply_guard_enforces_same_major_against_single_manifest_fetch() {
+        use axum::{Json, Router, routing::get};
+        use tokio::sync::oneshot;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let manifest_url = format!("http://{addr}/manifest.json");
+        let app = Router::new().route(
+            "/manifest.json",
+            get(move || async move {
+                Json(serde_json::json!({
+                    "dccmcp": {
+                        "version": "99.0.0",
+                        "url": "http://127.0.0.1:1/never-fetched",
+                        "sha256": "a".repeat(64),
+                    }
+                }))
+            }),
+        );
+        let (tx, rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await
+                .unwrap();
+        });
+
+        let release = cli_release::CliRelease::with_manifest_url(
+            "dccmcp",
+            CLI_VERSION,
+            reqwest::Url::parse(&manifest_url).unwrap(),
+        );
+        let guarded = release.apply_with_guard(true).await.unwrap();
+        assert_eq!(guarded["status"], "auto_skipped");
+        assert_eq!(guarded["staged"], false);
+
+        let _ = tx.send(());
+        let _ = server.await;
     }
 }

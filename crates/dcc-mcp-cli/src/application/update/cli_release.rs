@@ -37,6 +37,8 @@ pub(super) struct CliRelease {
     binary_name: String,
     current_version: String,
     client: reqwest::Client,
+    #[cfg(test)]
+    manifest_url_override: Option<Url>,
 }
 
 impl CliRelease {
@@ -48,16 +50,45 @@ impl CliRelease {
                 .timeout(std::time::Duration::from_secs(30))
                 .build()
                 .expect("default TLS client"),
+            #[cfg(test)]
+            manifest_url_override: None,
         }
     }
-    pub(super) async fn apply(&self) -> anyhow::Result<Value> {
+
+    #[cfg(test)]
+    pub(super) fn with_manifest_url(
+        binary_name: &str,
+        current_version: &str,
+        manifest_url: Url,
+    ) -> Self {
+        Self {
+            manifest_url_override: Some(manifest_url),
+            ..Self::new(binary_name, current_version)
+        }
+    }
+    pub(super) async fn apply_with_guard(
+        &self,
+        require_auto_eligible: bool,
+    ) -> anyhow::Result<Value> {
         let info = self.cli_update_info().await?;
-        if info.latest_version <= parse_version(&info.current_version)? {
+        let current = parse_version(&info.current_version)?;
+        if info.latest_version <= current {
             return Ok(cli_update_value(
                 &info,
                 false,
                 "Already running the latest version.",
             ));
+        }
+        if require_auto_eligible && !super::policy::is_auto_eligible(&current, &info.latest_version)
+        {
+            let mut value = cli_update_value(
+                &info,
+                true,
+                "Automatic update skipped: release requires explicit confirmation (major upgrade or prerelease).",
+            );
+            value["status"] = Value::String("auto_skipped".into());
+            value["staged"] = Value::Bool(false);
+            return Ok(value);
         }
 
         let mut response = self
@@ -129,6 +160,12 @@ impl CliRelease {
     async fn cli_update_info(&self) -> anyhow::Result<CliUpdateInfo> {
         let binary_name = &self.binary_name;
         let current_version = &self.current_version;
+        #[cfg(test)]
+        let manifest_url = match &self.manifest_url_override {
+            Some(url) => url.clone(),
+            None => cli_manifest_url()?,
+        };
+        #[cfg(not(test))]
         let manifest_url = cli_manifest_url()?;
         let mut response = self
             .client

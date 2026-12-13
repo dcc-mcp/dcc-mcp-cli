@@ -11,12 +11,15 @@ use super::cli::Args;
 use super::cli::result_output::select_fields;
 use super::feedback_cmd::{FeedbackBundleArgs, FeedbackFileArgs};
 use super::output::{ErrorEnvelope, ExitCode, OutputFormat, OutputWriter};
-use super::update_cmd::{DiscoverArgs, InspectArgs, run_discovery, run_inspection};
+use super::update_cmd::{
+    DiscoverArgs, InspectArgs, SkillsArgs, run_discovery, run_inspection, run_skills,
+};
 
 #[derive(Debug)]
 enum ReadOnlyCommand {
     Update(InspectArgs),
     Discover(DiscoverArgs),
+    SkillsCheck(SkillsArgs),
     Bundle(FeedbackBundleArgs),
     FeedbackPlan(FeedbackFileArgs),
 }
@@ -38,6 +41,13 @@ fn read_only_args(
             }
             Some(("discover", discover)) => {
                 ReadOnlyCommand::Discover(DiscoverArgs::from_arg_matches(discover)?)
+            }
+            Some(("skills", skills)) => {
+                let args = SkillsArgs::from_arg_matches(skills)?;
+                if args.apply {
+                    return Ok(None);
+                }
+                ReadOnlyCommand::SkillsCheck(args)
             }
             _ => return Ok(None),
         },
@@ -104,6 +114,11 @@ pub async fn run() -> anyhow::Result<Option<ExitCode>> {
         }
         ReadOnlyCommand::Discover(args) => {
             let result = run_discovery(args).await?;
+            writer.write_data(&select_fields(result.value, &select))?;
+            return Ok(Some(result.exit_code));
+        }
+        ReadOnlyCommand::SkillsCheck(args) => {
+            let result = run_skills(args).await?;
             writer.write_data(&select_fields(result.value, &select))?;
             return Ok(Some(result.exit_code));
         }

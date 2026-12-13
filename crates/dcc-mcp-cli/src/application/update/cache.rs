@@ -12,7 +12,10 @@ use super::{
 
 const CACHE_SCHEMA_VERSION: u8 = 1;
 const BACKGROUND_ENV: &str = "DCC_MCP_UPDATE_BACKGROUND";
+const CI_ENV: &str = "CI";
 const DISABLE_ENV: &str = "DCC_MCP_DISABLE_UPDATE_CHECK";
+const CLI_DISABLE_ENV: &str = "DCC_MCP_CLI_NO_UPDATE_CHECK";
+const DCCMCP_DISABLE_ENV: &str = "DCCMCP_NO_UPDATE_CHECK";
 const FORCE_ENV: &str = "DCC_MCP_FORCE_UPDATE_CHECK";
 const CACHE_DIR_ENV: &str = "DCC_MCP_UPDATE_CACHE_DIR";
 const JUST_APPLIED_ENV: &str = "DCC_MCP_UPDATE_JUST_APPLIED";
@@ -99,7 +102,7 @@ pub fn is_update_restart() -> bool {
 
 pub fn just_applied_status() -> Option<Value> {
     is_update_restart().then(|| {
-        serde_json::json!({
+        let mut payload = serde_json::json!({
             "version_status": "applied",
             "binary_name": runtime_cli_name(),
             "current_version": CLI_VERSION,
@@ -113,7 +116,9 @@ pub fn just_applied_status() -> Option<Value> {
                 "staged_for_next_launch": true,
                 "running_server_restarted": false,
             }
-        })
+        });
+        super::enrich_notice_fields(&mut payload);
+        payload
     })
 }
 
@@ -272,11 +277,37 @@ fn refresh_lock_path(cache: &Path) -> PathBuf {
     cache.with_extension("lock")
 }
 
+pub(super) fn is_ci_env() -> bool {
+    env_truthy(CI_ENV)
+}
+
+pub(super) fn is_update_check_disabled() -> bool {
+    is_update_check_disabled_with(env_truthy)
+}
+
+fn is_update_check_disabled_with(is_set: impl Fn(&str) -> bool) -> bool {
+    is_set(DISABLE_ENV) || is_set(CLI_DISABLE_ENV) || is_set(DCCMCP_DISABLE_ENV)
+}
+
 fn automatic_checks_enabled() -> bool {
-    if env_truthy(DISABLE_ENV) {
+    automatic_checks_enabled_with(
+        is_update_check_disabled(),
+        is_ci_env(),
+        super::policy::load_policy(),
+        env_truthy(FORCE_ENV),
+    )
+}
+
+fn automatic_checks_enabled_with(
+    disabled_env: bool,
+    ci_env: bool,
+    policy: super::policy::UpdatePolicy,
+    force_env: bool,
+) -> bool {
+    if disabled_env || ci_env || policy == super::policy::UpdatePolicy::Off {
         return false;
     }
-    !cfg!(debug_assertions) || env_truthy(FORCE_ENV)
+    !cfg!(debug_assertions) || force_env
 }
 
 fn env_truthy(name: &str) -> bool {
@@ -396,5 +427,107 @@ mod tests {
 
         assert!(reserve_refresh(&path, unix_timestamp()));
         assert!(!reserve_refresh(&path, unix_timestamp()));
+    }
+
+    #[test]
+    fn cached_update_notice_is_enriched_with_policy_and_same_major() {
+        let mut same_major = available_payload();
+        same_major["current_version"] = serde_json::json!("0.23.4");
+        same_major["latest_version"] = serde_json::json!("0.23.5");
+        super::super::enrich_notice_fields_with_policy(
+            &mut same_major,
+            super::super::policy::UpdatePolicy::Ask,
+        );
+        assert_eq!(same_major["policy"], "ask");
+        assert_eq!(same_major["same_major"], true);
+        assert_eq!(same_major["auto_eligible"], false);
+        assert_eq!(same_major["update_command"], "dccmcp update apply");
+        assert_eq!(
+            same_major["policy_command"],
+            "dccmcp update policy set auto --yes"
+        );
+        assert_eq!(same_major["refreshes_skills"], true);
+
+        let mut auto_same_major = available_payload();
+        auto_same_major["current_version"] = serde_json::json!("0.23.4");
+        auto_same_major["latest_version"] = serde_json::json!("0.23.5");
+        super::super::enrich_notice_fields_with_policy(
+            &mut auto_same_major,
+            super::super::policy::UpdatePolicy::Auto,
+        );
+        assert_eq!(auto_same_major["policy"], "auto");
+        assert_eq!(auto_same_major["same_major"], true);
+        assert_eq!(auto_same_major["auto_eligible"], true);
+
+        let mut off_same_major = available_payload();
+        off_same_major["current_version"] = serde_json::json!("0.23.4");
+        off_same_major["latest_version"] = serde_json::json!("0.23.5");
+        super::super::enrich_notice_fields_with_policy(
+            &mut off_same_major,
+            super::super::policy::UpdatePolicy::Off,
+        );
+        assert_eq!(off_same_major["policy"], "off");
+        assert_eq!(off_same_major["same_major"], true);
+        assert_eq!(off_same_major["auto_eligible"], false);
+
+        let mut major_bump = available_payload();
+        major_bump["current_version"] = serde_json::json!("0.23.4");
+        major_bump["latest_version"] = serde_json::json!("1.0.0");
+        super::super::enrich_notice_fields_with_policy(
+            &mut major_bump,
+            super::super::policy::UpdatePolicy::Auto,
+        );
+        assert_eq!(major_bump["policy"], "auto");
+        assert_eq!(major_bump["same_major"], false);
+        assert_eq!(major_bump["auto_eligible"], false);
+        assert_eq!(major_bump["update_command"], "dccmcp update apply");
+        assert_eq!(major_bump["refreshes_skills"], true);
+    }
+
+    #[test]
+    fn ci_disable_and_off_policy_suppress_automatic_checks() {
+        use super::super::policy::UpdatePolicy;
+
+        assert!(is_update_check_disabled_with(|name| {
+            name == "DCC_MCP_DISABLE_UPDATE_CHECK"
+        }));
+        assert!(is_update_check_disabled_with(|name| {
+            name == "DCC_MCP_CLI_NO_UPDATE_CHECK"
+        }));
+        assert!(is_update_check_disabled_with(|name| {
+            name == "DCCMCP_NO_UPDATE_CHECK"
+        }));
+        assert!(!is_update_check_disabled_with(|_| false));
+
+        assert!(!automatic_checks_enabled_with(
+            true,
+            false,
+            UpdatePolicy::Ask,
+            true
+        ));
+        assert!(!automatic_checks_enabled_with(
+            false,
+            true,
+            UpdatePolicy::Ask,
+            true
+        ));
+        assert!(!automatic_checks_enabled_with(
+            false,
+            false,
+            UpdatePolicy::Off,
+            true
+        ));
+        assert!(automatic_checks_enabled_with(
+            false,
+            false,
+            UpdatePolicy::Ask,
+            true
+        ));
+        assert!(automatic_checks_enabled_with(
+            false,
+            false,
+            UpdatePolicy::Auto,
+            true
+        ));
     }
 }

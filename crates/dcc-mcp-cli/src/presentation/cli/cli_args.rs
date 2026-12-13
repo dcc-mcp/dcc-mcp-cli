@@ -439,9 +439,16 @@ pub(crate) enum Command {
     /// Check for and apply gateway-controlled binary updates.
     ///
     /// With no subcommand this performs the full update (check, download,
-    /// stage) in one step. `update apply` and its `--yes` flag remain
-    /// accepted for backward compatibility.
+    /// stage) in one step. `update apply`, `--check`, `--apply`, and `--yes`
+    /// remain accepted for backward compatibility.
+    #[command(args_conflicts_with_subcommands = true)]
     Update {
+        /// Check whether a newer version is available (alias for `update check`).
+        #[arg(long, conflicts_with = "apply")]
+        check: bool,
+        /// Download the latest CLI version and stage it for the next launch (alias for `update apply`).
+        #[arg(long, conflicts_with = "check")]
+        apply: bool,
         #[command(subcommand)]
         action: Option<crate::presentation::update_cmd::UpdateAction>,
     },
