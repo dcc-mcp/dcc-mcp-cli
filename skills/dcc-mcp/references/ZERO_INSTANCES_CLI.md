@@ -28,17 +28,24 @@ Before any setup step, confirm:
 | Check | Meaning | Next step |
 |-------|---------|-----------|
 | `dccmcp doctor` reports local profile, registry path, zero local inventory, and server binary diagnostics | Confirms which local state the CLI is reading before adapter setup | Use the reported registry path when checking sidecar/server logs |
-| `dccmcp list` returns `total == 0` in local mode | The loopback gateway was ensured, but no local DCC sidecar/server is registered in the FileRegistry | Start a DCC adapter |
+| `dccmcp list` returns `total == 0` in local mode | The selected registry has no live adapter rows | Check the task's existing DCC process and document, then diagnose adapter registration on that host |
 | `dccmcp list --gateway <name>` fails | Remote gateway profile is unreachable; remote gateways cannot be auto-started | Inspect the selected profile and remote gateway URL before adapter setup |
 | `dccmcp health` fails | CLI auto-ensure could not start or reach the local loopback gateway | Inspect structured CLI output before endpoint/admin/update workflows |
 
 Local `dccmcp list` first ensures the machine-wide loopback gateway, then
-reads the FileRegistry directly. In the built-in `local` profile, `search`,
-`describe`, `load-skill`, `call`, `wait-ready`, and guarded `stop-instance` use
-the registered DCC instance's own MCP/readyz/safe-stop endpoints after the same
-gateway lifecycle check. Endpoint/admin/update workflows also auto-ensure a
+reads the FileRegistry directly. In the built-in `local` profile, `call` and
+`load-skill` route through the local gateway by default (with bounded direct
+MCP fallback) and `call --batch` routes through the local gateway only (no
+direct MCP fallback), while `search`, `describe`, `wait-ready`, and guarded
+`stop-instance` use the registered DCC instance's own MCP/readyz/safe-stop endpoints
+after the same gateway lifecycle check. Endpoint/admin/update workflows also auto-ensure a
 machine-wide gateway daemon when they target loopback HTTP.
 Per-DCC adapters register themselves through their own sidecar/server runtime.
+For a continuing task, retain its original gateway, project, instance and
+document binding. For an authorized UI task, renew access to the same verified
+native window and take a fresh observation. An ordinary progress check,
+transport reconnect or new agent does not require launching another host.
+When no binding can be proven, report the available candidates before any edit.
 The legacy first-wins election is only for explicit
 `dcc-mcp-server auto --legacy-gateway-election` setups.
 

@@ -59,6 +59,12 @@ def test_rendered_manifest_set_has_the_three_expected_files() -> None:
     assert sorted(rendered) == sorted([f"{prefix}.yaml", f"{prefix}.installer.yaml", f"{prefix}.locale.en-US.yaml"])
 
 
+def test_display_names_match_the_windows_product() -> None:
+    locale = next(text for path, text in manifests(release_payload()).items() if path.endswith(".locale.en-US.yaml"))
+    assert "Publisher: DCC-MCP\n" in locale
+    assert "PackageName: DCC-MCP CLI\n" in locale
+
+
 def test_installer_manifest_pins_the_windows_zip_and_its_nested_exe() -> None:
     text = installer_text(release_payload())
 
@@ -178,7 +184,7 @@ def test_manifests_are_valid_yaml_with_the_expected_identity() -> None:
 
 
 def test_scalars_that_would_be_ambiguous_in_yaml_are_quoted() -> None:
-    assert winget._scalar("DCC MCP CLI") == "DCC MCP CLI"
+    assert winget._scalar("DCC-MCP CLI") == "DCC-MCP CLI"
     assert winget._scalar("true") == json.dumps("true")
     assert winget._scalar("a: b") == json.dumps("a: b")
     assert winget._scalar("- item") == json.dumps("- item")
