@@ -146,6 +146,25 @@ fn only_valid_other_commands_return_legacy_fallback() {
             .unwrap()
             .is_none()
     );
+    assert!(
+        parse(&["dcc-mcp-cli", "update", "skills", "--apply"])
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        parse(&["dcc-mcp-cli", "update", "skills"])
+            .unwrap()
+            .unwrap()
+            .0,
+        ReadOnlyCommand::SkillsCheck(_)
+    ));
+    assert!(matches!(
+        parse(&["dcc-mcp-cli", "update", "skills", "--check"])
+            .unwrap()
+            .unwrap()
+            .0,
+        ReadOnlyCommand::SkillsCheck(_)
+    ));
     assert!(parse(&["dcc-mcp-cli", "health"]).unwrap().is_none());
     assert!(parse(&["dcc-mcp-cli", "health", "--invalid"]).is_err());
 }

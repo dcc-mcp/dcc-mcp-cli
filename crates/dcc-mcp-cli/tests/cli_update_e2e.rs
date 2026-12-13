@@ -82,6 +82,30 @@ exit 17
     }
 }
 
+/// Build a CLI command with every user-level data, config, and skill root
+/// isolated inside `root` / `home`, so tests never read or mutate real
+/// developer directories (`HOME`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`,
+/// `XDG_CONFIG_HOME`, etc.).
+fn isolated_cli_command(root: &std::path::Path, home: &std::path::Path) -> std::process::Command {
+    let appdata = root.join("appdata");
+    let xdg_data = root.join("xdg-data");
+    let xdg_config = root.join("xdg-config");
+    let codex_home = root.join("codex-home");
+    let claude_dir = root.join("claude-config");
+    let mut cmd = cli_command();
+    cmd.env("LOCALAPPDATA", &appdata)
+        .env("APPDATA", &appdata)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("CODEX_HOME", &codex_home)
+        .env("CLAUDE_CONFIG_DIR", &claude_dir)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("DCC_MCP_SKILL_SYNC_HOME", home)
+        .env("DCC_MCP_UPDATE_POLICY_PATH", root.join("policy.json"));
+    cmd
+}
+
 /// Run an update command with every per-user data directory redirected into a
 /// throwaway `TempDir`, so a successful download + stage cannot write a pending
 /// update into the developer's real installation.
@@ -90,8 +114,6 @@ fn run_staged_update(
     data: &TempDir,
     action_args: &[&str],
 ) -> std::process::Output {
-    let appdata = data.path().join("appdata");
-    let xdg_data = data.path().join("xdg-data");
     let home = data.path().join("home");
     let mut args = vec![
         "--no-auto-gateway",
@@ -102,21 +124,11 @@ fn run_staged_update(
         "json",
     ];
     args.extend_from_slice(action_args);
-    cli_command()
+    isolated_cli_command(data.path(), &home)
         .args(&args)
         .env(
             "DCC_MCP_CLI_UPDATE_MANIFEST_URL",
             format!("{}/cli-manifest.json", fixture.base_url),
-        )
-        .env("LOCALAPPDATA", &appdata)
-        .env("APPDATA", &appdata)
-        .env("XDG_DATA_HOME", &xdg_data)
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .env("DCC_MCP_SKILL_SYNC_HOME", &home)
-        .env(
-            "DCC_MCP_UPDATE_POLICY_PATH",
-            data.path().join("policy.json"),
         )
         .output()
         .unwrap()
@@ -157,6 +169,12 @@ fn update_check_supports_server_binary_versions() {
         false
     );
     assert_eq!(update["update_policy"]["running_server_restarted"], false);
+    assert_eq!(update["refreshes_skills"], false);
+    assert_eq!(update["auto_eligible"], false);
+    assert_eq!(
+        update["update_command"],
+        "dccmcp update apply --binary dcc-mcp-server"
+    );
 }
 
 #[test]
@@ -199,6 +217,9 @@ fn update_check_advertises_the_one_command_update_policy() {
     );
     assert_eq!(update["update_policy"]["staged_for_next_launch"], true);
     assert_eq!(update["update_policy"]["running_server_restarted"], false);
+    assert_eq!(update["refreshes_skills"], true);
+    assert_eq!(update["auto_eligible"], false);
+    assert_eq!(update["update_command"], "dccmcp update apply");
 }
 
 #[test]
@@ -359,6 +380,9 @@ fn update_apply_surfaces_check_failures_without_downloading() {
     assert_eq!(update["skills_refreshed"], 0);
     assert_eq!(update["reload_required"], false);
     assert_eq!(update["update_policy"]["running_server_restarted"], false);
+    assert_eq!(update["refreshes_skills"], true);
+    assert_eq!(update["auto_eligible"], false);
+    assert_eq!(update["update_command"], "dccmcp update apply");
 }
 
 #[test]
@@ -725,8 +749,9 @@ fn update_skills_check_and_apply_refreshes_owned_skills_via_cli() {
         });
     });
 
-    let home = TempDir::new().unwrap();
-    let skill_dir = home.path().join(".agents/skills/dcc-mcp");
+    let sandbox = TempDir::new().unwrap();
+    let home = sandbox.path().join("home");
+    let skill_dir = home.join(".agents/skills/dcc-mcp");
     std::fs::create_dir_all(&skill_dir).unwrap();
     std::fs::write(
         skill_dir.join("SKILL.md"),
@@ -734,10 +759,9 @@ fn update_skills_check_and_apply_refreshes_owned_skills_via_cli() {
     )
     .unwrap();
 
-    let check = cli_command()
+    let check = isolated_cli_command(sandbox.path(), &home)
         .args(["--output", "json", "update", "skills", "--check"])
         .env("DCC_MCP_SKILL_SYNC_BASE_URL", &base)
-        .env("DCC_MCP_SKILL_SYNC_HOME", home.path())
         .output()
         .unwrap();
     assert!(
@@ -750,10 +774,9 @@ fn update_skills_check_and_apply_refreshes_owned_skills_via_cli() {
     assert_eq!(check_json["skills_outdated"], 1);
     assert_eq!(check_json["reload_required"], false);
 
-    let apply = cli_command()
+    let apply = isolated_cli_command(sandbox.path(), &home)
         .args(["--output", "json", "update", "skills", "--apply"])
         .env("DCC_MCP_SKILL_SYNC_BASE_URL", &base)
-        .env("DCC_MCP_SKILL_SYNC_HOME", home.path())
         .output()
         .unwrap();
     assert!(
@@ -780,8 +803,6 @@ fn update_skills_check_and_apply_refreshes_owned_skills_via_cli() {
 fn staged_cli_update_surfaces_offline_skill_refresh_failure_without_failing_binary_stage() {
     let fixture = spawn_downloadable_update_fixture();
     let data = TempDir::new().unwrap();
-    let appdata = data.path().join("appdata");
-    let xdg_data = data.path().join("xdg-data");
     let home = data.path().join("home");
     let skill_dir = home.join(".agents/skills/dcc-mcp");
     std::fs::create_dir_all(&skill_dir).unwrap();
@@ -791,7 +812,7 @@ fn staged_cli_update_surfaces_offline_skill_refresh_failure_without_failing_bina
     )
     .unwrap();
     let dead_port = unused_loopback_port();
-    let output = cli_command()
+    let output = isolated_cli_command(data.path(), &home)
         .args([
             "--no-auto-gateway",
             "--no-update-maintenance",
@@ -810,16 +831,6 @@ fn staged_cli_update_surfaces_offline_skill_refresh_failure_without_failing_bina
             "DCC_MCP_SKILL_SYNC_BASE_URL",
             format!("http://127.0.0.1:{dead_port}/dcc-mcp/dcc-mcp-agent-plugins"),
         )
-        .env("DCC_MCP_SKILL_SYNC_HOME", &home)
-        .env(
-            "DCC_MCP_UPDATE_POLICY_PATH",
-            data.path().join("policy.json"),
-        )
-        .env("LOCALAPPDATA", &appdata)
-        .env("APPDATA", &appdata)
-        .env("XDG_DATA_HOME", &xdg_data)
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
         .output()
         .unwrap();
 
@@ -842,7 +853,7 @@ fn update_flag_aliases_match_subcommands_and_reject_conflicts() {
     let data = TempDir::new().unwrap();
     let home = data.path().join("home");
 
-    let check_alias = cli_command()
+    let check_alias = isolated_cli_command(data.path(), &home)
         .args([
             "--no-auto-gateway",
             "--no-update-maintenance",
@@ -856,10 +867,6 @@ fn update_flag_aliases_match_subcommands_and_reject_conflicts() {
         .env(
             "DCC_MCP_CLI_UPDATE_MANIFEST_URL",
             format!("{}/cli-manifest.json", fixture.base_url),
-        )
-        .env(
-            "DCC_MCP_UPDATE_POLICY_PATH",
-            data.path().join("policy.json"),
         )
         .output()
         .unwrap();
@@ -907,9 +914,8 @@ fn update_flag_aliases_match_subcommands_and_reject_conflicts() {
         vec!["update", "--check", "policy"],
         vec!["update", "--apply", "inspect"],
     ] {
-        let out = cli_command()
+        let out = isolated_cli_command(data.path(), &home)
             .args(&bad_args)
-            .env("DCC_MCP_SKILL_SYNC_HOME", &home)
             .output()
             .unwrap();
         assert_eq!(

@@ -87,10 +87,7 @@ pub fn load_record() -> Option<PolicyRecord> {
 }
 
 pub fn load_record_at(path: &Path) -> Option<PolicyRecord> {
-    let file = std::fs::File::open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
+    let file = open_regular_nonblocking(path)?;
     let mut bytes = Vec::new();
     file.take(MAX_POLICY_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -103,6 +100,25 @@ pub fn load_record_at(path: &Path) -> Option<PolicyRecord> {
         return None;
     }
     Some(record)
+}
+
+fn open_regular_nonblocking(path: &Path) -> Option<std::fs::File> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .ok()?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path).ok()?;
+
+    if !file.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
+    Some(file)
 }
 
 pub fn load_policy() -> UpdatePolicy {
@@ -172,7 +188,9 @@ pub fn parse_semver(raw: &str) -> Option<Version> {
 /// Same-major guard for automatic updates: strictly newer, identical major,
 /// and non-prerelease.
 pub fn is_auto_eligible(current: &Version, latest: &Version) -> bool {
-    latest > current && latest.major == current.major && latest.pre.is_empty()
+    latest.cmp_precedence(current) == std::cmp::Ordering::Greater
+        && latest.major == current.major
+        && latest.pre.is_empty()
 }
 
 pub fn is_auto_eligible_versions(current: &str, latest: &str) -> bool {
@@ -260,6 +278,11 @@ mod tests {
         assert!(!is_auto_eligible(&v("0.23.4"), &v("1.0.0")));
         assert!(!is_auto_eligible(&v("1.2.3"), &v("2.0.0")));
         assert!(!is_auto_eligible(&v("0.23.4"), &v("0.23.5-rc.1")));
+        assert!(!is_auto_eligible(&v("1.20.0"), &v("1.20.0+build.1")));
+        assert!(!is_auto_eligible(
+            &v("1.20.0+build.1"),
+            &v("1.20.0+build.2")
+        ));
 
         assert!(is_auto_eligible_versions("v0.23.4", "v0.23.5"));
         assert!(!is_auto_eligible_versions("0.23.4", "1.0.0"));

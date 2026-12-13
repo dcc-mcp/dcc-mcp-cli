@@ -171,6 +171,13 @@ pub struct InstalledSkillCandidate {
 struct RootDiscovery {
     roots_scanned: usize,
     skill_dirs: Vec<PathBuf>,
+    external_symlinks: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArchiveFormat {
+    Zip,
+    Tgz,
 }
 
 pub fn official_homepage_for_slug(slug: &str) -> String {
@@ -241,6 +248,22 @@ pub async fn sync_skills_in_roots(
     roots: &[PathBuf],
     mode: SkillSyncMode,
 ) -> anyhow::Result<SkillSyncReport> {
+    sync_skills_with_swapper(base_url, allow_loopback, roots, mode, |target, source| {
+        replace_dir_transactional(target, source)
+    })
+    .await
+}
+
+async fn sync_skills_with_swapper<F>(
+    base_url: &Url,
+    allow_loopback: bool,
+    roots: &[PathBuf],
+    mode: SkillSyncMode,
+    mut swapper: F,
+) -> anyhow::Result<SkillSyncReport>
+where
+    F: FnMut(&Path, &Path) -> anyhow::Result<()>,
+{
     validate_official_base_url(base_url, allow_loopback)?;
 
     let client = reqwest::Client::builder()
@@ -257,62 +280,25 @@ pub async fn sync_skills_in_roots(
 
     let mut owned = Vec::new();
     let mut skipped = Vec::new();
-    let mut outdated = Vec::new();
 
-    for dir in &discovery.skill_dirs {
-        match inspect_installed_skill(dir) {
-            Ok(Some(candidate)) => {
-                let installed_ver = candidate.frontmatter.version.as_ref().expect("checked");
-                if installed_ver < &release_version {
-                    outdated.push(SkillRefreshItem {
-                        name: candidate.frontmatter.name.clone(),
-                        path: dir.to_string_lossy().into_owned(),
-                        previous_version: installed_ver.to_string(),
-                        new_version: release_version.to_string(),
-                    });
-                    owned.push(candidate);
-                } else {
-                    skipped.push(SkillSkippedItem {
-                        name: candidate.frontmatter.name,
-                        path: dir.to_string_lossy().into_owned(),
-                        reason: "up_to_date".into(),
-                    });
-                }
-            }
-            Ok(None) => {}
-            Err(skip) => skipped.push(skip),
+    for external in &discovery.external_symlinks {
+        if let Ok(fm) = parse_skill_frontmatter(&external.join("SKILL.md"))
+            && is_canonical_skill_slug(&fm.name)
+        {
+            skipped.push(SkillSkippedItem {
+                name: fm.name,
+                path: external.to_string_lossy().into_owned(),
+                reason: "outside_skill_roots".into(),
+            });
         }
     }
 
-    let skills_found = owned.len()
-        + skipped
-            .iter()
-            .filter(|item| item.reason == "up_to_date")
-            .count();
-
-    if mode == SkillSyncMode::Check {
-        let status = if outdated.is_empty() {
-            "up_to_date"
-        } else {
-            "updates_available"
-        };
-        return Ok(SkillSyncReport {
-            status: status.into(),
-            mode: mode.as_str().into(),
-            release_version: Some(release_version.to_string()),
-            release_tag: Some(release_tag),
-            release_url: Some(release_url.to_string()),
-            sha256_verified: false,
-            roots_scanned: discovery.roots_scanned,
-            skills_found,
-            skills_outdated: outdated.len(),
-            skills_refreshed: 0,
-            reload_required: false,
-            outdated,
-            refreshed: Vec::new(),
-            skipped,
-            error: None,
-        });
+    for dir in &discovery.skill_dirs {
+        match inspect_installed_skill(dir) {
+            Ok(Some(candidate)) => owned.push(candidate),
+            Ok(None) => {}
+            Err(skip) => skipped.push(skip),
+        }
     }
 
     if owned.is_empty() {
@@ -324,7 +310,7 @@ pub async fn sync_skills_in_roots(
             release_url: Some(release_url.to_string()),
             sha256_verified: false,
             roots_scanned: discovery.roots_scanned,
-            skills_found,
+            skills_found: 0,
             skills_outdated: 0,
             skills_refreshed: 0,
             reload_required: false,
@@ -335,30 +321,35 @@ pub async fn sync_skills_in_roots(
         });
     }
 
-    let asset_name = format!("dcc-mcp-agent-plugin-{release_version}.zip");
     let download_base = join_repo_path(base_url, &format!("releases/download/{release_tag}"))?;
     let sums_url = join_repo_path(&download_base, "SHA256SUMS")?;
-    let zip_url = join_repo_path(&download_base, &asset_name)?;
 
     let sums_bytes =
         download_verified_bytes(&client, &sums_url, MAX_SHA256SUMS_BYTES, allow_loopback)
             .await
             .context("download official SHA256SUMS")?;
     let sums_text = std::str::from_utf8(&sums_bytes).context("decode SHA256SUMS as UTF-8")?;
-    let expected_sha256 = parse_sha256sums_for_asset(sums_text, &asset_name)?;
+    let (asset_name, expected_sha256, format) = select_release_asset(sums_text, &release_version)?;
+    let asset_url = join_repo_path(&download_base, &asset_name)?;
 
-    let zip_bytes =
-        download_verified_bytes(&client, &zip_url, MAX_PLUGIN_ZIP_BYTES, allow_loopback)
+    let archive_bytes =
+        download_verified_bytes(&client, &asset_url, MAX_PLUGIN_ZIP_BYTES, allow_loopback)
             .await
             .with_context(|| format!("download {asset_name}"))?;
-    verify_bytes_sha256(&zip_bytes, &expected_sha256)?;
+    verify_bytes_sha256(&archive_bytes, &expected_sha256)?;
 
     let unpacked = tempfile::tempdir().context("create temp dir for skill archive")?;
-    unpack_verified_zip(&zip_bytes, unpacked.path())?;
+    match format {
+        ArchiveFormat::Zip => unpack_verified_zip(&archive_bytes, unpacked.path())?,
+        ArchiveFormat::Tgz => unpack_verified_tgz(&archive_bytes, unpacked.path())?,
+    }
     let archive_skills_root = locate_archive_skills_root(unpacked.path())?;
 
+    let skills_found = owned.len();
+    let mut outdated = Vec::new();
     let mut refreshed = Vec::new();
-    let mut actual_outdated = Vec::new();
+    let mut partial_error: Option<String> = None;
+
     for candidate in owned {
         let slug = &candidate.frontmatter.name;
         let source_dir = archive_skills_root.join(slug);
@@ -370,12 +361,19 @@ pub async fn sync_skills_in_roots(
             });
             continue;
         }
-        let source_fm = parse_skill_frontmatter(&source_dir.join("SKILL.md"))?;
+        let source_fm = match parse_skill_frontmatter(&source_dir.join("SKILL.md")) {
+            Ok(fm) => fm,
+            Err(err) => {
+                partial_error = Some(err.to_string());
+                break;
+            }
+        };
         if source_fm.name != *slug {
-            anyhow::bail!(
+            partial_error = Some(format!(
                 "release archive skill `{slug}` frontmatter name mismatch: `{}`",
                 source_fm.name
-            );
+            ));
+            break;
         }
         let target_ver = source_fm
             .version
@@ -390,24 +388,39 @@ pub async fn sync_skills_in_roots(
             });
             continue;
         }
-        actual_outdated.push(SkillRefreshItem {
+
+        let item = SkillRefreshItem {
             name: slug.clone(),
             path: candidate.dir.to_string_lossy().into_owned(),
             previous_version: prev_ver.to_string(),
             new_version: target_ver.to_string(),
-        });
-        replace_dir_transactional(&candidate.dir, &source_dir)?;
-        refreshed.push(SkillRefreshItem {
-            name: slug.clone(),
-            path: candidate.dir.to_string_lossy().into_owned(),
-            previous_version: prev_ver.to_string(),
-            new_version: target_ver.to_string(),
-        });
+        };
+        outdated.push(item.clone());
+
+        if mode == SkillSyncMode::Apply {
+            if let Err(err) = swapper(&candidate.dir, &source_dir) {
+                partial_error = Some(err.to_string());
+                break;
+            }
+            refreshed.push(item);
+        }
     }
 
     let skills_refreshed = refreshed.len();
     let reload_required = skills_refreshed > 0;
-    let status = if reload_required {
+    let status = if partial_error.is_some() {
+        if reload_required {
+            "partial_failure"
+        } else {
+            "failed"
+        }
+    } else if mode == SkillSyncMode::Check {
+        if outdated.is_empty() {
+            "up_to_date"
+        } else {
+            "updates_available"
+        }
+    } else if reload_required {
         "refreshed"
     } else {
         "up_to_date"
@@ -422,13 +435,13 @@ pub async fn sync_skills_in_roots(
         sha256_verified: true,
         roots_scanned: discovery.roots_scanned,
         skills_found,
-        skills_outdated: actual_outdated.len(),
+        skills_outdated: outdated.len(),
         skills_refreshed,
         reload_required,
-        outdated: actual_outdated,
+        outdated,
         refreshed,
         skipped,
-        error: None,
+        error: partial_error,
     })
 }
 
@@ -603,6 +616,14 @@ pub fn parse_sha256sums_for_asset(
     sha256sums_text: &str,
     asset_name: &str,
 ) -> anyhow::Result<Sha256Digest> {
+    parse_sha256sums_for_asset_opt(sha256sums_text, asset_name)?
+        .with_context(|| format!("missing SHA256SUMS entry for {asset_name}"))
+}
+
+fn parse_sha256sums_for_asset_opt(
+    sha256sums_text: &str,
+    asset_name: &str,
+) -> anyhow::Result<Option<Sha256Digest>> {
     let mut matched: Option<Sha256Digest> = None;
     for raw_line in sha256sums_text.lines() {
         let line = raw_line.trim();
@@ -627,7 +648,22 @@ pub fn parse_sha256sums_for_asset(
             }
         }
     }
-    matched.with_context(|| format!("missing SHA256SUMS entry for {asset_name}"))
+    Ok(matched)
+}
+
+fn select_release_asset(
+    sha256sums_text: &str,
+    version: &Version,
+) -> anyhow::Result<(String, Sha256Digest, ArchiveFormat)> {
+    let zip_name = format!("dcc-mcp-agent-plugin-{version}.zip");
+    if let Some(digest) = parse_sha256sums_for_asset_opt(sha256sums_text, &zip_name)? {
+        return Ok((zip_name, digest, ArchiveFormat::Zip));
+    }
+    let tgz_name = format!("dcc-mcp-skills-{version}.tgz");
+    if let Some(digest) = parse_sha256sums_for_asset_opt(sha256sums_text, &tgz_name)? {
+        return Ok((tgz_name, digest, ArchiveFormat::Tgz));
+    }
+    anyhow::bail!("missing SHA256SUMS entry for {zip_name} or {tgz_name}")
 }
 
 fn split_checksum_line(line: &str) -> Option<(&str, &str)> {
@@ -706,7 +742,78 @@ pub fn unpack_verified_zip(zip_bytes: &[u8], dest_dir: &Path) -> anyhow::Result<
     Ok(())
 }
 
+pub fn unpack_verified_tgz(tgz_bytes: &[u8], dest_dir: &Path) -> anyhow::Result<()> {
+    let decoder = flate2::read::GzDecoder::new(std::io::Cursor::new(tgz_bytes));
+    let mut archive = tar::Archive::new(decoder);
+    let mut entry_count = 0_usize;
+    let mut total_uncompressed: u64 = 0;
+
+    for entry_result in archive.entries().context("open skill tgz archive")? {
+        entry_count += 1;
+        if entry_count > MAX_ZIP_ENTRIES {
+            anyhow::bail!("skill tgz archive exceeds {MAX_ZIP_ENTRIES}-entry safety limit");
+        }
+        let mut entry = entry_result?;
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_symlink() || entry_type.is_hard_link() {
+            anyhow::bail!(
+                "link entry rejected in skill tgz archive: {}",
+                entry.path()?.display()
+            );
+        }
+        if !entry_type.is_file() && !entry_type.is_dir() {
+            anyhow::bail!(
+                "unsupported entry type rejected in skill tgz archive: {}",
+                entry.path()?.display()
+            );
+        }
+
+        let raw_path = entry.path()?.into_owned();
+        let raw_str = raw_path
+            .to_str()
+            .context("non-UTF-8 path rejected in skill tgz archive")?
+            .to_owned();
+        let rel_path = safe_archive_relative_path(&raw_str, Some(raw_path))?;
+        let target_path = dest_dir.join(&rel_path);
+
+        if entry_type.is_dir() {
+            std::fs::create_dir_all(&target_path)?;
+            continue;
+        }
+
+        if entry.header().size()? > MAX_ZIP_ENTRY_BYTES {
+            anyhow::bail!("tgz entry {raw_str} exceeds {MAX_ZIP_ENTRY_BYTES}-byte safety limit");
+        }
+
+        if let Some(parent) = target_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut out = std::fs::File::create(&target_path)?;
+        let mut limited = (&mut entry).take(MAX_ZIP_ENTRY_BYTES + 1);
+        let copied = std::io::copy(&mut limited, &mut out)?;
+        if copied > MAX_ZIP_ENTRY_BYTES {
+            anyhow::bail!(
+                "tgz entry {raw_str} expanded past {MAX_ZIP_ENTRY_BYTES}-byte safety limit"
+            );
+        }
+        total_uncompressed = total_uncompressed.saturating_add(copied);
+        if total_uncompressed > MAX_TOTAL_UNCOMPRESSED_BYTES {
+            anyhow::bail!(
+                "skill archive uncompressed total exceeds {MAX_TOTAL_UNCOMPRESSED_BYTES}-byte limit"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn safe_zip_relative_path(raw_name: &str, enclosed: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+    safe_archive_relative_path(raw_name, enclosed)
+}
+
+fn safe_archive_relative_path(
+    raw_name: &str,
+    enclosed: Option<PathBuf>,
+) -> anyhow::Result<PathBuf> {
     if raw_name.contains('\0')
         || raw_name.starts_with('/')
         || raw_name.starts_with('\\')
@@ -727,15 +834,13 @@ fn safe_zip_relative_path(raw_name: &str, enclosed: Option<PathBuf>) -> anyhow::
 }
 
 fn locate_archive_skills_root(unpacked: &Path) -> anyhow::Result<PathBuf> {
-    let preferred = unpacked.join("dcc-mcp").join("skills");
-    if preferred.is_dir() {
-        return Ok(preferred);
+    for rel in ["dcc-mcp/skills", "package/skills", "skills"] {
+        let candidate = unpacked.join(rel);
+        if candidate.is_dir() {
+            return Ok(candidate);
+        }
     }
-    let fallback = unpacked.join("skills");
-    if fallback.is_dir() {
-        return Ok(fallback);
-    }
-    anyhow::bail!("unpacked skill archive missing `dcc-mcp/skills` directory")
+    anyhow::bail!("unpacked skill archive missing `dcc-mcp/skills` or `package/skills` directory")
 }
 
 pub fn default_skill_roots() -> Vec<PathBuf> {
@@ -801,6 +906,7 @@ fn non_empty_env_path(name: &str) -> Option<PathBuf> {
 fn discover_unique_skill_dirs(roots: &[PathBuf]) -> RootDiscovery {
     let mut canonical_roots = BTreeSet::new();
     let mut canonical_skill_dirs = BTreeSet::new();
+    let mut external_symlinks = BTreeSet::new();
 
     for root in roots {
         if !root.is_dir() {
@@ -808,6 +914,12 @@ fn discover_unique_skill_dirs(roots: &[PathBuf]) -> RootDiscovery {
         }
         if let Ok(canon_root) = std::fs::canonicalize(root) {
             canonical_roots.insert(canon_root);
+        }
+    }
+
+    for root in roots {
+        if !root.is_dir() {
+            continue;
         }
         let Ok(entries) = std::fs::read_dir(root) else {
             continue;
@@ -820,7 +932,14 @@ fn discover_unique_skill_dirs(roots: &[PathBuf]) -> RootDiscovery {
             if let Ok(canonical) = std::fs::canonicalize(&path)
                 && canonical.is_dir()
             {
-                canonical_skill_dirs.insert(canonical);
+                let contained = canonical_roots.iter().any(|canon_root| {
+                    canonical != *canon_root && canonical.starts_with(canon_root)
+                });
+                if contained {
+                    canonical_skill_dirs.insert(canonical);
+                } else {
+                    external_symlinks.insert(canonical);
+                }
             }
         }
     }
@@ -828,6 +947,7 @@ fn discover_unique_skill_dirs(roots: &[PathBuf]) -> RootDiscovery {
     RootDiscovery {
         roots_scanned: canonical_roots.len(),
         skill_dirs: canonical_skill_dirs.into_iter().collect(),
+        external_symlinks: external_symlinks.into_iter().collect(),
     }
 }
 
@@ -983,14 +1103,22 @@ where
     }
 
     if let Err(err) = promote(&staging_dir, target_dir) {
-        let _ = std::fs::rename(&backup_dir, target_dir);
         let _ = std::fs::remove_dir_all(&staging_dir);
-        return Err(err).with_context(|| {
-            format!(
-                "promote updated skill {} (rolled back to previous version)",
-                target_dir.display()
-            )
-        });
+        return match std::fs::rename(&backup_dir, target_dir) {
+            Ok(()) => Err(err).with_context(|| {
+                format!(
+                    "promote updated skill {} (rolled back to previous version)",
+                    target_dir.display()
+                )
+            }),
+            Err(restore_err) => Err(err).with_context(|| {
+                format!(
+                    "promote updated skill {} failed AND rollback restore failed ({restore_err}); previous version retained at {}",
+                    target_dir.display(),
+                    backup_dir.display()
+                )
+            }),
+        };
     }
 
     let _ = std::fs::remove_dir_all(&backup_dir);
@@ -1350,5 +1478,334 @@ mod tests {
 
         let _ = tx.send(());
         let _ = server.await;
+    }
+
+    fn build_tgz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        {
+            let mut builder = tar::Builder::new(&mut gz);
+            for (name, content) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(content.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder.append_data(&mut header, *name, *content).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        gz.finish().unwrap()
+    }
+
+    #[tokio::test]
+    async fn tgz_fallback_and_per_skill_version_alignment_work_together() {
+        use axum::{Router, response::Redirect, routing::get};
+        use tokio::sync::oneshot;
+
+        // Release tag is v0.19.141, while archive copy of dcc-mcp stays at 0.19.140
+        // and dcc-cua is bumped to 0.19.141 inside package/skills/.
+        let tgz_bytes = build_tgz(&[
+            (
+                "package/skills/dcc-mcp/SKILL.md",
+                skill_md(
+                    "dcc-mcp",
+                    Some(&official_homepage_for_slug("dcc-mcp")),
+                    "0.19.140",
+                )
+                .as_bytes(),
+            ),
+            (
+                "package/skills/dcc-cua/SKILL.md",
+                skill_md(
+                    "dcc-cua",
+                    Some(&official_homepage_for_slug("dcc-cua")),
+                    "0.19.141",
+                )
+                .as_bytes(),
+            ),
+        ]);
+        let sha = hex::encode(Sha256::digest(&tgz_bytes));
+        let sums = format!("{sha}  dcc-mcp-skills-0.19.141.tgz\n");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{addr}/dcc-mcp/dcc-mcp-agent-plugins");
+        let redirect_target = format!("{base}/releases/tag/v0.19.141");
+        let app = Router::new()
+            .route(
+                "/dcc-mcp/dcc-mcp-agent-plugins/releases/latest",
+                get(move || async move { Redirect::temporary(&redirect_target) }),
+            )
+            .route(
+                "/dcc-mcp/dcc-mcp-agent-plugins/releases/download/v0.19.141/SHA256SUMS",
+                get(move || async move { sums.clone() }),
+            )
+            .route(
+                "/dcc-mcp/dcc-mcp-agent-plugins/releases/download/v0.19.141/dcc-mcp-skills-0.19.141.tgz",
+                get(move || async move { tgz_bytes.clone() }),
+            );
+
+        let (tx, rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await
+                .unwrap();
+        });
+
+        let home = tempfile::tempdir().unwrap();
+        let mcp_dir = home.path().join(".agents/skills/dcc-mcp");
+        let cua_dir = home.path().join(".agents/skills/dcc-cua");
+        std::fs::create_dir_all(&mcp_dir).unwrap();
+        std::fs::create_dir_all(&cua_dir).unwrap();
+        std::fs::write(
+            mcp_dir.join("SKILL.md"),
+            skill_md(
+                "dcc-mcp",
+                Some(&official_homepage_for_slug("dcc-mcp")),
+                "0.19.140",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            cua_dir.join("SKILL.md"),
+            skill_md(
+                "dcc-cua",
+                Some(&official_homepage_for_slug("dcc-cua")),
+                "0.19.140",
+            ),
+        )
+        .unwrap();
+
+        let roots = discover_skill_roots_for(Some(home.path()), None, None, None);
+        let base_url = Url::parse(&base).unwrap();
+
+        let check = sync_skills_in_roots(&base_url, true, &roots, SkillSyncMode::Check)
+            .await
+            .unwrap();
+        assert_eq!(check.status, "updates_available");
+        assert!(check.sha256_verified);
+        assert_eq!(check.skills_outdated, 1);
+        assert_eq!(check.outdated[0].name, "dcc-cua");
+
+        let applied = sync_skills_in_roots(&base_url, true, &roots, SkillSyncMode::Apply)
+            .await
+            .unwrap();
+        assert_eq!(applied.status, "refreshed");
+        assert_eq!(applied.skills_refreshed, 1);
+        assert_eq!(applied.refreshed[0].name, "dcc-cua");
+        assert!(applied.reload_required);
+
+        let _ = tx.send(());
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn partial_multi_skill_failure_preserves_committed_refreshes_and_reload_flag() {
+        use axum::{Router, response::Redirect, routing::get};
+        use tokio::sync::oneshot;
+
+        let zip_bytes = build_zip(&[
+            (
+                "dcc-mcp/skills/dcc-cua/SKILL.md",
+                skill_md(
+                    "dcc-cua",
+                    Some(&official_homepage_for_slug("dcc-cua")),
+                    "0.19.143",
+                )
+                .as_bytes(),
+            ),
+            (
+                "dcc-mcp/skills/dcc-mcp/SKILL.md",
+                skill_md(
+                    "dcc-mcp",
+                    Some(&official_homepage_for_slug("dcc-mcp")),
+                    "0.19.143",
+                )
+                .as_bytes(),
+            ),
+        ]);
+        let sha = hex::encode(Sha256::digest(&zip_bytes));
+        let sums = format!("{sha}  dcc-mcp-agent-plugin-0.19.143.zip\n");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{addr}/dcc-mcp/dcc-mcp-agent-plugins");
+        let redirect_target = format!("{base}/releases/tag/v0.19.143");
+        let app = Router::new()
+            .route(
+                "/dcc-mcp/dcc-mcp-agent-plugins/releases/latest",
+                get(move || async move { Redirect::temporary(&redirect_target) }),
+            )
+            .route(
+                "/dcc-mcp/dcc-mcp-agent-plugins/releases/download/v0.19.143/SHA256SUMS",
+                get(move || async move { sums.clone() }),
+            )
+            .route(
+                "/dcc-mcp/dcc-mcp-agent-plugins/releases/download/v0.19.143/dcc-mcp-agent-plugin-0.19.143.zip",
+                get(move || async move { zip_bytes.clone() }),
+            );
+
+        let (tx, rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await
+                .unwrap();
+        });
+
+        let home = tempfile::tempdir().unwrap();
+        let cua_dir = home.path().join(".agents/skills/dcc-cua");
+        let mcp_dir = home.path().join(".agents/skills/dcc-mcp");
+        std::fs::create_dir_all(&cua_dir).unwrap();
+        std::fs::create_dir_all(&mcp_dir).unwrap();
+        std::fs::write(
+            cua_dir.join("SKILL.md"),
+            skill_md(
+                "dcc-cua",
+                Some(&official_homepage_for_slug("dcc-cua")),
+                "0.19.140",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            mcp_dir.join("SKILL.md"),
+            skill_md(
+                "dcc-mcp",
+                Some(&official_homepage_for_slug("dcc-mcp")),
+                "0.19.140",
+            ),
+        )
+        .unwrap();
+
+        let roots = discover_skill_roots_for(Some(home.path()), None, None, None);
+        let base_url = Url::parse(&base).unwrap();
+        let mut calls = 0_usize;
+        let report = sync_skills_with_swapper(
+            &base_url,
+            true,
+            &roots,
+            SkillSyncMode::Apply,
+            |target, source| {
+                calls += 1;
+                if calls == 2 {
+                    anyhow::bail!("simulated failure on second skill");
+                }
+                replace_dir_transactional(target, source)
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.status, "partial_failure");
+        assert_eq!(report.skills_refreshed, 1);
+        assert_eq!(report.refreshed.len(), 1);
+        assert!(report.reload_required);
+        assert!(
+            report
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("simulated failure"))
+        );
+
+        let _ = tx.send(());
+        let _ = server.await;
+    }
+
+    #[test]
+    fn canonical_containment_skips_symlinks_resolving_outside_selected_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let root_a = temp.path().join("home/.agents/skills");
+        let root_b = temp.path().join("home/.claude/skills");
+        let outside = temp.path().join("external-repo/dcc-cua");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let inside = root_a.join("dcc-mcp");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::write(
+            inside.join("SKILL.md"),
+            skill_md(
+                "dcc-mcp",
+                Some(&official_homepage_for_slug("dcc-mcp")),
+                "0.19.140",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            outside.join("SKILL.md"),
+            skill_md(
+                "dcc-cua",
+                Some(&official_homepage_for_slug("dcc-cua")),
+                "0.19.140",
+            ),
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&inside, root_b.join("dcc-mcp")).unwrap();
+            std::os::unix::fs::symlink(&outside, root_b.join("dcc-cua")).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            // Junctions work on Windows without Developer Mode privileges.
+            let _ = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    root_b.join("dcc-mcp").to_str().unwrap(),
+                    inside.to_str().unwrap(),
+                ])
+                .output();
+            let _ = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    root_b.join("dcc-cua").to_str().unwrap(),
+                    outside.to_str().unwrap(),
+                ])
+                .output();
+        }
+
+        let discovery = discover_unique_skill_dirs(&[root_a, root_b]);
+        let canon_inside = std::fs::canonicalize(&inside).unwrap();
+        assert_eq!(discovery.skill_dirs, vec![canon_inside]);
+        if let Ok(canon_outside) = std::fs::canonicalize(&outside)
+            && !discovery.external_symlinks.is_empty()
+        {
+            assert!(discovery.external_symlinks.contains(&canon_outside));
+        }
+    }
+
+    #[test]
+    fn rollback_reports_backup_location_if_restore_also_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("dcc-mcp");
+        let source = temp.path().join("source-dcc-mcp");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(target.join("SKILL.md"), b"old version").unwrap();
+        std::fs::write(source.join("SKILL.md"), b"new version").unwrap();
+
+        let err = replace_dir_transactional_with_hook(&target, &source, |_, blocked_target| {
+            // Occupy target with a directory so rename(backup -> target) fails too.
+            std::fs::create_dir_all(blocked_target.join("blocker")).unwrap();
+            anyhow::bail!("simulated promotion failure")
+        })
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("rollback restore failed"), "{msg}");
+        assert!(msg.contains("previous version retained at"), "{msg}");
     }
 }

@@ -177,6 +177,12 @@ impl Args {
                     ),
                     ..
                 }
+        ) || matches!(
+            &args.command,
+            Command::Update {
+                action: Some(super::update_cmd::UpdateAction::Skills(skills)),
+                ..
+            } if !skills.apply
         ) {
             // A fixed-byte offline installation or a read-only version check
             // cannot apply an unrelated staged update, launch a gateway, or

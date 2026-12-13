@@ -302,18 +302,26 @@ fn run_policy(action: Option<PolicyAction>) -> anyhow::Result<UpdateCommandResul
     }
 }
 
-async fn run_skills(args: SkillsArgs) -> anyhow::Result<UpdateCommandResult> {
+pub(crate) async fn run_skills(args: SkillsArgs) -> anyhow::Result<UpdateCommandResult> {
     let mode = if args.apply {
         SkillSyncMode::Apply
     } else {
         SkillSyncMode::Check
     };
     match run_skill_sync(mode).await {
-        Ok(report) => Ok(UpdateCommandResult {
-            failed: false,
-            exit_code: ExitCode::Success,
-            value: serde_json::to_value(report)?,
-        }),
+        Ok(report) => {
+            let failed = report.error.is_some();
+            let exit_code = if failed {
+                ExitCode::Unavailable
+            } else {
+                ExitCode::Success
+            };
+            Ok(UpdateCommandResult {
+                failed,
+                exit_code,
+                value: serde_json::to_value(report)?,
+            })
+        }
         Err(err) => Ok(UpdateCommandResult {
             failed: true,
             exit_code: ExitCode::Unavailable,
