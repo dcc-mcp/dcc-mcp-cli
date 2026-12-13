@@ -420,9 +420,12 @@ pub async fn start_instance(request: StartInstanceRequest) -> anyhow::Result<Val
     operation.blocking_state = None;
     operation.pid = Some(pid);
     operation.touch();
-    // The index already names this operation. Replace just the reservation,
-    // atomically, so a failed record write leaves the reservation in place.
-    store.save_unbound(&operation)?;
+    // Re-claim the project binding while still holding the launch lock. An
+    // earlier request that timed out waiting for this very lock may have
+    // written its reservation after we persisted ours; committing the real
+    // owner here restores the index to the process we just spawned. A failed
+    // record write leaves the reservation in place for a retry to recover.
+    store.save(&operation)?;
     // The owner is now durable, so a concurrent identical request can observe
     // it. Registration and readiness may take seconds and must not serialize
     // unrelated progress behind this project lock.
@@ -443,7 +446,9 @@ pub async fn start_instance(request: StartInstanceRequest) -> anyhow::Result<Val
     let Some(entry) = registration.entry else {
         operation.blocking_state = Some(BlockingState::Timeout.as_str().to_string());
         operation.touch();
-        store.save(&operation)?;
+        // The launch lock is released; never rebind the index from here. A
+        // newer owner may have claimed it while we waited for registration.
+        store.save_unbound(&operation)?;
         let mut value = report.failure(
             LaunchStage::Registration,
             BlockingState::Timeout,
@@ -469,7 +474,8 @@ pub async fn start_instance(request: StartInstanceRequest) -> anyhow::Result<Val
 
     operation.instance_id = Some(entry.instance_id.to_string());
     operation.touch();
-    store.save(&operation)?;
+    // Post-lock write: persist the record only, without rebinding the index.
+    store.save_unbound(&operation)?;
 
     // ── Stage: readiness ────────────────────────────────────────────────────
     let mut readiness = None;
@@ -520,7 +526,8 @@ pub async fn start_instance(request: StartInstanceRequest) -> anyhow::Result<Val
 
     operation.blocking_state = Some(blocking.as_str().to_string());
     operation.touch();
-    store.save(&operation)?;
+    // Post-lock write: persist the record only, without rebinding the index.
+    store.save_unbound(&operation)?;
 
     Ok(report.terminal(
         &entry,

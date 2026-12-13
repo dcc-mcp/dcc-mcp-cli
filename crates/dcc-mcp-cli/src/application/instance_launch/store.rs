@@ -156,8 +156,11 @@ impl LifecycleStore {
         let _index_lock = self.lock_index()?;
         let mut index = self.read_index()?;
         let key = binding_key(&operation.dcc_type, &operation.project);
+        // Always persist the diagnostic record: the caller reports a launch
+        // failure, and a superseded request may currently own the index entry.
+        // Only the index removal is restricted to the op holding the binding.
+        self.save_record(operation)?;
         if index.operations.get(&key) == Some(&operation.operation_id) {
-            self.save_record(operation)?;
             index.operations.remove(&key);
             self.write_index(&index)?;
         }
@@ -303,6 +306,7 @@ pub fn binding_key(dcc_type: &str, project: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::start_instance::BlockingState;
     use std::sync::{Arc, Barrier};
     use std::thread;
 
@@ -423,6 +427,97 @@ mod tests {
         let store = LifecycleStore::new(dir.path());
 
         assert!(store.load("missing").unwrap().is_none());
+    }
+
+    /// A superseded launcher must still leave its definitive `launch_failed`
+    /// diagnostic on disk, even though another operation now owns the index.
+    #[test]
+    fn release_failed_launch_keeps_record_when_superseded() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LifecycleStore::new(dir.path());
+        let project = dir.path().join("MyProject");
+        let failed = operation("failed-op", "unity", &project);
+        store.save(&failed).unwrap();
+
+        // An earlier request writes its reservation after the failed launcher
+        // wrote its own, taking over the index binding.
+        let superseding = operation("superseding-op", "unity", &project);
+        store.save(&superseding).unwrap();
+
+        // The caller sets the diagnostic state before releasing the launch.
+        let mut failed_with_state = failed.clone();
+        failed_with_state.blocking_state = Some(BlockingState::LaunchFailed.as_str().to_owned());
+        store.release_failed_launch(&failed_with_state).unwrap();
+
+        // The failed launcher's diagnostic record is always persisted, even
+        // though the index now names a different operation.
+        assert_eq!(
+            store.load("failed-op").unwrap().unwrap().blocking_state,
+            failed_with_state.blocking_state
+        );
+
+        // Only the superseding operation remains the durable owner.
+        let owner = store.find_owned("unity", &project).unwrap().unwrap();
+        assert_eq!(owner.operation_id, "superseding-op");
+    }
+
+    /// Reproduces the late-timeout race: request A commits its owner, releases
+    /// the launch lock, and only then writes its registration-timeout state.
+    /// Meanwhile request B has taken over the binding and spawned a process.
+    /// A's terminal write must not rebind the index, or a third request would
+    /// see A's stale (dead) owner and spawn yet another host.
+    #[test]
+    fn late_timeout_write_does_not_rebind_a_newer_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LifecycleStore::new(dir.path());
+        let project = dir.path().join("MyProject");
+
+        // Request A wins first: reservation, pid commit, lock release.
+        let mut a = operation("op-a", "unity", &project);
+        a.launched = true;
+        a.owned = true;
+        a.pid = Some(111);
+        store.save(&a).unwrap();
+        assert_eq!(
+            store
+                .find_owned("unity", &project)
+                .unwrap()
+                .unwrap()
+                .operation_id,
+            "op-a"
+        );
+
+        // Request B takes over: its pid commit re-claims the binding.
+        let mut b = operation("op-b", "unity", &project);
+        b.launched = true;
+        b.owned = true;
+        b.pid = Some(222);
+        store.save(&b).unwrap();
+        assert_eq!(
+            store
+                .find_owned("unity", &project)
+                .unwrap()
+                .unwrap()
+                .operation_id,
+            "op-b"
+        );
+
+        // A's registration times out after B owns the binding. The caller's
+        // post-lock terminal write persists only the record, never the index.
+        a.blocking_state = Some(BlockingState::Timeout.as_str().to_owned());
+        store.save_unbound(&a).unwrap();
+
+        let owner = store.find_owned("unity", &project).unwrap().unwrap();
+        assert_eq!(
+            owner.operation_id, "op-b",
+            "A's late timeout record must not replace B's live owner"
+        );
+        assert_eq!(owner.pid, Some(222));
+        // A's diagnostic record is still durable for inspection.
+        assert_eq!(
+            store.load("op-a").unwrap().unwrap().blocking_state,
+            Some(BlockingState::Timeout.as_str().to_owned())
+        );
     }
 
     #[test]
