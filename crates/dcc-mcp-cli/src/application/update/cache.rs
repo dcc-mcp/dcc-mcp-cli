@@ -14,6 +14,8 @@ const CACHE_SCHEMA_VERSION: u8 = 1;
 const BACKGROUND_ENV: &str = "DCC_MCP_UPDATE_BACKGROUND";
 const CI_ENV: &str = "CI";
 const DISABLE_ENV: &str = "DCC_MCP_DISABLE_UPDATE_CHECK";
+const CLI_DISABLE_ENV: &str = "DCC_MCP_CLI_NO_UPDATE_CHECK";
+const DCCMCP_DISABLE_ENV: &str = "DCCMCP_NO_UPDATE_CHECK";
 const FORCE_ENV: &str = "DCC_MCP_FORCE_UPDATE_CHECK";
 const CACHE_DIR_ENV: &str = "DCC_MCP_UPDATE_CACHE_DIR";
 const JUST_APPLIED_ENV: &str = "DCC_MCP_UPDATE_JUST_APPLIED";
@@ -280,7 +282,11 @@ pub(super) fn is_ci_env() -> bool {
 }
 
 pub(super) fn is_update_check_disabled() -> bool {
-    env_truthy(DISABLE_ENV)
+    is_update_check_disabled_with(env_truthy)
+}
+
+fn is_update_check_disabled_with(is_set: impl Fn(&str) -> bool) -> bool {
+    is_set(DISABLE_ENV) || is_set(CLI_DISABLE_ENV) || is_set(DCCMCP_DISABLE_ENV)
 }
 
 fn automatic_checks_enabled() -> bool {
@@ -434,13 +440,35 @@ mod tests {
         );
         assert_eq!(same_major["policy"], "ask");
         assert_eq!(same_major["same_major"], true);
-        assert_eq!(same_major["auto_eligible"], true);
+        assert_eq!(same_major["auto_eligible"], false);
         assert_eq!(same_major["update_command"], "dccmcp update apply");
         assert_eq!(
             same_major["policy_command"],
             "dccmcp update policy set auto --yes"
         );
         assert_eq!(same_major["refreshes_skills"], true);
+
+        let mut auto_same_major = available_payload();
+        auto_same_major["current_version"] = serde_json::json!("0.23.4");
+        auto_same_major["latest_version"] = serde_json::json!("0.23.5");
+        super::super::enrich_notice_fields_with_policy(
+            &mut auto_same_major,
+            super::super::policy::UpdatePolicy::Auto,
+        );
+        assert_eq!(auto_same_major["policy"], "auto");
+        assert_eq!(auto_same_major["same_major"], true);
+        assert_eq!(auto_same_major["auto_eligible"], true);
+
+        let mut off_same_major = available_payload();
+        off_same_major["current_version"] = serde_json::json!("0.23.4");
+        off_same_major["latest_version"] = serde_json::json!("0.23.5");
+        super::super::enrich_notice_fields_with_policy(
+            &mut off_same_major,
+            super::super::policy::UpdatePolicy::Off,
+        );
+        assert_eq!(off_same_major["policy"], "off");
+        assert_eq!(off_same_major["same_major"], true);
+        assert_eq!(off_same_major["auto_eligible"], false);
 
         let mut major_bump = available_payload();
         major_bump["current_version"] = serde_json::json!("0.23.4");
@@ -459,6 +487,17 @@ mod tests {
     #[test]
     fn ci_disable_and_off_policy_suppress_automatic_checks() {
         use super::super::policy::UpdatePolicy;
+
+        assert!(is_update_check_disabled_with(|name| {
+            name == "DCC_MCP_DISABLE_UPDATE_CHECK"
+        }));
+        assert!(is_update_check_disabled_with(|name| {
+            name == "DCC_MCP_CLI_NO_UPDATE_CHECK"
+        }));
+        assert!(is_update_check_disabled_with(|name| {
+            name == "DCCMCP_NO_UPDATE_CHECK"
+        }));
+        assert!(!is_update_check_disabled_with(|_| false));
 
         assert!(!automatic_checks_enabled_with(
             true,

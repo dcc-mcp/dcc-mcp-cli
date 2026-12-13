@@ -1851,3 +1851,71 @@ fn help_usage_always_displays_dccmcp_even_when_invoked_via_legacy_alias() {
         );
     }
 }
+
+#[test]
+fn hot_path_read_only_and_server_commands_never_trigger_auto_update() {
+    let blocked_commands = [
+        Args::try_parse_from(["dccmcp", "call", "maya.ping"]).unwrap(),
+        Args::try_parse_from(["dccmcp", "call-batch"]).unwrap(),
+        Args::try_parse_from(["dccmcp", "list"]).unwrap(),
+        Args::try_parse_from(["dccmcp", "search"]).unwrap(),
+        Args::try_parse_from(["dccmcp", "describe", "maya.ping"]).unwrap(),
+        Args::try_parse_from(["dccmcp", "dcc-types", "--offline"]).unwrap(),
+        Args::try_parse_from(["dccmcp", "capabilities"]).unwrap(),
+        Args::try_parse_from(["dccmcp", "wait-ready"]).unwrap(),
+        Args::try_parse_from(["dccmcp", "doctor"]).unwrap(),
+        Args::try_parse_from(["dccmcp", "lint", "."]).unwrap(),
+        Args::try_parse_from(["dccmcp", "mcp", "tools", "list"]).unwrap(),
+        Args::try_parse_from(["dccmcp", "gateway", "list"]).unwrap(),
+        Args::try_parse_from(["dccmcp", "events"]).unwrap(),
+        Args::try_parse_from(["dccmcp", "discover"]).unwrap(),
+        Args::try_parse_from(["dccmcp", "smoke"]).unwrap(),
+        Args::try_parse_from(["dccmcp", "health"]).unwrap(),
+        Args::try_parse_from(["dccmcp", "stats"]).unwrap(),
+        Args::try_parse_from(["dccmcp", "feedback", "list"]).unwrap(),
+        Args::try_parse_from(["dccmcp", "reload-skills"]).unwrap(),
+        Args::try_parse_from(["dccmcp", "load-skill", "dcc-mcp"]).unwrap(),
+        Args::try_parse_from(["dccmcp", "update", "check"]).unwrap(),
+    ];
+
+    for parsed in &blocked_commands {
+        assert!(
+            !super::should_auto_update_for_command(
+                &parsed.command,
+                false,
+                false,
+                false,
+                true,
+                true
+            ),
+            "command {:?} must never trigger synchronous auto-update",
+            parsed.command
+        );
+    }
+
+    let allowed = Args::try_parse_from(["dccmcp", "host", "list"]).unwrap();
+    assert!(super::should_auto_update_for_command(
+        &allowed.command,
+        false,
+        false,
+        false,
+        false,
+        true
+    ));
+    assert!(!super::should_auto_update_for_command(
+        &allowed.command,
+        false,
+        true,
+        false,
+        true,
+        true
+    ));
+    assert!(!super::should_auto_update_for_command(
+        &allowed.command,
+        false,
+        false,
+        true,
+        true,
+        true
+    ));
+}

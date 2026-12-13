@@ -355,6 +355,9 @@ fn update_apply_surfaces_check_failures_without_downloading() {
     assert_eq!(update["error"], "update_check_failed");
     assert_eq!(update["version_status"], "check_failed");
     assert_eq!(update["update_available"], false);
+    assert_eq!(update["current_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(update["skills_refreshed"], 0);
+    assert_eq!(update["reload_required"], false);
     assert_eq!(update["update_policy"]["running_server_restarted"], false);
 }
 
@@ -878,6 +881,8 @@ fn update_flag_aliases_match_subcommands_and_reject_conflicts() {
         "dccmcp update policy set auto --yes"
     );
     assert_eq!(check_json["refreshes_skills"], true);
+    assert_eq!(check_json["skills_refreshed"], 0);
+    assert_eq!(check_json["reload_required"], false);
     assert_eq!(
         check_json["update_policy"]["apply_command"],
         "dcc-mcp-cli update"

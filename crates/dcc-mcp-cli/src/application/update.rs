@@ -48,6 +48,7 @@ const FAILURE_RETRY_INTERVAL_SECS: u64 = 60 * 60;
 pub struct UpdateService {
     updater: Updater,
     cli: Option<cli_release::CliRelease>,
+    current_version: String,
 }
 
 impl UpdateService {
@@ -56,6 +57,7 @@ impl UpdateService {
             cli: matches!(binary_name, "dccmcp" | "dcc-mcp-cli")
                 .then(|| cli_release::CliRelease::new(binary_name, current_version)),
             updater: Updater::new(gateway_url, binary_name, current_version),
+            current_version: current_version.into(),
         }
     }
 
@@ -68,6 +70,7 @@ impl UpdateService {
             serde_json::json!({
                 "status": "check_failed", "error": "update_check_failed", "message": error.to_string(),
                 "update_available": false, "binary_name": self.updater.binary_name(),
+                "current_version": self.current_version,
             }),
             false,
             "live",
@@ -136,6 +139,7 @@ impl UpdateService {
                     "message": error.to_string(),
                     "update_available": false,
                     "binary_name": self.updater.binary_name(),
+                    "current_version": self.current_version,
                 }),
                 false,
             ),
@@ -197,6 +201,7 @@ impl UpdateService {
                         "message": error.to_string(),
                         "update_available": false,
                         "binary_name": self.updater.binary_name(),
+                        "current_version": self.current_version,
                     }),
                     false,
                     "live",
@@ -318,6 +323,15 @@ fn enrich_check_payload(
         "update_policy".into(),
         update_policy(&binary_name, manager.as_deref()),
     );
+    if !object.contains_key("current_version") {
+        object.insert("current_version".into(), Value::String(CLI_VERSION.into()));
+    }
+    if !object.contains_key("skills_refreshed") {
+        object.insert("skills_refreshed".into(), serde_json::json!(0));
+    }
+    if !object.contains_key("reload_required") {
+        object.insert("reload_required".into(), Value::Bool(false));
+    }
     enrich_notice_fields(&mut payload);
     payload
 }
@@ -353,11 +367,9 @@ pub(super) fn enrich_notice_fields_with_policy(payload: &mut Value, active_polic
     } else {
         policy::is_same_major_versions(&current, &latest)
     };
-    let auto_eligible = if latest.is_empty() {
-        false
-    } else {
-        policy::is_auto_eligible_versions(&current, &latest)
-    };
+    let auto_eligible = active_policy == UpdatePolicy::Auto
+        && !latest.is_empty()
+        && policy::is_auto_eligible_versions(&current, &latest);
     object.insert(
         "policy".into(),
         Value::String(active_policy.as_str().into()),
@@ -523,5 +535,8 @@ mod tests {
             FAILURE_RETRY_INTERVAL_SECS
         );
         assert_eq!(payload["compatibility"]["status"], "unknown");
+        assert_eq!(payload["current_version"], CLI_VERSION);
+        assert_eq!(payload["skills_refreshed"], 0);
+        assert_eq!(payload["reload_required"], false);
     }
 }

@@ -296,6 +296,57 @@ fn command_shows_maintenance(command: &Command, requested: bool) -> bool {
         )
 }
 
+fn command_allows_auto_update(command: &Command, quiet_control: bool) -> bool {
+    if quiet_control {
+        return false;
+    }
+    !matches!(
+        command,
+        Command::Call { .. }
+            | Command::CallBatch { .. }
+            | Command::List
+            | Command::Search { .. }
+            | Command::Describe { .. }
+            | Command::DccTypes { .. }
+            | Command::Capabilities { .. }
+            | Command::DescribeCapabilities { .. }
+            | Command::WaitReady { .. }
+            | Command::Doctor { .. }
+            | Command::Lint(_)
+            | Command::Mcp { .. }
+            | Command::Gateway { .. }
+            | Command::Events(_)
+            | Command::Discover { .. }
+            | Command::Smoke { .. }
+            | Command::Health
+            | Command::Stats { .. }
+            | Command::Feedback(_)
+            | Command::ReloadSkills { .. }
+            | Command::LoadSkill { .. }
+            | Command::UiControl { .. }
+            | Command::RecordReplay { .. }
+            | Command::StopInstance { .. }
+            | Command::StartInstance { .. }
+            | Command::Verify { .. }
+            | Command::Update { .. }
+            | Command::Cua { .. }
+    )
+}
+
+pub(crate) fn should_auto_update_for_command(
+    command: &Command,
+    no_update_maintenance: bool,
+    quiet_control: bool,
+    auto_update_blocked: bool,
+    explicit_auto_update_flag: bool,
+    policy_auto_with_eligible_cache: bool,
+) -> bool {
+    !no_update_maintenance
+        && !auto_update_blocked
+        && command_allows_auto_update(command, quiet_control)
+        && (explicit_auto_update_flag || policy_auto_with_eligible_cache)
+}
+
 async fn run_with_args(args: Args) -> anyhow::Result<()> {
     let Args {
         base_url,
@@ -415,26 +466,34 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
     let auto_update_blocked = crate::application::update::is_auto_update_blocked();
     let policy_auto =
         crate::application::update::load_policy() == crate::application::update::UpdatePolicy::Auto;
-    let should_auto_update = !no_update_maintenance
-        && !explicit_update_command
+    let policy_auto_with_eligible_cache = !auto_update
+        && policy_auto
+        && !no_update_maintenance
         && !auto_update_blocked
-        && (auto_update
-            || (policy_auto
-                && crate::application::update::cached_cli_update()
-                    .notification
-                    .is_some_and(|notice| {
-                        notice.get("update_available").and_then(Value::as_bool) == Some(true)
-                            && crate::application::update::is_auto_eligible_versions(
-                                notice
-                                    .get("current_version")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or(crate::application::update::CLI_VERSION),
-                                notice
-                                    .get("latest_version")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default(),
-                            )
-                    })));
+        && command_allows_auto_update(&command, quiet_control)
+        && crate::application::update::cached_cli_update()
+            .notification
+            .is_some_and(|notice| {
+                notice.get("update_available").and_then(Value::as_bool) == Some(true)
+                    && crate::application::update::is_auto_eligible_versions(
+                        notice
+                            .get("current_version")
+                            .and_then(Value::as_str)
+                            .unwrap_or(crate::application::update::CLI_VERSION),
+                        notice
+                            .get("latest_version")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default(),
+                    )
+            });
+    let should_auto_update = should_auto_update_for_command(
+        &command,
+        no_update_maintenance,
+        quiet_control,
+        auto_update_blocked,
+        auto_update,
+        policy_auto_with_eligible_cache,
+    );
     if should_auto_update {
         use crate::application::update::{CLI_VERSION, UpdateService, runtime_cli_name};
         let service = UpdateService::new(&base_url, runtime_cli_name(), CLI_VERSION);
