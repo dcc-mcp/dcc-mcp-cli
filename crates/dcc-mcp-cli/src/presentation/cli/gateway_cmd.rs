@@ -61,7 +61,20 @@ pub(crate) fn gateway_endpoint_for_command(
         Command::Smoke { url: None, .. } => Some(Endpoint::new(base_url)),
         Command::Smoke { url: Some(_), .. } => None,
         Command::Mcp { action } if super::mcp::url(action).is_none() => Some(Endpoint::new(base_url)),
-        Command::Update { action: Some(crate::presentation::update_cmd::UpdateAction::Check { binary: Some(name), .. } | crate::presentation::update_cmd::UpdateAction::Apply { binary: Some(name), .. }) } if !matches!(name.as_str(), "dccmcp" | "dcc-mcp-cli") => Some(Endpoint::new(base_url)),
+        Command::Update {
+            action:
+                Some(
+                    crate::presentation::update_cmd::UpdateAction::Check {
+                        binary: Some(name),
+                        ..
+                    }
+                    | crate::presentation::update_cmd::UpdateAction::Apply {
+                        binary: Some(name),
+                        ..
+                    },
+                ),
+            ..
+        } if !matches!(name.as_str(), "dccmcp" | "dcc-mcp-cli") => Some(Endpoint::new(base_url)),
         Command::Cua { .. } | Command::Mcp { .. } | Command::Update { .. } | Command::Discover { .. } | Command::Setup(_) => None,
         Command::Events(_) => Some(Endpoint::new(base_url)),
         Command::Health | Command::Stats { .. } => {

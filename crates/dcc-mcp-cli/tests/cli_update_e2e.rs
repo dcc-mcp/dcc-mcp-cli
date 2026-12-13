@@ -428,6 +428,11 @@ fn cached_cli_update_is_agent_readable_without_a_network_check() {
     assert_eq!(health["cli_update"]["check"]["source"], "cache");
     assert_eq!(health["cli_update"]["policy"], "ask");
     assert_eq!(health["cli_update"]["same_major"], false);
+    assert_eq!(health["cli_update"]["auto_eligible"], false);
+    assert_eq!(
+        health["cli_update"]["update_command"],
+        "dccmcp update apply"
+    );
     assert_eq!(
         health["cli_update"]["policy_command"],
         "dccmcp update policy set auto --yes"
@@ -822,7 +827,90 @@ fn staged_cli_update_surfaces_offline_skill_refresh_failure_without_failing_bina
     );
     let update: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(update["status"], "staged");
+    assert_eq!(update["skills_refreshed"], 0);
     assert_eq!(update["reload_required"], false);
     assert_eq!(update["skills_refresh"]["status"], "failed");
     assert!(update["skills_refresh"]["error"].is_string());
+}
+
+#[test]
+fn update_flag_aliases_match_subcommands_and_reject_conflicts() {
+    let fixture = spawn_downloadable_update_fixture();
+    let data = TempDir::new().unwrap();
+    let home = data.path().join("home");
+
+    let check_alias = cli_command()
+        .args([
+            "--no-auto-gateway",
+            "--no-update-maintenance",
+            "--base-url",
+            &fixture.base_url,
+            "--output",
+            "json",
+            "update",
+            "--check",
+        ])
+        .env(
+            "DCC_MCP_CLI_UPDATE_MANIFEST_URL",
+            format!("{}/cli-manifest.json", fixture.base_url),
+        )
+        .env(
+            "DCC_MCP_UPDATE_POLICY_PATH",
+            data.path().join("policy.json"),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        check_alias.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&check_alias.stderr)
+    );
+    let check_json: Value = serde_json::from_slice(&check_alias.stdout).unwrap();
+    assert_eq!(check_json["version_status"], "update_available");
+    assert_eq!(check_json["update_available"], true);
+    assert_eq!(check_json["latest_version"], "99.0.0");
+    assert_eq!(check_json["policy"], "ask");
+    assert_eq!(check_json["same_major"], false);
+    assert_eq!(check_json["auto_eligible"], false);
+    assert_eq!(check_json["update_command"], "dccmcp update apply");
+    assert_eq!(
+        check_json["policy_command"],
+        "dccmcp update policy set auto --yes"
+    );
+    assert_eq!(check_json["refreshes_skills"], true);
+    assert_eq!(
+        check_json["update_policy"]["apply_command"],
+        "dcc-mcp-cli update"
+    );
+
+    let apply_alias = run_staged_update(&fixture, &data, &["update", "--apply"]);
+    assert!(
+        apply_alias.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&apply_alias.stderr)
+    );
+    let apply_json: Value = serde_json::from_slice(&apply_alias.stdout).unwrap();
+    assert_eq!(apply_json["status"], "staged");
+    assert_eq!(apply_json["version_status"], "staged");
+    assert_eq!(apply_json["skills_refreshed"], 0);
+    assert_eq!(apply_json["reload_required"], false);
+    assert_eq!(apply_json["update_command"], "dccmcp update apply");
+    assert_eq!(apply_json["refreshes_skills"], true);
+
+    for bad_args in [
+        vec!["update", "--check", "--apply"],
+        vec!["update", "--check", "policy"],
+        vec!["update", "--apply", "inspect"],
+    ] {
+        let out = cli_command()
+            .args(&bad_args)
+            .env("DCC_MCP_SKILL_SYNC_HOME", &home)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected clap conflict exit code 2 for {bad_args:?}"
+        );
+    }
 }

@@ -173,8 +173,9 @@ impl Args {
                 | Command::Update {
                     action: Some(
                         super::update_cmd::UpdateAction::Inspect(_)
-                            | super::update_cmd::UpdateAction::Discover(_)
+                            | super::update_cmd::UpdateAction::Discover(_),
                     ),
+                    ..
                 }
         ) {
             // A fixed-byte offline installation or a read-only version check
@@ -1228,8 +1229,27 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
             result.value
         }
         Command::Components { action } => super::components_cmd::run(action).await?,
-        Command::Update { action } => {
-            let result = super::update_cmd::run(&base_url, action).await?;
+        Command::Update {
+            check,
+            apply,
+            action,
+        } => {
+            let effective_action = match (check, apply, action) {
+                (true, false, None) => Some(super::update_cmd::UpdateAction::Check {
+                    binary: None,
+                    current_version: None,
+                }),
+                (false, true, None) => Some(super::update_cmd::UpdateAction::Apply {
+                    binary: None,
+                    current_version: None,
+                    yes: false,
+                }),
+                (false, false, action) => action,
+                _ => unreachable!(
+                    "clap enforces mutual exclusion between --check, --apply, and subcommands"
+                ),
+            };
+            let result = super::update_cmd::run(&base_url, effective_action).await?;
             failed = result.failed;
             exit_code = result.exit_code;
             result.value

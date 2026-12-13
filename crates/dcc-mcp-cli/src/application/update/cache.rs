@@ -434,6 +434,8 @@ mod tests {
         );
         assert_eq!(same_major["policy"], "ask");
         assert_eq!(same_major["same_major"], true);
+        assert_eq!(same_major["auto_eligible"], true);
+        assert_eq!(same_major["update_command"], "dccmcp update apply");
         assert_eq!(
             same_major["policy_command"],
             "dccmcp update policy set auto --yes"
@@ -449,6 +451,8 @@ mod tests {
         );
         assert_eq!(major_bump["policy"], "auto");
         assert_eq!(major_bump["same_major"], false);
+        assert_eq!(major_bump["auto_eligible"], false);
+        assert_eq!(major_bump["update_command"], "dccmcp update apply");
         assert_eq!(major_bump["refreshes_skills"], true);
     }
 

@@ -39,6 +39,7 @@ pub const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// the update policy and the post-apply notification point here so the
 /// advertised command cannot drift between them.
 const CLI_UPDATE_COMMAND: &str = "dcc-mcp-cli update";
+const UNIFIED_UPDATE_COMMAND: &str = "dccmcp update apply";
 
 const SUCCESS_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 const FAILURE_RETRY_INTERVAL_SECS: u64 = 60 * 60;
@@ -176,8 +177,12 @@ impl UpdateService {
                     value["package_manager"] = package_manager_advisory(&marker);
                 }
                 let skills_refresh = skill_sync::refresh_paired_skills_best_effort().await;
+                value["skills_refreshed"] = serde_json::json!(skills_refresh.skills_refreshed);
                 value["reload_required"] = Value::Bool(skills_refresh.reload_required);
                 value["skills_refresh"] = serde_json::to_value(&skills_refresh)?;
+            } else {
+                value["skills_refreshed"] = serde_json::json!(0);
+                value["reload_required"] = Value::Bool(false);
             }
             return Ok(value);
         }
@@ -348,11 +353,21 @@ pub(super) fn enrich_notice_fields_with_policy(payload: &mut Value, active_polic
     } else {
         policy::is_same_major_versions(&current, &latest)
     };
+    let auto_eligible = if latest.is_empty() {
+        false
+    } else {
+        policy::is_auto_eligible_versions(&current, &latest)
+    };
     object.insert(
         "policy".into(),
         Value::String(active_policy.as_str().into()),
     );
     object.insert("same_major".into(), Value::Bool(same_major));
+    object.insert("auto_eligible".into(), Value::Bool(auto_eligible));
+    object.insert(
+        "update_command".into(),
+        Value::String(UNIFIED_UPDATE_COMMAND.into()),
+    );
     object.insert(
         "policy_command".into(),
         Value::String(policy::POLICY_COMMAND.into()),

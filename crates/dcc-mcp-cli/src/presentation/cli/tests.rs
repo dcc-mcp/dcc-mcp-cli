@@ -98,9 +98,16 @@ fn bare_update_command_defaults_to_the_one_step_apply_action() {
     let args = Args::try_parse_from(["dcc-mcp-cli", "update"])
         .expect("a bare `dcc-mcp-cli update` must parse without a subcommand");
 
-    let Command::Update { action } = args.command else {
+    let Command::Update {
+        check,
+        apply,
+        action,
+    } = args.command
+    else {
         panic!("expected update command");
     };
+    assert!(!check);
+    assert!(!apply);
     assert!(
         action.is_none(),
         "bare update should default to the one-step apply flow"
@@ -114,6 +121,7 @@ fn update_apply_and_yes_flag_remain_accepted() {
 
     let Command::Update {
         action: Some(UpdateAction::Apply { yes, .. }),
+        ..
     } = args.command
     else {
         panic!("expected update apply action");
@@ -130,7 +138,9 @@ fn update_policy_and_skills_subcommands_parse_as_expected() {
     assert!(matches!(
         show.command,
         Command::Update {
-            action: Some(UpdateAction::Policy { action: None })
+            check: false,
+            apply: false,
+            action: Some(UpdateAction::Policy { action: None }),
         }
     ));
 
@@ -139,12 +149,14 @@ fn update_policy_and_skills_subcommands_parse_as_expected() {
     assert!(matches!(
         set_auto.command,
         Command::Update {
+            check: false,
+            apply: false,
             action: Some(UpdateAction::Policy {
                 action: Some(PolicyAction::Set {
                     policy: UpdatePolicy::Auto,
                     yes: true,
                 })
-            })
+            }),
         }
     ));
 
@@ -152,9 +164,48 @@ fn update_policy_and_skills_subcommands_parse_as_expected() {
     assert!(matches!(
         skills_apply.command,
         Command::Update {
-            action: Some(UpdateAction::Skills(args))
+            check: false,
+            apply: false,
+            action: Some(UpdateAction::Skills(args)),
         } if args.apply && !args.check
     ));
+}
+
+#[test]
+fn update_check_and_apply_flag_aliases_parse_and_reject_conflicts() {
+    let check_flag = Args::try_parse_from(["dccmcp", "update", "--check"]).unwrap();
+    assert!(matches!(
+        check_flag.command,
+        Command::Update {
+            check: true,
+            apply: false,
+            action: None,
+        }
+    ));
+
+    let apply_flag = Args::try_parse_from(["dccmcp", "update", "--apply"]).unwrap();
+    assert!(matches!(
+        apply_flag.command,
+        Command::Update {
+            check: false,
+            apply: true,
+            action: None,
+        }
+    ));
+
+    let both = Args::try_parse_from(["dccmcp", "update", "--check", "--apply"]).unwrap_err();
+    assert_eq!(both.kind(), clap::error::ErrorKind::ArgumentConflict);
+
+    for flag in ["--check", "--apply"] {
+        for subcommand in ["check", "apply", "policy", "skills", "inspect", "discover"] {
+            let err = Args::try_parse_from(["dccmcp", "update", flag, subcommand]).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "expected conflict for `dccmcp update {flag} {subcommand}`"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1207,6 +1258,8 @@ fn gateway_endpoint_for_command_ensures_gateway_for_agent_control_commands() {
         gateway_endpoint_for_command(
             DEFAULT_BASE_URL,
             &Command::Update {
+                check: false,
+                apply: false,
                 action: Some(UpdateAction::Check {
                     binary: Some("dcc-mcp-server".to_string()),
                     current_version: Some("0.0.0".to_string()),
@@ -1754,7 +1807,12 @@ fn dccmcp_cua_forwards_arguments_after_separator() {
 #[test]
 fn dccmcp_update_defaults_to_cli_apply() {
     let args = Args::try_parse_from(["dccmcp", "update"]).expect("parse default update command");
-    let Command::Update { action: None } = args.command else {
+    let Command::Update {
+        check: false,
+        apply: false,
+        action: None,
+    } = args.command
+    else {
         panic!("expected update without an explicit action");
     };
 }
@@ -1764,6 +1822,8 @@ fn dccmcp_update_check_keeps_cli_update_source_by_default() {
     let args =
         Args::try_parse_from(["dccmcp", "update", "check"]).expect("parse update check command");
     let Command::Update {
+        check: false,
+        apply: false,
         action:
             Some(UpdateAction::Check {
                 binary: None,
