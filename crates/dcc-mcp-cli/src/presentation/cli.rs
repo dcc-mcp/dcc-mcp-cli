@@ -170,6 +170,12 @@ impl Args {
                     action: super::components_cmd::ComponentsAction::InstallVerified(_)
                         | super::components_cmd::ComponentsAction::CheckUpdate { .. }
                 }
+                | Command::Update {
+                    action: Some(
+                        super::update_cmd::UpdateAction::Inspect(_)
+                            | super::update_cmd::UpdateAction::Discover(_)
+                    ),
+                }
         ) {
             // A fixed-byte offline installation or a read-only version check
             // cannot apply an unrelated staged update, launch a gateway, or
@@ -405,7 +411,30 @@ async fn run_with_args(args: Args) -> anyhow::Result<()> {
     let gateway_target = profile_store.resolve(gateway.as_deref(), base_url.as_deref())?;
     let endpoint = gateway_target.endpoint_or_default(DEFAULT_BASE_URL);
     let base_url = endpoint.base_url.clone();
-    if auto_update && !no_update_maintenance && !explicit_update_command {
+    let auto_update_blocked = crate::application::update::is_auto_update_blocked();
+    let policy_auto =
+        crate::application::update::load_policy() == crate::application::update::UpdatePolicy::Auto;
+    let should_auto_update = !no_update_maintenance
+        && !explicit_update_command
+        && !auto_update_blocked
+        && (auto_update
+            || (policy_auto
+                && crate::application::update::cached_cli_update()
+                    .notification
+                    .is_some_and(|notice| {
+                        notice.get("update_available").and_then(Value::as_bool) == Some(true)
+                            && crate::application::update::is_auto_eligible_versions(
+                                notice
+                                    .get("current_version")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(crate::application::update::CLI_VERSION),
+                                notice
+                                    .get("latest_version")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default(),
+                            )
+                    })));
+    if should_auto_update {
         use crate::application::update::{CLI_VERSION, UpdateService, runtime_cli_name};
         let service = UpdateService::new(&base_url, runtime_cli_name(), CLI_VERSION);
         if let Err(err) = service.auto_update().await {

@@ -122,6 +122,42 @@ fn update_apply_and_yes_flag_remain_accepted() {
 }
 
 #[test]
+fn update_policy_and_skills_subcommands_parse_as_expected() {
+    use crate::application::update::UpdatePolicy;
+    use crate::presentation::update_cmd::PolicyAction;
+
+    let show = Args::try_parse_from(["dccmcp", "update", "policy"]).unwrap();
+    assert!(matches!(
+        show.command,
+        Command::Update {
+            action: Some(UpdateAction::Policy { action: None })
+        }
+    ));
+
+    let set_auto =
+        Args::try_parse_from(["dccmcp", "update", "policy", "set", "auto", "--yes"]).unwrap();
+    assert!(matches!(
+        set_auto.command,
+        Command::Update {
+            action: Some(UpdateAction::Policy {
+                action: Some(PolicyAction::Set {
+                    policy: UpdatePolicy::Auto,
+                    yes: true,
+                })
+            })
+        }
+    ));
+
+    let skills_apply = Args::try_parse_from(["dccmcp", "update", "skills", "--apply"]).unwrap();
+    assert!(matches!(
+        skills_apply.command,
+        Command::Update {
+            action: Some(UpdateAction::Skills(args))
+        } if args.apply && !args.check
+    ));
+}
+
+#[test]
 fn record_replay_compile_requires_explicit_review_flag_in_contract() {
     let args = Args::try_parse_from([
         "dcc-mcp-cli",

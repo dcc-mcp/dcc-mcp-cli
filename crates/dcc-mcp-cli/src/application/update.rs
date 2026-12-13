@@ -6,10 +6,19 @@ use crate::domain::rest::Endpoint;
 
 mod cache;
 mod cli_release;
+pub mod policy;
+pub mod skill_sync;
 
 pub use cache::{
     ReadOnlyCliUpdateCache, cached_cli_update, is_background_refresh, is_update_restart,
     just_applied_status, read_cli_update_cache, record_cli_update, spawn_cli_update_refresh,
+};
+pub use policy::{
+    POLICY_COMMAND, UpdatePolicy, is_auto_eligible, is_auto_eligible_versions,
+    is_same_major_versions, load_policy, policy_path, set_policy_checked,
+};
+pub use skill_sync::{
+    SkillSyncMode, SkillSyncReport, refresh_paired_skills_best_effort, run_skill_sync,
 };
 
 pub(crate) fn runtime_cli_name() -> &'static str {
@@ -66,10 +75,38 @@ impl UpdateService {
     }
 
     pub async fn auto_update(&self) -> anyhow::Result<()> {
+        if is_auto_update_blocked() {
+            return Ok(());
+        }
         if !Updater::has_staged_update(self.updater.binary_name())? {
+            let check = self.check_update().await?;
+            if check.get("update_available").and_then(Value::as_bool) != Some(true) {
+                return Ok(());
+            }
+            let current = check
+                .get("current_version")
+                .and_then(Value::as_str)
+                .unwrap_or(CLI_VERSION);
+            let latest = check
+                .get("latest_version")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if !policy::is_auto_eligible_versions(current, latest) {
+                return Ok(());
+            }
             let result = self.apply_update().await?;
             if result.get("error").is_some() {
                 anyhow::bail!("{}", result["message"]);
+            }
+            if result["status"] == "staged" {
+                let receipt = serde_json::json!({
+                    "auto_applied": true,
+                    "previous_version": result["current_version"],
+                    "version": result["latest_version"],
+                    "skills_refreshed": result["skills_refresh"]["skills_refreshed"].as_u64().unwrap_or(0),
+                    "reload_required": result["reload_required"].as_bool().unwrap_or(false),
+                });
+                eprintln!("info: auto-staged CLI update: {receipt}");
             }
         }
         Ok(())
@@ -138,6 +175,9 @@ impl UpdateService {
                 if let Some(marker) = package_manager {
                     value["package_manager"] = package_manager_advisory(&marker);
                 }
+                let skills_refresh = skill_sync::refresh_paired_skills_best_effort().await;
+                value["reload_required"] = Value::Bool(skills_refresh.reload_required);
+                value["skills_refresh"] = serde_json::to_value(&skills_refresh)?;
             }
             return Ok(value);
         }
@@ -273,7 +313,51 @@ fn enrich_check_payload(
         "update_policy".into(),
         update_policy(&binary_name, manager.as_deref()),
     );
+    enrich_notice_fields(&mut payload);
     payload
+}
+
+pub fn is_auto_update_blocked() -> bool {
+    cache::is_ci_env()
+        || cache::is_update_check_disabled()
+        || is_background_refresh()
+        || is_update_restart()
+        || policy::load_policy() == UpdatePolicy::Off
+}
+
+pub fn enrich_notice_fields(payload: &mut Value) {
+    enrich_notice_fields_with_policy(payload, policy::load_policy());
+}
+
+pub(super) fn enrich_notice_fields_with_policy(payload: &mut Value, active_policy: UpdatePolicy) {
+    let Some(object) = payload.as_object_mut() else {
+        return;
+    };
+    let current = object
+        .get("current_version")
+        .and_then(Value::as_str)
+        .unwrap_or(CLI_VERSION)
+        .to_owned();
+    let latest = object
+        .get("latest_version")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let same_major = if latest.is_empty() {
+        false
+    } else {
+        policy::is_same_major_versions(&current, &latest)
+    };
+    object.insert(
+        "policy".into(),
+        Value::String(active_policy.as_str().into()),
+    );
+    object.insert("same_major".into(), Value::Bool(same_major));
+    object.insert(
+        "policy_command".into(),
+        Value::String(policy::POLICY_COMMAND.into()),
+    );
+    object.insert("refreshes_skills".into(), Value::Bool(true));
 }
 
 pub(super) fn mark_cached(mut payload: Value, cache_age_secs: u64) -> Value {
@@ -281,6 +365,7 @@ pub(super) fn mark_cached(mut payload: Value, cache_age_secs: u64) -> Value {
         check.insert("source".into(), Value::String("cache".into()));
         check.insert("cache_age_secs".into(), cache_age_secs.into());
     }
+    enrich_notice_fields(&mut payload);
     payload
 }
 
