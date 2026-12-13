@@ -46,7 +46,7 @@ impl ComponentSpec {
     pub fn from_name(name: &str) -> anyhow::Result<Self> {
         match name {
             "dcc-cua" => Ok(Self::dcc_cua()),
-            "dcc-buddy" => Ok(Self::dcc_buddy()),
+            "dcc-buddy" | "agent-buddy" => Ok(Self::dcc_buddy()),
             _ => bail!("unsupported companion component: {name}"),
         }
     }
@@ -1591,5 +1591,17 @@ mod tests {
         let status = service.status().unwrap();
         assert_eq!(status["component"], "dcc-buddy");
         assert_eq!(status["status"], "missing");
+    }
+
+    #[test]
+    fn from_name_accepts_agent_buddy_alias() {
+        assert_eq!(
+            ComponentSpec::from_name("agent-buddy").unwrap().kind,
+            ComponentKind::DccBuddy
+        );
+        assert_eq!(
+            ComponentSpec::from_name("dcc-buddy").unwrap().kind,
+            ComponentKind::DccBuddy
+        );
     }
 }

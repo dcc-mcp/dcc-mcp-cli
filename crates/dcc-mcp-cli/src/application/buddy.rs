@@ -69,6 +69,122 @@ fn needs_legacy_fallback(canonical: &str, explicit_endpoint: bool, connected: bo
     !connected && !explicit_endpoint && legacy_endpoint_if_distinct(canonical).is_some()
 }
 
+fn parse_cli_version(text: &str) -> Option<semver::Version> {
+    let token = text.split_whitespace().last()?;
+    semver::Version::parse(token).ok()
+}
+
+fn should_upgrade_running_daemon(
+    installed: Option<&str>,
+    running: &str,
+    force_takeover: bool,
+) -> bool {
+    if force_takeover {
+        return true;
+    }
+    let Some(installed) = installed else {
+        return false;
+    };
+    match (
+        semver::Version::parse(installed.trim()),
+        semver::Version::parse(running.trim()),
+    ) {
+        (Ok(cand), Ok(live)) => cand > live,
+        _ => false,
+    }
+}
+
+fn installed_companion_cli() -> Option<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        dirs.push(dir.to_path_buf());
+    }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(std::path::PathBuf::from(local).join("dcc-mcp/bin"));
+    }
+    dirs.push(agent_buddy_protocol::resolve_runtime_dir().join("bin"));
+    if let Some(path) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path).filter(|p| p.is_absolute()));
+    }
+    ["agent-buddy", "dcc-buddy"].into_iter().find_map(|stem| {
+        let name = format!("{stem}{}", std::env::consts::EXE_SUFFIX);
+        dirs.iter()
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(&name))
+            .find(|path| path.is_file())
+    })
+}
+
+fn query_cli_version(binary: &std::path::Path) -> Option<String> {
+    let mut cmd = std::process::Command::new(binary);
+    cmd.arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_cli_version(&String::from_utf8_lossy(&out.stdout)).map(|v| v.to_string())
+}
+
+fn takeover_requested() -> bool {
+    agent_buddy_protocol::config_flag("AGENT_BUDDY_TAKEOVER")
+        || agent_buddy_protocol::config_flag("AGENT_BUDDY_DEV_TAKEOVER")
+}
+
+fn auto_ensure_requested() -> bool {
+    agent_buddy_protocol::config_flag("AGENT_BUDDY_AUTO_ENSURE") || takeover_requested()
+}
+
+fn maybe_upgrade_running_daemon(
+    client: BuddyClient,
+    canonical_endpoint: &str,
+    explicit_endpoint: bool,
+) -> BuddyClient {
+    if !client.is_connected() || !auto_ensure_requested() {
+        return client;
+    }
+    let Some(pong) = client.ping(Duration::from_millis(120)) else {
+        return client;
+    };
+    let Some(cli) = installed_companion_cli() else {
+        return client;
+    };
+    let installed = query_cli_version(&cli);
+    let takeover = takeover_requested();
+    if !should_upgrade_running_daemon(installed.as_deref(), &pong.version, takeover) {
+        return client;
+    }
+    let mut cmd = std::process::Command::new(&cli);
+    cmd.args(["ensure", "--json"]);
+    if explicit_endpoint {
+        cmd.args(["--endpoint", canonical_endpoint]);
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    if cmd.status().is_ok_and(|s| s.success()) {
+        let reconnected = BuddyClient::try_connect_to(canonical_endpoint);
+        if reconnected.is_connected() {
+            return reconnected;
+        }
+    }
+    client
+}
+
 /// Connect the process-wide buddy client, honoring an in-flight companion.
 ///
 /// The `force` flag means the CLI suppression gate resolved an explicit
@@ -96,12 +212,15 @@ fn connect_global_client(force: bool) -> BuddyClient {
     };
     let explicit_endpoint =
         agent_buddy_protocol::config_env(agent_buddy_protocol::ENV_ENDPOINT).is_some();
+    if primary.is_connected() {
+        return maybe_upgrade_running_daemon(primary, &canonical, explicit_endpoint);
+    }
     if !needs_legacy_fallback(&canonical, explicit_endpoint, primary.is_connected()) {
         return primary;
     }
     let legacy = BuddyClient::try_connect_to(LEGACY_ENDPOINT);
     if legacy.is_connected() {
-        legacy
+        maybe_upgrade_running_daemon(legacy, &canonical, explicit_endpoint)
     } else {
         primary
     }
@@ -518,12 +637,15 @@ pub(crate) mod test_support {
 
     #[test]
     fn overlapping_producers_retry_unacknowledged_start_and_share_last_release() {
-        let (client, frames) =
-            recording_client_with_fault(Arc::default(), true, Some(1), "mock://cli-test");
+        let (client, frames) = recording_client();
         let a = CallProducer::new(client.clone());
         let b = CallProducer::new(client);
+        let oversized_label = "x".repeat(agent_buddy_protocol::MAX_FRAME_BYTES + 1);
+        let oversized_meta = serde_json::json!({
+            "agent_context": { "session_id": "artist", "label": oversized_label }
+        });
         let meta = serde_json::json!({"agent_context":{"session_id":"artist"}});
-        let first = a.begin(Some(&meta), "first", DispatchTarget::default());
+        let first = a.begin(Some(&oversized_meta), "first", DispatchTarget::default());
         assert!(decode_events(&frames, 0).is_empty());
         let second = b.begin(Some(&meta), "second", DispatchTarget::default());
         let third = a.begin(Some(&meta), "third", DispatchTarget::default());
@@ -1170,5 +1292,36 @@ pub(crate) mod test_support {
             #[cfg(not(windows))]
             let _ = std::fs::remove_file(&endpoint);
         }
+    }
+
+    #[test]
+    fn upgrade_policy_detects_newer_installed_cli_version() {
+        assert_eq!(
+            super::parse_cli_version("agent-buddy 0.4.0\n"),
+            Some(semver::Version::new(0, 4, 0))
+        );
+        assert_eq!(super::parse_cli_version("not-a-version"), None);
+
+        assert!(super::should_upgrade_running_daemon(
+            Some("0.4.0"),
+            "0.3.0",
+            false
+        ));
+        assert!(!super::should_upgrade_running_daemon(
+            Some("0.3.0"),
+            "0.3.0",
+            false
+        ));
+        assert!(!super::should_upgrade_running_daemon(
+            Some("0.2.0"),
+            "0.3.0",
+            false
+        ));
+        assert!(!super::should_upgrade_running_daemon(None, "0.3.0", false));
+        assert!(super::should_upgrade_running_daemon(
+            Some("0.3.0"),
+            "0.3.0",
+            true
+        ));
     }
 }
