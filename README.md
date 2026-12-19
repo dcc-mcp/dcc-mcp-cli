@@ -139,6 +139,39 @@ The installer places `dccmcp` on `PATH` and creates the `dcc-mcp-cli`
 compatibility alias beside it. Set `DCC_MCP_VERSION` or pass `--version` to
 install a specific release.
 
+#### Recover when GitHub is unavailable
+
+If `dccmcp --version` works, keep that installation. Run `dccmcp doctor` to
+check `gateway.status.healthy` and `server_binary` separately. Installing the
+CLI does not repair an unreachable gateway.
+
+For a new offline install, use a connected machine to obtain the installer
+from this repository and two files from the **same tag** on the
+[official releases page](https://github.com/dcc-mcp/dcc-mcp-cli/releases).
+Copy the files unchanged into `offline` beside the script.
+
+| Platform | Manifest | Executable |
+| --- | --- | --- |
+| Windows x64 | `dcc-mcp-update-manifest-windows-x86_64.json` | `dccmcp-windows-x86_64.exe` |
+| Linux x64 | `dcc-mcp-update-manifest-linux-x86_64.json` | `dccmcp-linux-x86_64` |
+| macOS | `dcc-mcp-update-manifest-macos-universal2.json` | `dccmcp-macos-universal2` |
+
+Read the first 64 hex characters of the manifest's `.json.sha256` file directly
+from that official release. Keep this digest independent of the transferred
+files. Review the installer and replace `VERSION` and `HEX` below with the tag
+and trusted digest. Offline installation rejects `latest`, checks the manifest
+before parsing it, then verifies the executable against its SHA-256 entry.
+
+```sh
+sh ./install-cli.sh --version VERSION --offline-dir ./offline --manifest-sha256 HEX
+```
+
+```powershell
+& .\install-cli.ps1 -Version VERSION -OfflineDir .\offline -ManifestSha256 HEX
+```
+
+Run `dccmcp --version` after installation. Updates still use the official channel.
+
 ### Package managers
 
 Windows users can install the published package with

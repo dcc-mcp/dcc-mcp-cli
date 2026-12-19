@@ -159,6 +159,11 @@ library and `dcc-mcp-server`). The CLI is distributed separately as
 advances independently from `dcc-mcp-core` (`dcc-mcp-cli` `0.23.4`
 pairs with `dcc-mcp-core==0.22.5`; there is no `dcc-mcp-cli==0.22.5`).
 
+Check `dccmcp --version` or `dcc-mcp-cli --version` locally first. If the CLI
+runs but gateway access fails, use `dccmcp doctor` with the available command
+name. Report gateway health separately from local `server_binary` discovery.
+Do not reinstall the CLI based on a failed gateway or release download.
+
 If both `dccmcp` and its `dcc-mcp-cli` compatibility alias are missing, obtain the user's consent before installing the
 latest official release:
 
@@ -177,6 +182,14 @@ Invoke-WebRequest https://raw.githubusercontent.com/dcc-mcp/dcc-mcp-cli/main/scr
 Get-Content -Raw .\install-cli.ps1
 & .\install-cli.ps1
 ```
+
+If GitHub is unreachable, report which step failed (script, manifest or
+executable). Offer an offline retry with consent using the reviewed official
+script, the platform manifest and executable from one pinned release, and
+the manifest SHA-256 obtained independently from the official release.
+Use `--version VERSION --offline-dir DIR --manifest-sha256 HEX` or PowerShell
+`-Version VERSION -OfflineDir DIR -ManifestSha256 HEX`. Stop on any integrity
+failure. Never switch to a public proxy or derive the pin from the copied files.
 
 On Windows, the published WinGet package can be installed with
 `winget install --id DccMcp.DccMcpCli --exact` when the package is available.
