@@ -23,71 +23,7 @@ versioned Git dependencies.
 > PyPI, and `dcc-mcp-cli` follows its own version line (`0.23.x` pairs with
 > `dcc-mcp-core` `0.22.x`). See [Install](#install) below.
 
-## Breaking change in 0.21.0
-
-Version 0.21.0 moved the command-line control plane into this dedicated
-repository. This is a breaking product boundary for installations that used
-the CLI shipped from `dcc-mcp-core`.
-
-- `dccmcp` is the primary executable name.
-- `dcc-mcp-cli` remains as a compatibility binary for existing automation.
-- New installations must use the installer and release assets from this
-  repository.
-- Core remains the source for shared runtime libraries, gateway/server
-  contracts, and the `dcc-mcp-server` runtime.
-- `dcc-cua` remains an independent runtime. The CLI forwards to it through
-  `dccmcp cua --` and does not embed its SDK or host lifecycle.
-
-Existing scripts can keep invoking `dcc-mcp-cli`. Update their installation
-source to `https://github.com/dcc-mcp/dcc-mcp-cli` before removing the old Core
-CLI package.
-
-## Version 0.21.2
-
-This release completes the post-boundary CLI maintenance flow.
-
-- `dccmcp update` performs the normal CLI self-update. It checks the official
-  release manifest, verifies SHA-256, and stages the next launch.
-- `dccmcp --auto-update ...` enables the best-effort update before an ordinary
-  command.
-- `dccmcp cua -- ...` forwards arguments to the independently released
-  `dcc-cua` runtime without embedding its SDK or host lifecycle.
-
-The `dcc-mcp-cli` executable remains a compatibility alias. The DCC-CUA
-runtime keeps its own version line and release process.
-
-## Version 0.23.4
-
-Direct local calls to a sidecar host now receive a full MCP `CallToolResult`, because the sidecar wraps its `tools/call` response in `content` (dcc-mcp/dcc-mcp-core#2998). `DCC_MCP_CLI_REQUIRE_GATEWAY` is no longer needed to route around the bare envelope. The bundled Core also centralizes the registry location and reads the legacy temp registry read-only while the shared `~/.dcc-mcp/registry-live` is in use (dcc-mcp/dcc-mcp-core#3054). The adapter catalog pins `dcc-mcp-nuke` 0.21.1.
-
-## Version 0.23.3
-
-Resuming a task with an explicit instance ID now returns `instance_unavailable` if that instance has lost its registration. Concurrent requests for the same project share a single host launch. The Python package reports the same version as its wheel metadata.
-
-## Version 0.23.2
-
-On Unix the updater preserves executable access permissions. After applying a staged update, the CLI restarts the installed executable and forwards the original arguments and exit status. The shared Core 0.22.2 updater tracks the CLI product version so the replacement runs the command once.
-
-On Linux, upgrade standalone installations of 0.23.0 and 0.23.1 using the official install script below. Those updaters can leave the replacement without execute permission and report `No such file or directory` when restarting. Running the installer again restores both command names. Use `--install-dir` to select the existing installation directory.
-
-## Version 0.23.1
-
-The standard Linux x86-64 binaries, update manifest and Python wheel use the Ubuntu 22.04 build baseline. Both CLI names start on Ubuntu 22.04 with glibc 2.35. Existing standalone installations can run `dccmcp update` to stage the compatible release.
-
-## Version 0.23.0
-
-The `dcc-mcp-cli` Python distribution follows the standalone CLI release line. Its platform wheels provide both console entry points.
-
-Both `dccmcp` and `dcc-mcp-cli` expose the migrated Core CLI commands, including install, verify, uninstall, host, components, feedback and record/replay. The CLI consumes the shared Core SDK from its pinned release. Use `dccmcp mcp` for direct MCP sessions and `dccmcp cua -- <args>` to forward to an independently installed CUA executable.
-
-The CLI and server follow separate version lines. `dccmcp update` checks the CLI repository, downloads the matching executable and verifies its digest. A subsequent operational invocation applies the staged update. Version, help and read-only inspection preserve pending updates. Use `--no-update-maintenance` to suppress background maintenance in a bundled installation.
-
-## Version 0.21.3
-
-This release aligns the bundled adapter catalog with Core `0.22.0` and keeps
-CLI product discovery and installation plans on the same released versions.
-The release validation also exercises the catalog-backed install plan for each
-first-party adapter.
+[Website](https://dcc-mcp.github.io/) · [For Agents](https://dcc-mcp.github.io/agents) · [llms.txt](https://dcc-mcp.github.io/llms.txt) · [DCC-MCP Core](https://github.com/dcc-mcp/dcc-mcp-core) · [DCC Buddy](https://github.com/dcc-mcp/dcc-mcp-desktop) · [DCC-CUA](https://github.com/dcc-mcp/dcc-cua)
 
 ## Install
 
@@ -358,3 +294,71 @@ installer scripts, and CLI-specific tests. Core owns the reusable MCP client
 and DCC runtime contracts. The CLI consumes the published `dcc-mcp-core`
 contracts through versioned Git dependencies. `dcc-cua` remains an independent
 runtime and release boundary.
+
+## Release history
+
+### 0.23.4
+
+Direct local calls to a sidecar host now receive a full MCP `CallToolResult`, because the sidecar wraps its `tools/call` response in `content` (dcc-mcp/dcc-mcp-core#2998). `DCC_MCP_CLI_REQUIRE_GATEWAY` is no longer needed to route around the bare envelope. The bundled Core also centralizes the registry location and reads the legacy temp registry read-only while the shared `~/.dcc-mcp/registry-live` is in use (dcc-mcp/dcc-mcp-core#3054). The adapter catalog pins `dcc-mcp-nuke` 0.21.1.
+
+### 0.23.3
+
+Resuming a task with an explicit instance ID now returns `instance_unavailable` if that instance has lost its registration. Concurrent requests for the same project share a single host launch. The Python package reports the same version as its wheel metadata.
+
+### 0.23.2
+
+On Unix the updater preserves executable access permissions. After applying a staged update, the CLI restarts the installed executable and forwards the original arguments and exit status. The shared Core 0.22.2 updater tracks the CLI product version so the replacement runs the command once.
+
+On Linux, upgrade standalone installations of 0.23.0 and 0.23.1 using the official install script above. Those updaters can leave the replacement without execute permission and report `No such file or directory` when restarting. Running the installer again restores both command names. Use `--install-dir` to select the existing installation directory.
+
+### 0.23.1
+
+The standard Linux x86-64 binaries, update manifest and Python wheel use the Ubuntu 22.04 build baseline. Both CLI names start on Ubuntu 22.04 with glibc 2.35. Existing standalone installations can run `dccmcp update` to stage the compatible release.
+
+### 0.23.0
+
+The `dcc-mcp-cli` Python distribution follows the standalone CLI release line. Its platform wheels provide both console entry points.
+
+Both `dccmcp` and `dcc-mcp-cli` expose the migrated Core CLI commands, including install, verify, uninstall, host, components, feedback and record/replay. The CLI consumes the shared Core SDK from its pinned release. Use `dccmcp mcp` for direct MCP sessions and `dccmcp cua -- <args>` to forward to an independently installed CUA executable.
+
+The CLI and server follow separate version lines. `dccmcp update` checks the CLI repository, downloads the matching executable and verifies its digest. A subsequent operational invocation applies the staged update. Version, help and read-only inspection preserve pending updates. Use `--no-update-maintenance` to suppress background maintenance in a bundled installation.
+
+### 0.21.3
+
+This release aligns the bundled adapter catalog with Core `0.22.0` and keeps
+CLI product discovery and installation plans on the same released versions.
+The release validation also exercises the catalog-backed install plan for each
+first-party adapter.
+
+### 0.21.2
+
+This release completes the post-boundary CLI maintenance flow.
+
+- `dccmcp update` performs the normal CLI self-update. It checks the official
+  release manifest, verifies SHA-256, and stages the next launch.
+- `dccmcp --auto-update ...` enables the best-effort update before an ordinary
+  command.
+- `dccmcp cua -- ...` forwards arguments to the independently released
+  `dcc-cua` runtime without embedding its SDK or host lifecycle.
+
+The `dcc-mcp-cli` executable remains a compatibility alias. The DCC-CUA
+runtime keeps its own version line and release process.
+
+### 0.21.0 (breaking boundary change)
+
+Version 0.21.0 moved the command-line control plane into this dedicated
+repository. This is a breaking product boundary for installations that used
+the CLI shipped from `dcc-mcp-core`.
+
+- `dccmcp` is the primary executable name.
+- `dcc-mcp-cli` remains as a compatibility binary for existing automation.
+- New installations must use the installer and release assets from this
+  repository.
+- Core remains the source for shared runtime libraries, gateway/server
+  contracts, and the `dcc-mcp-server` runtime.
+- `dcc-cua` remains an independent runtime. The CLI forwards to it through
+  `dccmcp cua --` and does not embed its SDK or host lifecycle.
+
+Existing scripts can keep invoking `dcc-mcp-cli`. Update their installation
+source to `https://github.com/dcc-mcp/dcc-mcp-cli` before removing the old Core
+CLI package.
