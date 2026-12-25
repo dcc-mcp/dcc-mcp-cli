@@ -155,7 +155,10 @@ calculate_sha256() {
 }
 
 validate_mirror_url() {
-    raw="${1%/}"
+    raw="$1"
+    while [ "${raw%/}" != "$raw" ]; do
+        raw="${raw%/}"
+    done
     case "$raw" in
         https://?*) ;;
         *) fail "mirror URL must use https://" ;;
@@ -173,7 +176,7 @@ validate_mirror_url() {
 
 probe_script_cdn() {
     if command -v curl >/dev/null 2>&1; then
-        curl --silent --show-error --head --location --max-time 5 --proto '=https' --tlsv1.2 --proto-redir '=https' "$SCRIPT_CDN_URL" -o /dev/null >/dev/null 2>&1
+        curl --fail --silent --show-error --head --location --max-time 5 --proto '=https' --tlsv1.2 --proto-redir '=https' "$SCRIPT_CDN_URL" -o /dev/null >/dev/null 2>&1
     elif command -v wget >/dev/null 2>&1; then
         wget --quiet --spider --timeout=5 --https-only --secure-protocol=TLSv1_2 "$SCRIPT_CDN_URL" >/dev/null 2>&1
     else
