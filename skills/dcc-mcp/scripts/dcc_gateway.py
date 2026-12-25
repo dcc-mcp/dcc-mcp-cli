@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -168,7 +169,7 @@ def _probe_url(url: str, scope: str, timeout: float = 5.0) -> dict[str, Any]:
             return {"url": url, "scope": scope, "reachable": 200 <= int(status or 200) < 400, "status": status}
     except urllib.error.HTTPError as exc:
         return {"url": url, "scope": scope, "reachable": False, "status": exc.code, "error": str(exc)}
-    except (urllib.error.URLError, OSError) as exc:
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
         return {"url": url, "scope": scope, "reachable": False, "status": None, "error": str(exc)}
 
 
@@ -280,7 +281,7 @@ def install_cli(
     try:
         try:
             _download_https_file(manifest_url, manifest_tmp)
-        except (urllib.error.URLError, OSError, ValueError) as exc:
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
             extra = ""
             if mirror_base and not manifest_from_mirror:
                 extra = " (fetching a manifest from the mirror requires an explicit --version and --manifest-sha256)"
@@ -316,7 +317,7 @@ def install_cli(
 
         try:
             _download_https_file(asset_download_url, asset_tmp)
-        except (urllib.error.URLError, OSError, ValueError) as exc:
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
             return False, f"download failed for {asset}: {exc}", asset_download_url
 
         actual_sha256 = _sha256_file(asset_tmp)

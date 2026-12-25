@@ -45,7 +45,8 @@ function Resolve-MirrorBaseUrl([string] $Raw) {
     if (-not [Uri]::TryCreate($trimmed, [UriKind]::Absolute, [ref]$uri) -or $uri.Scheme -ne "https" -or [string]::IsNullOrWhiteSpace($uri.Host)) {
         throw "Mirror URL must use https://."
     }
-    if (-not [string]::IsNullOrEmpty($uri.UserInfo)) {
+    $authority = ($trimmed.Substring("https://".Length) -split "/")[0]
+    if (-not [string]::IsNullOrEmpty($uri.UserInfo) -or $authority.Contains("@")) {
         throw "Mirror URL must not contain credentials."
     }
     return $trimmed

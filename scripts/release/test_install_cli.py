@@ -73,14 +73,15 @@ class InstallerTests(unittest.TestCase):
         # Explicit mirror URL validation.
         check([mirror_flag, "http://mirror.invalid/releases"], "https://")
         check([mirror_flag, "https://user:pass@mirror.invalid/releases"], "credentials")
+        check([mirror_flag, "https://@mirror.invalid/releases"], "credentials")
         check([mirror_flag, "https://mirror.invalid/releases?token=1"], "query")
         check([mirror_flag, "https://mirror.invalid/releases#frag"], "fragment")
 
         # Mirror override with official GitHub manifest + mirror asset.
         (self.root / "mirror-asset").write_bytes(b"tampered")
-        check([], "sha-256 mismatch", {"DCC_MCP_DOWNLOAD_BASE_URL": "https://mirror.invalid/releases/"})
+        check([], "sha-256 mismatch", {"DCC_MCP_DOWNLOAD_BASE_URL": "https://mirror.invalid/releases///"})
         (self.root / "mirror-asset").write_bytes(PAYLOAD)
-        out = check([], None, {"DCC_MCP_INSTALL_MIRROR": "https://mirror.invalid/releases/"})
+        out = check([], None, {"DCC_MCP_INSTALL_MIRROR": "https://mirror.invalid/releases///"})
         reqs = (self.root / "urls.log").read_text(encoding="utf-8").splitlines()
         self.assertIn(f"https://mirror.invalid/releases/download/v1.2.3/{asset.name}", reqs)
         self.assertNotIn(f"https://mirror.invalid/releases//download/v1.2.3/{asset.name}", reqs)
@@ -130,11 +131,13 @@ class InstallerTests(unittest.TestCase):
             curl() {
                 touch requested
                 is_head=0
+                has_fail=0
                 url=""
                 dest=""
                 while [ "$#" -gt 0 ]; do
                     case "$1" in
                         --head|-I) is_head=1; shift ;;
+                        --fail|-f) has_fail=1; shift ;;
                         -o) dest="$2"; shift 2 ;;
                         https://*) url="$1"; shift ;;
                         *) shift ;;
@@ -142,6 +145,9 @@ class InstallerTests(unittest.TestCase):
                 done
                 printf '%s\n' "$url" >> urls.log
                 if [ "$is_head" -eq 1 ]; then
+                    if [ "$has_fail" -eq 0 ]; then
+                        return 0
+                    fi
                     case "$url" in
                         https://cdn.jsdelivr.net/*) [ -f cdn-ok ] && return 0 || return 22 ;;
                     esac

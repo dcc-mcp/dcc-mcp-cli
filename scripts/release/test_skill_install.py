@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -98,6 +99,7 @@ class SkillInstallTests(unittest.TestCase):
         for bad in (
             "http://mirror.example/rel",
             "https://user:pass@mirror.example/rel",
+            "https://@mirror.example/rel",
             "https://mirror.example/rel?token=1",
             "https://mirror.example/rel#frag",
             "https://mirror.example/has space",
@@ -248,6 +250,39 @@ class SkillInstallTests(unittest.TestCase):
             "github_releases": {"reachable": True},
         }
         self.assertIsNone(dcc_gateway.build_acceleration_prompt(healthy))
+
+    def test_http_exceptions_are_handled_in_probe_and_install(self):
+        probe_url = "https://cdn.jsdelivr.net/gh/dcc-mcp/dcc-mcp-cli@main/scripts/install-cli.sh"
+        for exc in (http.client.BadStatusLine("bad"), http.client.IncompleteRead(b"partial")):
+            opener = _FakeOpener({probe_url: exc})
+            with mock.patch.object(dcc_gateway, "_https_opener", return_value=opener):
+                result = dcc_gateway._probe_url(probe_url, "installer_script")
+            self.assertFalse(result["reachable"])
+            self.assertIsNone(result["status"])
+
+        (self.bin / "dccmcp").write_bytes(b"existing")
+        manifest_opener = _FakeOpener({self.official_manifest_url: http.client.BadStatusLine("reset")})
+        with mock.patch.object(dcc_gateway, "_platform_bundle", return_value=self.bundle), \
+             mock.patch.object(dcc_gateway, "_https_opener", return_value=manifest_opener), \
+             mock.patch.object(dcc_gateway.platform, "system", return_value="Linux"), \
+             mock.patch.dict(os.environ, self._clear_mirror_env(), clear=True):
+            ok, message, _ = dcc_gateway.install_cli(install_dir=self.bin)
+        self.assertFalse(ok)
+        self.assertTrue(message.startswith("download failed for "))
+        self.assertEqual((self.bin / "dccmcp").read_bytes(), b"existing")
+
+        asset_opener = _FakeOpener({
+            self.official_manifest_url: self.manifest_bytes,
+            self.official_asset_url: http.client.IncompleteRead(b"partial"),
+        })
+        with mock.patch.object(dcc_gateway, "_platform_bundle", return_value=self.bundle), \
+             mock.patch.object(dcc_gateway, "_https_opener", return_value=asset_opener), \
+             mock.patch.object(dcc_gateway.platform, "system", return_value="Linux"), \
+             mock.patch.dict(os.environ, self._clear_mirror_env(), clear=True):
+            ok, message, _ = dcc_gateway.install_cli(install_dir=self.bin)
+        self.assertFalse(ok)
+        self.assertTrue(message.startswith("download failed for "))
+        self.assertEqual((self.bin / "dccmcp").read_bytes(), b"existing")
 
 
 if __name__ == "__main__":
