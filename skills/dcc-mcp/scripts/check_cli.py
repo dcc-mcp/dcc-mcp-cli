@@ -45,12 +45,16 @@ def probe(
     *,
     ensure_cli: bool = False,
     install_dir: str | None = None,
+    download_base_url: str | None = None,
+    manifest_sha256: str | None = None,
+    probe_channels: bool = True,
 ) -> dict[str, Any]:
-    """Return CLI availability, health, and instance inventory."""
+    """Return CLI availability, health, channel probes when missing, and instance inventory."""
     resolved = shutil.which(cli)
     if resolved is None and cli == "dccmcp":
         resolved = shutil.which("dcc-mcp-cli")
     url = base_url or os.environ.get("DCC_MCP_BASE_URL") or DEFAULT_BASE_URL
+    repo = os.environ.get("DCC_MCP_REPO") or dcc_gateway.DEFAULT_REPO
     result: dict[str, Any] = {
         "cli": cli,
         "cli_path": resolved,
@@ -65,8 +69,10 @@ def probe(
         resolved_install_dir = install_dir or os.environ.get("DCC_MCP_INSTALL_DIR") or str(default_install_dir)
         ok, message, download_url = dcc_gateway.install_cli(
             install_dir=Path(resolved_install_dir),
-            repo=os.environ.get("DCC_MCP_REPO") or dcc_gateway.DEFAULT_REPO,
+            repo=repo,
             version=os.environ.get("DCC_MCP_VERSION") or dcc_gateway.DEFAULT_VERSION,
+            download_base_url=download_base_url,
+            manifest_sha256=manifest_sha256,
         )
         result["install_attempted"] = True
         result["install_ok"] = ok
@@ -77,6 +83,12 @@ def probe(
             result["cli_path"] = resolved
             result["cli_ok"] = True
     if resolved is None:
+        if probe_channels:
+            channel_probe = dcc_gateway.probe_download_channels(repo=repo)
+            result["channel_probe"] = channel_probe
+            prompt = dcc_gateway.build_acceleration_prompt(channel_probe)
+            if prompt:
+                result["acceleration_prompt"] = prompt
         fallback = dcc_gateway.python_fallback(
             "list",
             argparse.Namespace(base_url=url),
@@ -126,6 +138,12 @@ def main() -> int:
     parser.add_argument("--base-url", default=os.environ.get("DCC_MCP_BASE_URL") or DEFAULT_BASE_URL)
     parser.add_argument("--ensure-cli", action="store_true")
     parser.add_argument("--install-dir", default=os.environ.get("DCC_MCP_INSTALL_DIR"))
+    parser.add_argument(
+        "--download-base-url",
+        default=os.environ.get("DCC_MCP_DOWNLOAD_BASE_URL") or os.environ.get("DCC_MCP_INSTALL_MIRROR"),
+    )
+    parser.add_argument("--manifest-sha256", default=None)
+    parser.add_argument("--no-probe", action="store_true", help="Skip probing download channels when CLI is missing")
     parser.add_argument("--pretty", action="store_true")
     args = parser.parse_args()
 
@@ -134,6 +152,9 @@ def main() -> int:
         base_url=args.base_url,
         ensure_cli=args.ensure_cli,
         install_dir=args.install_dir,
+        download_base_url=args.download_base_url,
+        manifest_sha256=args.manifest_sha256,
+        probe_channels=not args.no_probe,
     )
     print(json.dumps(payload, indent=2 if args.pretty else None, sort_keys=args.pretty))
     return 0

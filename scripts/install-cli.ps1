@@ -1,6 +1,7 @@
 param(
     [string] $Version = $env:DCC_MCP_VERSION,
     [string] $InstallDir = $env:DCC_MCP_INSTALL_DIR,
+    [string] $DownloadBaseUrl = $(if (-not [string]::IsNullOrWhiteSpace($env:DCC_MCP_DOWNLOAD_BASE_URL)) { $env:DCC_MCP_DOWNLOAD_BASE_URL } else { $env:DCC_MCP_INSTALL_MIRROR }),
     [switch] $NoPathUpdate,
     [ValidateNotNullOrEmpty()] [string] $OfflineDir,
     [ValidateNotNullOrEmpty()] [string] $ManifestSha256
@@ -18,6 +19,7 @@ if ([string]::IsNullOrWhiteSpace($InstallDir)) {
 $InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
 
 $officialReleases = "https://github.com/dcc-mcp/dcc-mcp-cli/releases"
+$scriptCdnUrl = "https://cdn.jsdelivr.net/gh/dcc-mcp/dcc-mcp-cli@main/scripts/install-cli.ps1"
 $platform = "windows-x86_64"
 $asset = "dccmcp-windows-x86_64.exe"
 $manifestName = "dcc-mcp-update-manifest-$platform.json"
@@ -30,13 +32,56 @@ if ($Version -eq "latest") {
     }
     $manifestUrl = "$officialReleases/download/v$requestedVersion/$manifestName"
 }
+
+function Resolve-MirrorBaseUrl([string] $Raw) {
+    if ([string]::IsNullOrWhiteSpace($Raw)) {
+        return $null
+    }
+    $trimmed = $Raw.TrimEnd("/")
+    if ($trimmed -match '\s' -or $trimmed -match '[?#]') {
+        throw "Mirror URL must not contain whitespace, query, or fragment."
+    }
+    $uri = $null
+    if (-not [Uri]::TryCreate($trimmed, [UriKind]::Absolute, [ref]$uri) -or $uri.Scheme -ne "https" -or [string]::IsNullOrWhiteSpace($uri.Host)) {
+        throw "Mirror URL must use https://."
+    }
+    $authority = ($trimmed.Substring("https://".Length) -split "/")[0]
+    if (-not [string]::IsNullOrEmpty($uri.UserInfo) -or $authority.Contains("@")) {
+        throw "Mirror URL must not contain credentials."
+    }
+    return $trimmed
+}
+
+function Test-ScriptCdn {
+    try {
+        $null = Invoke-WebRequest -Uri $scriptCdnUrl -Method Head -TimeoutSec 5
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+$manifestFromMirror = $false
+if (-not $OfflineDir) {
+    $DownloadBaseUrl = Resolve-MirrorBaseUrl $DownloadBaseUrl
+}
 if ($OfflineDir -or $ManifestSha256) {
-    if (-not $OfflineDir -or $Version -eq "latest" -or $ManifestSha256 -notmatch '\A[0-9a-fA-F]{64}\z') {
+    if ($OfflineDir) {
+        if ($Version -eq "latest" -or $ManifestSha256 -notmatch '\A[0-9a-fA-F]{64}\z') {
+            throw "Offline installation requires -OfflineDir, an explicit -Version and -ManifestSha256 (64 hex digits)."
+        }
+    } elseif ($DownloadBaseUrl) {
+        if ($Version -eq "latest" -or $ManifestSha256 -notmatch '\A[0-9a-fA-F]{64}\z') {
+            throw "Mirror manifest verification requires an explicit -Version and -ManifestSha256 (64 hex digits)."
+        }
+        $manifestFromMirror = $true
+        $manifestUrl = "$DownloadBaseUrl/download/v$requestedVersion/$manifestName"
+    } else {
         throw "Offline installation requires -OfflineDir, an explicit -Version and -ManifestSha256 (64 hex digits)."
     }
 }
 
-function Copy-ReleaseFile([string] $Name, [string] $Url, [string] $Destination) {
+function Copy-ReleaseFile([string] $Name, [string] $Url, [string] $Destination, [string] $SourceLabel = "official GitHub", [string] $Extra = "") {
     if ($OfflineDir) {
         Copy-Item -LiteralPath (Join-Path $OfflineDir $Name) -Destination $Destination
         return
@@ -46,9 +91,18 @@ function Copy-ReleaseFile([string] $Name, [string] $Url, [string] $Destination) 
         Invoke-WebRequest -Uri $Url -OutFile $Destination
     } catch {
         $status = if ($_.Exception.Response) { " (HTTP $([int]$_.Exception.Response.StatusCode))" }
+        $cdnNote = if (Test-ScriptCdn) {
+            "Installer script CDN probe ($scriptCdnUrl): reachable (script only; jsDelivr does not host release binaries)."
+        } else {
+            "Installer script CDN probe ($scriptCdnUrl): unreachable."
+        }
+        $extraLine = if ($Extra) { " $Extra" } else { "" }
         throw @"
-Download failed for $Name$status. Copy $manifestName and $asset from the same official release.
-Obtain the manifest SHA-256 independently from GitHub Releases, then run
+Download failed for $Name$status from $SourceLabel.$extraLine
+$cdnNote
+No public proxy mirror is built in and the installer will not switch silently.
+To override the release download host explicitly, set DCC_MCP_DOWNLOAD_BASE_URL (or DCC_MCP_INSTALL_MIRROR) to an HTTPS mirror URL (no credentials).
+For offline recovery, copy $manifestName and $asset from the same official release, obtain the manifest SHA-256 independently from GitHub Releases, then run:
 & .\install-cli.ps1 -Version VERSION -OfflineDir DIR -ManifestSha256 HEX
 "@
     }
@@ -60,9 +114,17 @@ $manifestPath = Join-Path ([System.IO.Path]::GetTempPath()) ("dccmcp-manifest-" 
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("dccmcp-" + [System.Guid]::NewGuid() + ".exe")
 
 try {
-    Copy-ReleaseFile $manifestName $manifestUrl $manifestPath
-    if ($OfflineDir -and (Get-FileHash -Algorithm SHA256 -LiteralPath $manifestPath).Hash -ine $ManifestSha256) {
-        throw "Offline manifest SHA-256 mismatch."
+    $manifestSource = if ($manifestFromMirror) { "configured mirror" } else { "official GitHub" }
+    $manifestExtra = if ($manifestFromMirror) {
+        "Change or unset DCC_MCP_DOWNLOAD_BASE_URL / DCC_MCP_INSTALL_MIRROR to use a different source."
+    } elseif ($DownloadBaseUrl -and -not $OfflineDir) {
+        "To fetch the manifest from the configured mirror, pass -Version VERSION and -ManifestSha256 HEX obtained independently from GitHub Releases."
+    } else {
+        ""
+    }
+    Copy-ReleaseFile $manifestName $manifestUrl $manifestPath $manifestSource $manifestExtra
+    if (($OfflineDir -or $manifestFromMirror) -and (Get-FileHash -Algorithm SHA256 -LiteralPath $manifestPath).Hash -ine $ManifestSha256) {
+        throw "Manifest SHA-256 mismatch."
     }
     $manifest = Get-Content -Raw -Path $manifestPath | ConvertFrom-Json
     $entry = $manifest.dccmcp
@@ -79,14 +141,24 @@ try {
     if ($entry.url -notmatch $expectedPattern) {
         throw "Official release manifest contains a non-official CLI asset URL."
     }
-    if ($OfflineDir -and $entry.url -cne "$officialReleases/download/v$requestedVersion/$asset") {
-        throw "Offline manifest does not match the requested release."
+    if (($OfflineDir -or $manifestFromMirror) -and $entry.url -cne "$officialReleases/download/v$requestedVersion/$asset") {
+        throw "Manifest does not match the requested release."
     }
     if ($entry.sha256 -notmatch '^[0-9a-fA-F]{64}$') {
         throw "Official release manifest contains an invalid SHA-256."
     }
 
-    Copy-ReleaseFile $asset $entry.url $tmp
+    $assetDownloadUrl = $entry.url
+    $assetSource = "official GitHub"
+    $assetExtra = ""
+    if ($DownloadBaseUrl -and -not $OfflineDir) {
+        $assetRel = $entry.url.Substring($officialReleases.Length + 1)
+        $assetDownloadUrl = "$DownloadBaseUrl/$assetRel"
+        $assetSource = "configured mirror"
+        $assetExtra = "Change or unset DCC_MCP_DOWNLOAD_BASE_URL / DCC_MCP_INSTALL_MIRROR to use a different source."
+    }
+
+    Copy-ReleaseFile $asset $assetDownloadUrl $tmp $assetSource $assetExtra
     $actual = (Get-FileHash -Algorithm SHA256 -Path $tmp).Hash
     if ($actual -ine $entry.sha256) {
         throw "SHA-256 mismatch. Expected $($entry.sha256), got $actual."

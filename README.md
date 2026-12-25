@@ -75,6 +75,25 @@ The installer places `dccmcp` on `PATH` and creates the `dcc-mcp-cli`
 compatibility alias beside it. Set `DCC_MCP_VERSION` or pass `--version` to
 install a specific release.
 
+If `raw.githubusercontent.com` is unreachable, you can inspect and fetch the
+installer script itself from the official jsDelivr GitHub-content CDN (jsDelivr
+serves repository files only, not GitHub Release binaries):
+
+- Linux/macOS: `https://cdn.jsdelivr.net/gh/dcc-mcp/dcc-mcp-cli@main/scripts/install-cli.sh`
+- Windows: `https://cdn.jsdelivr.net/gh/dcc-mcp/dcc-mcp-cli@main/scripts/install-cli.ps1`
+
+When a GitHub download fails, the installer probes that jsDelivr script line
+and reports whether it is reachable without switching silently. No public proxy
+mirrors are built in. To fetch release downloads through an explicit HTTPS
+mirror (no credentials), set `DCC_MCP_DOWNLOAD_BASE_URL` (or its alias
+`DCC_MCP_INSTALL_MIRROR`) or pass `--download-base-url` / `-DownloadBaseUrl`.
+By default the manifest is still fetched from official GitHub Releases and the
+binary SHA-256 is verified against it. If the manifest must also come from the
+mirror, supply an explicit `--version` / `-Version` and the manifest's
+`--manifest-sha256` / `-ManifestSha256` obtained independently from GitHub
+Releases. Updates continue to use the official update channel unless
+`DCC_MCP_UPDATE_MANIFEST_URL` is set explicitly.
+
 #### Recover when GitHub is unavailable
 
 If `dccmcp --version` works, keep that installation. Run `dccmcp doctor` to
