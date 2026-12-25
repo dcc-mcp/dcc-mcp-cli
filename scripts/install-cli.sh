@@ -4,22 +4,28 @@ set -eu
 VERSION="${DCC_MCP_VERSION:-latest}"
 INSTALL_DIR="${DCC_MCP_INSTALL_DIR:-$HOME/.local/bin}"
 OFFICIAL_RELEASES="https://github.com/dcc-mcp/dcc-mcp-cli/releases"
+SCRIPT_CDN_URL="https://cdn.jsdelivr.net/gh/dcc-mcp/dcc-mcp-cli@main/scripts/install-cli.sh"
+DOWNLOAD_BASE_URL="${DCC_MCP_DOWNLOAD_BASE_URL:-${DCC_MCP_INSTALL_MIRROR:-}}"
 OFFLINE_DIR=""
 MANIFEST_SHA256=""
+MANIFEST_FROM_MIRROR=0
 
 usage() {
     cat <<'EOF'
 Install DCCMCP from the official GitHub release manifest.
 
 Usage:
-  install-cli.sh [--version VERSION] [--install-dir DIRECTORY]
+  install-cli.sh [--version VERSION] [--install-dir DIRECTORY] [--download-base-url HTTPS_URL]
   install-cli.sh --version VERSION --offline-dir DIRECTORY --manifest-sha256 HEX [--install-dir DIRECTORY]
+  install-cli.sh --version VERSION --download-base-url HTTPS_URL --manifest-sha256 HEX [--install-dir DIRECTORY]
 
-Offline installs require the manifest digest obtained independently from GitHub Releases.
+Offline installs and mirror-hosted manifests require the manifest digest obtained independently from GitHub Releases.
 
 Environment:
-  DCC_MCP_VERSION      Release version, default latest
-  DCC_MCP_INSTALL_DIR  Install directory, default ~/.local/bin
+  DCC_MCP_VERSION            Release version, default latest
+  DCC_MCP_INSTALL_DIR        Install directory, default ~/.local/bin
+  DCC_MCP_DOWNLOAD_BASE_URL  Explicit HTTPS release mirror base URL override
+  DCC_MCP_INSTALL_MIRROR     Alias for DCC_MCP_DOWNLOAD_BASE_URL when unset
 EOF
 }
 
@@ -38,6 +44,11 @@ while [ "$#" -gt 0 ]; do
         --install-dir)
             [ "$#" -ge 2 ] || fail "--install-dir requires a value"
             INSTALL_DIR="$2"
+            shift 2
+            ;;
+        --download-base-url)
+            [ -n "${2:-}" ] || fail "--download-base-url requires an HTTPS URL"
+            DOWNLOAD_BASE_URL="$2"
             shift 2
             ;;
         --offline-dir)
@@ -143,26 +154,97 @@ calculate_sha256() {
     fi
 }
 
-stage_release_file() {
-    if [ -n "$OFFLINE_DIR" ]; then
-        cp -- "$OFFLINE_DIR/$1" "$3" || fail "cannot read offline $1"
+validate_mirror_url() {
+    raw="${1%/}"
+    case "$raw" in
+        https://?*) ;;
+        *) fail "mirror URL must use https://" ;;
+    esac
+    rest="${raw#https://}"
+    case "$rest" in
+        *[[:space:]?#]*) fail "mirror URL must not contain whitespace, query, or fragment" ;;
+    esac
+    authority="${rest%%/*}"
+    case "$authority" in
+        ""|:*|*@*) fail "mirror URL must not be empty or contain credentials" ;;
+    esac
+    printf '%s' "$raw"
+}
+
+probe_script_cdn() {
+    if command -v curl >/dev/null 2>&1; then
+        curl --silent --show-error --head --location --max-time 5 --proto '=https' --tlsv1.2 --proto-redir '=https' "$SCRIPT_CDN_URL" -o /dev/null >/dev/null 2>&1
+    elif command -v wget >/dev/null 2>&1; then
+        wget --quiet --spider --timeout=5 --https-only --secure-protocol=TLSv1_2 "$SCRIPT_CDN_URL" >/dev/null 2>&1
     else
-        download_to "$2" "$3" || fail "download failed for $1. Copy $MANIFEST and $ASSET from the same official release.
-Obtain the manifest SHA-256 independently from GitHub Releases, then run
-sh ./install-cli.sh --version VERSION --offline-dir DIR --manifest-sha256 HEX"
+        return 1
     fi
 }
 
+fail_download() {
+    name="$1"
+    source_label="$2"
+    extra="${3:-}"
+    cdn_note="Installer script CDN probe ($SCRIPT_CDN_URL): unreachable."
+    if probe_script_cdn; then
+        cdn_note="Installer script CDN probe ($SCRIPT_CDN_URL): reachable (script only; jsDelivr does not host release binaries)."
+    fi
+    msg="download failed for $name from $source_label."
+    if [ -n "$extra" ]; then
+        msg="$msg $extra"
+    fi
+    fail "$msg
+$cdn_note
+No public proxy mirror is built in and the installer will not switch silently.
+To override the release download host explicitly, set DCC_MCP_DOWNLOAD_BASE_URL (or DCC_MCP_INSTALL_MIRROR) to an HTTPS mirror URL (no credentials).
+For offline recovery, copy $MANIFEST and $ASSET from the same official release, obtain the manifest SHA-256 independently from GitHub Releases, then run:
+sh ./install-cli.sh --version VERSION --offline-dir DIR --manifest-sha256 HEX"
+}
+
+stage_release_file() {
+    name="$1"
+    url="$2"
+    destination="$3"
+    source_label="${4:-official GitHub}"
+    extra="${5:-}"
+    if [ -n "$OFFLINE_DIR" ]; then
+        cp -- "$OFFLINE_DIR/$name" "$destination" || fail "cannot read offline $name"
+    else
+        download_to "$url" "$destination" || fail_download "$name" "$source_label" "$extra"
+    fi
+}
+
+if [ -n "$DOWNLOAD_BASE_URL" ] && [ -z "$OFFLINE_DIR" ]; then
+    DOWNLOAD_BASE_URL="$(validate_mirror_url "$DOWNLOAD_BASE_URL")"
+fi
 if [ -n "$OFFLINE_DIR$MANIFEST_SHA256" ]; then
-    [ -n "$OFFLINE_DIR" ] && [ "$VERSION" != latest ] && [ "${#MANIFEST_SHA256}" -eq 64 ] &&
-        printf '%s' "$MANIFEST_SHA256" | grep -Eq '^[0-9a-fA-F]{64}$' ||
+    if [ -n "$OFFLINE_DIR" ]; then
+        [ "$VERSION" != latest ] && [ "${#MANIFEST_SHA256}" -eq 64 ] &&
+            printf '%s' "$MANIFEST_SHA256" | grep -Eq '^[0-9a-fA-F]{64}$' ||
+            fail "offline installation requires --offline-dir, an explicit --version and --manifest-sha256 (64 hex digits)"
+    elif [ -n "$DOWNLOAD_BASE_URL" ]; then
+        [ "$VERSION" != latest ] && [ "${#MANIFEST_SHA256}" -eq 64 ] &&
+            printf '%s' "$MANIFEST_SHA256" | grep -Eq '^[0-9a-fA-F]{64}$' ||
+            fail "mirror manifest verification requires an explicit --version and --manifest-sha256 (64 hex digits)"
+        MANIFEST_FROM_MIRROR=1
+        MANIFEST_URL="$DOWNLOAD_BASE_URL/download/v$REQUESTED_VERSION/$MANIFEST"
+    else
         fail "offline installation requires --offline-dir, an explicit --version and --manifest-sha256 (64 hex digits)"
+    fi
 fi
 MANIFEST_FILE="$TMP_DIR/manifest.json"
-stage_release_file "$MANIFEST" "$MANIFEST_URL" "$MANIFEST_FILE"
-if [ -n "$OFFLINE_DIR" ]; then
+MANIFEST_SOURCE="official GitHub"
+MANIFEST_EXTRA=""
+if [ "$MANIFEST_FROM_MIRROR" -eq 1 ]; then
+    MANIFEST_SOURCE="configured mirror"
+    MANIFEST_EXTRA="Change or unset DCC_MCP_DOWNLOAD_BASE_URL / DCC_MCP_INSTALL_MIRROR to use a different source."
+elif [ -n "$DOWNLOAD_BASE_URL" ] && [ -z "$OFFLINE_DIR" ]; then
+    MANIFEST_EXTRA="To fetch the manifest from the configured mirror, pass --version VERSION and --manifest-sha256 HEX obtained independently from GitHub Releases."
+fi
+stage_release_file "$MANIFEST" "$MANIFEST_URL" "$MANIFEST_FILE" "$MANIFEST_SOURCE" "$MANIFEST_EXTRA"
+if [ -n "$OFFLINE_DIR" ] || [ "$MANIFEST_FROM_MIRROR" -eq 1 ]; then
     [ "$(calculate_sha256 "$MANIFEST_FILE")" = "$(printf '%s' "$MANIFEST_SHA256" | tr '[:upper:]' '[:lower:]')" ] ||
-        fail "offline manifest SHA-256 mismatch"
+        fail "manifest SHA-256 mismatch"
 fi
 
 ENTRY="dccmcp"
@@ -180,12 +262,22 @@ case "$ASSET_URL" in
     "https://github.com/dcc-mcp/dcc-mcp-cli/releases/download/"*"/$ASSET") ;;
     *) fail "official release manifest contains a non-official asset URL" ;;
 esac
-if [ -n "$OFFLINE_DIR" ] && [ "$ASSET_URL" != "$OFFICIAL_RELEASES/download/v$REQUESTED_VERSION/$ASSET" ]; then
-    fail "offline manifest does not match the requested release"
+if { [ -n "$OFFLINE_DIR" ] || [ "$MANIFEST_FROM_MIRROR" -eq 1 ]; } && [ "$ASSET_URL" != "$OFFICIAL_RELEASES/download/v$REQUESTED_VERSION/$ASSET" ]; then
+    fail "manifest does not match the requested release"
+fi
+
+ASSET_DOWNLOAD_URL="$ASSET_URL"
+ASSET_SOURCE="official GitHub"
+ASSET_EXTRA=""
+if [ -n "$DOWNLOAD_BASE_URL" ] && [ -z "$OFFLINE_DIR" ]; then
+    ASSET_REL="${ASSET_URL#"$OFFICIAL_RELEASES/"}"
+    ASSET_DOWNLOAD_URL="$DOWNLOAD_BASE_URL/$ASSET_REL"
+    ASSET_SOURCE="configured mirror"
+    ASSET_EXTRA="Change or unset DCC_MCP_DOWNLOAD_BASE_URL / DCC_MCP_INSTALL_MIRROR to use a different source."
 fi
 
 DOWNLOAD_FILE="$TMP_DIR/dccmcp"
-stage_release_file "$ASSET" "$ASSET_URL" "$DOWNLOAD_FILE"
+stage_release_file "$ASSET" "$ASSET_DOWNLOAD_URL" "$DOWNLOAD_FILE" "$ASSET_SOURCE" "$ASSET_EXTRA"
 ACTUAL_SHA256="$(calculate_sha256 "$DOWNLOAD_FILE")"
 NORMALIZED_SHA256="$(printf '%s' "$EXPECTED_SHA256" | tr '[:upper:]' '[:lower:]')"
 [ "$ACTUAL_SHA256" = "$NORMALIZED_SHA256" ] || fail "SHA-256 mismatch for the DCCMCP release"

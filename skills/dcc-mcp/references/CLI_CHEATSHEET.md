@@ -46,6 +46,17 @@ Get-Content -Raw .\install-cli.ps1
 & .\install-cli.ps1
 ```
 
+When GitHub downloads fail, the installers and `scripts/check_cli.py` probe the
+official jsDelivr script CDN (`https://cdn.jsdelivr.net/gh/dcc-mcp/dcc-mcp-cli@main/scripts/install-cli.sh`
+or `.ps1`) without switching silently. jsDelivr serves the script only, not
+release binaries. For an explicit HTTPS release mirror (no credentials, no
+hard-coded public proxies), set `DCC_MCP_DOWNLOAD_BASE_URL` (alias
+`DCC_MCP_INSTALL_MIRROR`) or pass `--download-base-url` / `-DownloadBaseUrl`.
+Every downloaded binary is verified against the official release manifest
+SHA-256 (fetching the manifest from a mirror also requires an explicit version
+and `--manifest-sha256` / `-ManifestSha256`). Updates stay on the official
+update channel.
+
 Package manager routes use `winget install --id DccMcp.DccMcpCli --exact` on
 Windows and `brew tap dcc-mcp/tap && brew install dccmcp` on macOS.
 

@@ -184,12 +184,24 @@ Get-Content -Raw .\install-cli.ps1
 ```
 
 If GitHub is unreachable, report which step failed (script, manifest or
-executable). Offer an offline retry with consent using the reviewed official
-script, the platform manifest and executable from one pinned release, and
-the manifest SHA-256 obtained independently from the official release.
+executable) and check the `channel_probe` / `acceleration_prompt` output from
+`scripts/check_cli.py` (or the installer's jsDelivr script CDN probe). Ask the
+user before switching to any alternative CDN or mirror; do not switch silently
+and never use hard-coded public proxy mirrors or send credentials to mirrors.
+jsDelivr (`https://cdn.jsdelivr.net/gh/dcc-mcp/dcc-mcp-cli@main/scripts/install-cli.sh`
+or `.ps1`) serves only the installer script, not GitHub Release binaries. For
+release downloads through an explicit HTTPS mirror, pass `--download-base-url`
+/ `-DownloadBaseUrl` or set `DCC_MCP_DOWNLOAD_BASE_URL` (alias
+`DCC_MCP_INSTALL_MIRROR`), and verify every binary against the SHA-256 in the
+official release manifest (fetching the manifest from a mirror also requires an
+explicit `--version` / `-Version` and `--manifest-sha256` / `-ManifestSha256`).
+For offline recovery, offer an offline retry with consent using the reviewed
+official script, the platform manifest and executable from one pinned release,
+and the manifest SHA-256 obtained independently from the official release.
 Use `--version VERSION --offline-dir DIR --manifest-sha256 HEX` or PowerShell
 `-Version VERSION -OfflineDir DIR -ManifestSha256 HEX`. Stop on any integrity
-failure. Never switch to a public proxy or derive the pin from the copied files.
+failure. Never derive the pin from the copied files. Keep updates on the
+official update channel unless `DCC_MCP_UPDATE_MANIFEST_URL` is explicitly set.
 
 On Windows, the published WinGet package can be installed with
 `winget install --id DccMcp.DccMcpCli --exact` when the package is available.
