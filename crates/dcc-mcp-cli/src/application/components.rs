@@ -778,7 +778,10 @@ async fn download_bounded(
         // after publication, but enterprise proxies may cache an earlier
         // object at the same URL. The SHA gate must compare fresh bytes with
         // the fresh signed manifest instead of accepting a stale cache entry.
-        .header(reqwest::header::CACHE_CONTROL, "no-cache, no-store, max-age=0")
+        .header(
+            reqwest::header::CACHE_CONTROL,
+            "no-cache, no-store, max-age=0",
+        )
         .header(reqwest::header::PRAGMA, "no-cache")
         .send()
         .await?
