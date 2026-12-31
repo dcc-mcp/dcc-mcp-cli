@@ -37,7 +37,7 @@ jobs:
           python-version: "3.14"
       - name: Provide the Windows npm launcher for Core admin UI builds
         if: runner.os == 'Windows'
-        uses: vx-org/vx@b642d13c7df30fba2f90bb4b3a71b880553e9dab # v0.9.40
+        uses: vx-org/vx@b09980f7592946d0206a01e7063594b4a892d4a9 # v0.9.42
         with:
           version: "0.9.40"
       - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
