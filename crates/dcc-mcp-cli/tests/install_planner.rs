@@ -31,6 +31,7 @@ fn catalog_entry(name: &str, dcc: &[&str], install: Option<CatalogInstall>) -> C
         requires: None,
         icon: None,
         showcase: None,
+        release_notes: None,
     }
 }
 
