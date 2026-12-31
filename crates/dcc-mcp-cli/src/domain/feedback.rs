@@ -64,6 +64,7 @@ mod tests {
             requires: None,
             icon: None,
             showcase: None,
+            release_notes: None,
         }
     }
 

@@ -382,6 +382,7 @@ fn verify_plan(action: InstallStepAction) -> InstallPlan {
             requires: None,
             icon: None,
             showcase: None,
+            release_notes: None,
         },
         probe_tool: None,
         steps: vec![
